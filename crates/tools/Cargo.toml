@@ -12,3 +12,5 @@ workspace = true
 ctrlc = "3.5.4"
 frame-desktop-host = { path = "../desktop-host" }
 frame-render = { path = "../render" }
+frame-scene = { path = "../scene" }
+frame-video = { path = "../video" }

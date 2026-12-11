@@ -1,46 +1,83 @@
 # Manual Test Checklists
 
-Some behaviors cannot be reliably verified in headless or automated unit tests because they depend on the live Windows Desktop Window Manager (DWM), Explorer shell (`Progman`/`WorkerW`), physical monitors, GPU drivers, and a licensed local copy of Wallpaper Engine.
+Some behaviors cannot be reliably verified in headless or sandboxed agent sessions because they depend on the live interactive Windows Explorer desktop (`Progman`/`SHELLDLL_DefView`/`WorkerW`), physical monitors, GPU drivers, and external local media/DLLs.
 
-The project owner executes the relevant checklist at the end of each phase on a real Windows desktop and records Pass/Fail + OS build number.
+Execute these commands from a normal Windows PowerShell terminal in `c:\Data\Projects\frame-rust` and record Pass/Fail.
 
 ---
 
 ## Test Environment Metadata (Fill Per Run)
-- **Windows Version & Build** (`winver` / `Get-ComputerInfo`): _TBD_
-- **GPU & Driver Version**: _TBD_
-- **Monitor Topology** (count, resolutions, DPI scales, arrangement): _TBD_
-- **Wallpaper Engine Installed Path**: _TBD_
+- **Windows Version & Build**: `Windows 11 Pro 10.0.26200 (Build 26200)` (auto-detected)
+- **GPUs**: `AMD Radeon 780M Graphics` (iGPU) + `NVIDIA GeForce RTX 4070 Laptop GPU` (dGPU)
+- **Monitor Topology** (count, resolutions, DPI scales, arrangement): _Fill on run_
+- **LGPL `libmpv-2.dll` Source & Build Date**: _Fill on run_
 
 ---
 
 ## Phase 1: `desktop-host` MVP (Behind-Icons Window + Animated Color)
-- [ ] **Z-Order behind icons**: Desktop icons are rendered clearly in front of the animated wallpaper window and remain clickable/draggable.
-- [ ] **Windows 10 / 11 24H2 shell integrity**: `Win+D` (Show Desktop), `Alt+Tab`, Task View (`Win+Tab`), Start Menu, and Taskbar behave normally; wallpaper does not minimize on `Win+D` and does not appear in `Alt+Tab` or Taskbar.
-- [ ] **Multi-monitor placement**: One window spawns per monitor, covering each monitor's exact bounds with no 1-pixel gaps, clipping, or misalignment (including monitors with negative virtual coordinates).
-- [ ] **Mixed DPI scaling**: Moving/configuring monitors with different DPI scales (e.g., 100% + 125% or 150%) produces crisp full-coverage surfaces without blur or shrunk quadrants.
-- [ ] **Monitor hotplug & display change**: Plugging/unplugging a monitor, changing resolution, or changing DPI scale cleanly updates or recreates wallpaper windows without crashes or orphaned windows.
-- [ ] **Explorer restart recovery**: Killing and restarting `explorer.exe` via Task Manager triggers re-attachment behind desktop icons cleanly (no stuck topmost window, no leak).
-- [ ] **Clean exit restoration**: Exiting the process leaves the Windows desktop wallpaper intact (or cleanly redrawn via `SystemParametersInfoW` / desktop refresh) with no frozen residual frame stuck behind icons.
-- [ ] **Mouse input forwarding**: Moving the mouse over empty desktop space updates the wallpaper (e.g., color/cursor indicator responds) while icon clicks, marquee selection, and right-click desktop context menu still work normally.
-- [ ] **Fullscreen pause**: Launching a borderless or exclusive fullscreen game/app pauses rendering (GPU/CPU usage drops to ~0%); leaving fullscreen resumes smoothly.
-- [ ] **Battery saver / power state** (if on laptop): Enabling Battery Saver pauses rendering; disabling resumes.
-- [ ] **Idle resource budget**: Measure CPU % and GPU % in Task Manager while running vs paused.
+
+### Commands to Run
+```powershell
+# 1. Inspect your live Windows 11 24H2 Progman/SHELLDLL_DefView/WorkerW hierarchy
+cargo run -p frame-tools -- probe-desktop
+
+# 2. Quick 3-second GDI behind-icons smoke test
+cargo run -p frame-tools -- test-gdi-embed --seconds 3
+
+# 3. Phase 1 full multi-monitor animated color wallpaper (default: DX12 DirectComposition, LowPower iGPU, 30 FPS)
+cargo run --release -p frame-tools -- run-color --fps 30
+
+# If icons disappear or canvas does not appear on live 24H2 Progman, test fallback combinations:
+cargo run --release -p frame-tools -- run-color --child-style layered --presentation visual
+cargo run --release -p frame-tools -- run-color --child-style layered --presentation hwnd
+```
+
+### Checklist
+- [ ] **`probe-desktop` hierarchy**: Reports `Selected embedding mode: RaisedDesktopProgmanChild` (on Win 11 24H2+) and lists all connected monitors with exact physical pixel bounds and DPI %.
+- [ ] **Z-Order behind icons**: Desktop icons are rendered clearly **in front of** the animated aurora gradient and remain clickable/draggable.
+- [ ] **Hidden desktop icons toggle**: Right-click Desktop -> View -> uncheck "Show desktop icons" and re-check it; confirm whether wallpaper remains visible or note behavior.
+- [ ] **Windows 11 24H2 shell integrity**: `Win+D` (Show Desktop), `Alt+Tab`, Task View (`Win+Tab`), Start Menu, and Taskbar behave normally; wallpaper does not minimize on `Win+D` and does not appear in `Alt+Tab` or Taskbar.
+- [ ] **Multi-monitor placement**: One window spawns per monitor covering exact bounds with no 1-pixel gaps or off-by-origin shift (including monitors placed left/above primary).
+- [ ] **Mixed DPI scaling**: Monitors with different DPI scales render crisp full-coverage gradients.
+- [ ] **Monitor hotplug & display change**: Plugging/unplugging a monitor or changing resolution/DPI updates wallpaper windows cleanly without crashing.
+- [ ] **Explorer restart recovery**: Restarting `explorer.exe` via Task Manager triggers `TaskbarCreated` re-attachment behind desktop icons cleanly.
+- [ ] **Clean exit restoration (`Ctrl-C`)**: Pressing `Ctrl-C` exits cleanly and leaves the stock Windows desktop wallpaper intact with no frozen residual frame.
+- [ ] **Mouse cursor reactivity**: Moving the mouse across empty desktop space moves the subtle glow under the cursor while desktop icon clicks, marquee selection, and right-click context menu continue working normally.
+- [ ] **Fullscreen pause**: Launching a borderless or exclusive fullscreen game/app (or YouTube fullscreen) pauses rendering on that monitor (Task Manager GPU % drops to ~0%); leaving fullscreen resumes smoothly.
+- [ ] **Battery saver / Lock screen (`Win+L`)**: Enabling Battery Saver or locking the session pauses rendering; disabling/unlocking resumes.
+- [ ] **GPU & CPU efficiency check**: In Task Manager -> Performance, verify **RTX 4070 stays at 0% (asleep)** while `AMD Radeon 780M` handles rendering at minimal % and `frame-tools.exe` CPU % stays near `0.0–0.5%` (and `0.0%` while paused).
+
+---
 
 ## Phase 2: Video Wallpaper (`frame-video`)
-- [ ] Hardware-accelerated playback (D3D11VA/DXVA2) verified via low CPU usage and active Video Decode engine in Task Manager.
-- [ ] Seamless looping with no visible black flash or frame stutter at loop boundary.
-- [ ] Scaling modes (`fill`, `fit`, `stretch`, `center`) match Wallpaper Engine behavior on ultrawide / non-16:9 monitors.
-- [ ] Audio mute/volume works and automatically mutes/pauses when fullscreen app runs.
-- [ ] Multi-monitor independent video playback (different video per monitor) stays smooth.
 
-## Phase 3: Web & Application Wallpapers (`frame-web`)
-- [ ] Local HTML/JS wallpaper loads in WebView2 behind desktop icons with no white flash on startup.
-- [ ] `window.wallpaperPropertyListener` receives initial properties and live updates from settings UI.
-- [ ] `window.wallpaperRegisterAudioListener` receives live 128-value spectrum data reacting to desktop audio.
-- [ ] Mouse move/click forwarding reaches web content when interacting with empty desktop space.
+### Required External Files (Gitignored — Do Not Commit)
+1. **LGPL-2.1 `libmpv` DLL**: Place an LGPL-only Windows x64 `libmpv-2.dll` (or `mpv-2.dll`) at:
+   `c:\Data\Projects\frame-rust\third_party\mpv\libmpv-2.dll`
+2. **Sample Video Wallpaper Fixture**: Place a short 5–10s looping `.mp4` or `.webm` + minimal `project.json` at:
+   `c:\Data\Projects\frame-rust\tests\fixtures\video\sample_video\`
+   (or pass any local `.mp4` path directly!)
 
-## Phase 4+: Scene Wallpapers (`frame-pkg`, `frame-scene`, `frame-render`, `frame-script`)
-- [ ] Visual parity check: Capture reference frames from real Wallpaper Engine and compare against `frame-rust` using `frame-tools compare` (PSNR / SSIM / perceptual diff within agreed thresholds).
-- [ ] Verify default WE shaders/effects load strictly from user's local Steam WE installation path (and fail gracefully with a clear message if path is missing).
-- [ ] Verify GPU device lost recovery (e.g., GPU driver reset via `Win+Ctrl+Shift+B`) recreates swapchain/pipelines without crashing.
+### Commands to Run
+```powershell
+# 1. Benchmark all 4 D3D11/zero-copy/child-style combinations on synthetic 24H2 harness
+cargo run --release -p frame-tools -- bench-video tests/fixtures/video/sample_video --seconds 4
+
+# 2. Run video wallpaper live behind desktop icons (accepts either folder with project.json or direct .mp4/.webm)
+cargo run --release -p frame-tools -- run-video tests/fixtures/video/sample_video --scale fill
+
+# Optional fallback if live 24H2 Progman + mpv wid needs layered child style:
+cargo run --release -p frame-tools -- run-video tests/fixtures/video/sample_video --scale fill --child-style layered
+
+# Optional test with audio enabled and iGPU pinning:
+cargo run --release -p frame-tools -- run-video tests/fixtures/video/sample_video --unmute --volume 30 --adapter "AMD Radeon 780M Graphics"
+```
+
+### Checklist
+- [ ] **`bench-video` output**: Confirms `hwdec=Some("d3d11va")` and `vo=Some("gpu-next")` with `dropped=Some(0)` and no green edge lines on `gpu-next-zero-copy` (note if `gpu-next-copy` is cleaner).
+- [ ] **Hardware decode efficiency**: Task Manager shows active **Video Decode** engine on iGPU, RTX 4070 stays idle (`0%`), CPU usage is minimal (`<1%`), and RAM is lower than Wallpaper Engine playing the same video.
+- [ ] **Z-order behind desktop icons**: Video plays smoothly behind clickable desktop icons; `Ctrl-C` cleanly restores the desktop.
+- [ ] **Seamless looping**: No black flash or stutter when the video loops back to 0:00.
+- [ ] **Scaling modes**: Verify `--scale fill`, `--scale fit`, `--scale stretch`, and `--scale center` behave as expected.
+- [ ] **Audio & fullscreen pause**: `--unmute` plays audio; launching a fullscreen app pauses BOTH video decoding and audio (`0%` GPU/Video Decode); exiting fullscreen resumes seamlessly.
+- [ ] **Multi-monitor playback**: Video runs cleanly on all connected monitors with independent per-monitor fullscreen pause.

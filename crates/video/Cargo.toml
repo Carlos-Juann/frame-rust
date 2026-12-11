@@ -7,3 +7,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+libloading = "0.9.1"
+tracing = "0.1.44"

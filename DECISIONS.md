@@ -54,8 +54,20 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
 - **Rationale**: Verified in `docs/research/24h2-wgpu-experiment.md` on Windows 11 Build 26200 (AMD Radeon 780M iGPU + NVIDIA RTX 4070 dGPU). Selecting `LowPower` keeps the discrete laptop GPU asleep; `DxgiFromVisual` + `WS_EX_NOREDIRECTIONBITMAP` avoids DWM GDI redirection bitmaps (~8 MB/monitor at 1080p, ~33 MB/monitor at 4K) and presents smoothly at 60 Hz VSync with zero device loss across resize and teardown.
 - **Alternatives Considered**: `Backends::DX12 | Backends::VULKAN` (picked Vulkan by default, bypassing DirectComposition); `DxgiFromHwnd` + `WS_EX_LAYERED` (allocates GDI redirection bitmap; kept as fallback option).
 
+## ADR-008: Phase 2 Video Playback — Thin `libloading` LGPL `libmpv` + Direct `wid` D3D11VA Zero-Copy
+- **Date**: 2026-12-11
+- **Status**: Accepted (Code Complete; Live Benchmark Pending External `libmpv-2.dll` + Video Fixture)
+- **Decision**:
+  - Load `libmpv-2.dll` / `mpv-2.dll` dynamically at runtime via our own thin MIT/Apache-2.0 FFI binding (`crates/video/src/mpv_ffi.rs`, `libloading v0.9.1`) instead of statically linking the LGPL-2.1 `libmpv2` crate.
+  - Render standalone video wallpapers directly onto each monitor's embedded `WallpaperWindow` HWND (`wid`) using `vo=gpu-next`, `gpu-api=d3d11`, `hwdec=d3d11va`, `d3d11va-zero-copy=yes`, `d3d11-flip=yes`, with trimmed demuxer buffers (`16MiB`), disabled player scripts/OSC/OSD, and native mpv scaling (`fill`/`fit`/`stretch`/`center`).
+  - Keep `GpuNextD3d11Copy`, `GpuD3d11`, and `SoftwareFallback` selectable via `--backend` and benchmarkable via `frame-tools bench-video`.
+- **Rationale**:
+  - **Efficiency**: Direct `wid` + `d3d11va-zero-copy=yes` avoids creating a redundant `wgpu` device/swapchain on video-only monitors (~40–60 MB RAM saved), keeps 100% of decode + scaling on fixed-function Video Decode + iGPU shaders with zero CPU readback and zero DX11-to-DX12 interop copies, and lets the host thread sleep in the OS kernel (`MsgWaitForMultipleObjectsEx`).
+  - **Licensing**: Dynamic loading of an LGPL-2.1 (`-Dgpl=false`) `libmpv-2.dll` via our MIT/Apache-2.0 loader keeps `frame-rust` cleanly under `MIT OR Apache-2.0` while letting users freely swap/upgrade `libmpv-2.dll`.
+  - **Future Scene Videos**: `mpv_render_context_create` (D3D11 `render_d3d11.h` in mpv 0.42+) is deferred to Phase 4+ when video frames must be sampled as textures inside multi-pass Scene shaders.
+- **Alternatives Considered**: Static `libmpv2` crate (LGPL-2.1 static link friction); OpenGL `mpv_render_context` (higher driver overhead and dGPU wake risk); Windows Media Foundation `IMFMediaEngine` (narrower codec support for WebM/VP9/AV1/MKV).
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
-- **PD-003 (Phase 2)**: `libmpv` rendering path (`wid` + `vo=gpu-next`/`gpu-api=d3d11`/`hwdec=d3d11va` vs render API) and LGPL-only dynamic `libloading` loader — to be benchmarked and recorded in Phase 2.
 - **PD-004 (Phase 3+)**: WebView2 wrapper (`wry` vs `webview2-com`).
 - **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

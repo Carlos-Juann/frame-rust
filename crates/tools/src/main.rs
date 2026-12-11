@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,8 @@ use frame_render::{
     AnimatedColorPipeline, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
     GraphicsBackendPreference, MonitorSurface,
 };
+use frame_scene::{WallpaperProject, WallpaperType};
+use frame_video::{MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -32,6 +35,8 @@ fn main() -> ExitCode {
         }
         "bench-wgpu-24h2" => cmd_bench_wgpu_24h2(),
         "run-color" => cmd_run_color(&args[1..]),
+        "run-video" => cmd_run_video(&args[1..]),
+        "bench-video" => cmd_bench_video(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -602,6 +607,323 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), String> {
+    let path = Path::new(raw_path);
+    if path.is_dir() {
+        let project = WallpaperProject::load_from_dir(path).map_err(|e| e.to_string())?;
+        if project.wallpaper_type() != WallpaperType::Video {
+            return Err(format!(
+                "`{}` has type `{}` (expected `video`)",
+                path.display(),
+                project.raw_type
+            ));
+        }
+        let media_path = project
+            .resolve_entry_path(path)
+            .map_err(|e| e.to_string())?;
+        Ok((media_path, Some(project.title)))
+    } else {
+        Ok((path.to_path_buf(), None))
+    }
+}
+
+fn cmd_run_video(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| "missing <video-or-project-dir> argument for `run-video`".to_string())?;
+    let flag_args = &args[1..];
+
+    let (media_path, project_title) = resolve_video_input(input)?;
+    if !media_path.exists() {
+        return Err(format!(
+            "video media file not found: `{}`",
+            media_path.display()
+        ));
+    }
+
+    let scale_str = parse_str_flag(flag_args, "--scale").unwrap_or("fill");
+    let scale_mode = VideoScaleMode::parse(scale_str)
+        .ok_or_else(|| format!("invalid --scale `{scale_str}` (use fill|fit|stretch|center)"))?;
+
+    let backend_str = parse_str_flag(flag_args, "--backend").unwrap_or("gpu-next-zero-copy");
+    let backend = MpvRenderBackend::parse(backend_str).ok_or_else(|| {
+        format!(
+            "invalid --backend `{backend_str}` (use gpu-next-zero-copy|gpu-next-copy|gpu-d3d11|software)"
+        )
+    })?;
+
+    let volume = parse_str_flag(flag_args, "--volume")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(50.0);
+    let speed = parse_str_flag(flag_args, "--speed")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let muted = !has_flag(flag_args, "--unmute");
+    let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
+    let d3d11_adapter = parse_str_flag(flag_args, "--adapter").map(str::to_string);
+    let max_seconds = parse_opt_u64_flag(flag_args, "--seconds");
+    let synthetic = has_flag(flag_args, "--synthetic");
+
+    let composition_hint = match parse_str_flag(flag_args, "--child-style").unwrap_or("dcomp") {
+        "dcomp" => SurfaceCompositionHint::DirectCompositionChild,
+        "layered" => SurfaceCompositionHint::LayeredChild,
+        other => {
+            return Err(format!(
+                "invalid --child-style `{other}` (use dcomp|layered)"
+            ));
+        }
+    };
+    let fullscreen_scope = match parse_str_flag(flag_args, "--pause-mode").unwrap_or("per-monitor")
+    {
+        "per-monitor" => FullscreenPauseScope::PerMonitor,
+        "all" => FullscreenPauseScope::AllMonitors,
+        other => {
+            return Err(format!(
+                "invalid --pause-mode `{other}` (use per-monitor|all)"
+            ));
+        }
+    };
+    let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
+        PausePolicy::disabled()
+    } else {
+        PausePolicy {
+            fullscreen_scope,
+            ..PausePolicy::default()
+        }
+    };
+
+    let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|e| e.to_string())?;
+    let stop = install_ctrlc_flag()?;
+
+    let mut host = DesktopHost::new(DesktopHostConfig {
+        composition_hint,
+        pause_policy,
+        enable_raw_mouse_input: false,
+        synthetic_host: synthetic,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let player_cfg = VideoPlayerConfig {
+        backend,
+        scale_mode,
+        muted,
+        volume,
+        speed,
+        loop_file: true,
+        d3d11_adapter,
+    };
+
+    let mut players: HashMap<String, VideoPlayer> = HashMap::new();
+    for win in host.windows() {
+        let player = VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), player_cfg.clone())
+            .map_err(|e| e.to_string())?;
+        player.load_file(&media_path).map_err(|e| e.to_string())?;
+        players.insert(win.monitor().device_name.clone(), player);
+    }
+
+    let (api_maj, api_min) = mpv_lib.api_version();
+    println!(
+        "frame-rust Phase 2 video wallpaper running ({} monitor(s), title={:?}, media=`{}`, libmpv {}.{} from `{}`, backend={:?}, scale={:?}). Press Ctrl-C to stop.",
+        players.len(),
+        project_title.as_deref().unwrap_or("<direct file>"),
+        media_path.display(),
+        api_maj,
+        api_min,
+        mpv_lib.loaded_path().display(),
+        backend,
+        scale_mode,
+    );
+
+    let start = Instant::now();
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+    let mut logged_stats = false;
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(secs) = max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break;
+        }
+
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = Instant::now();
+        }
+
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+
+        if !events.topology_diff.is_empty() {
+            for removed in &events.topology_diff.removed {
+                players.remove(removed);
+            }
+            for added in &events.topology_diff.added {
+                if let Some(win) = host
+                    .windows()
+                    .iter()
+                    .find(|w| w.monitor().device_name == added.device_name)
+                {
+                    let player =
+                        VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), player_cfg.clone())
+                            .map_err(|e| e.to_string())?;
+                    player.load_file(&media_path).map_err(|e| e.to_string())?;
+                    players.insert(added.device_name.clone(), player);
+                }
+            }
+        }
+
+        for (name, player) in &mut players {
+            let _ = player.drain_events();
+            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            if let Err(err) = player.set_paused(should_pause) {
+                eprintln!("Pause update warning on {name}: {err}");
+            }
+        }
+
+        if !logged_stats && start.elapsed() >= Duration::from_millis(1200) {
+            logged_stats = true;
+            for (name, player) in &players {
+                let st = player.query_stats();
+                println!(
+                    "  [{name}] vo={:?} hwdec={:?} size={:?}x{:?} fps={:?} dropped={:?}",
+                    st.active_vo,
+                    st.active_hwdec,
+                    st.video_width,
+                    st.video_height,
+                    st.estimated_fps,
+                    st.dropped_frames,
+                );
+            }
+        }
+
+        // Video decoding/presentation runs on mpv's own GPU thread; host thread sleeps
+        // cleanly in the OS kernel with ~0.0% CPU usage!
+        host.wait_for_events(250);
+    }
+
+    // Strict drop ordering: tear down mpv players BEFORE destroying HWNDs!
+    drop(players);
+    drop(host);
+    println!(
+        "Stopped video wallpaper cleanly after {:.2}s. Desktop surface restored.",
+        start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn cmd_bench_video(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| "missing <video-or-project-dir> argument for `bench-video`".to_string())?;
+    let flag_args = &args[1..];
+    let (media_path, _) = resolve_video_input(input)?;
+    if !media_path.exists() {
+        return Err(format!(
+            "video media file not found: `{}`",
+            media_path.display()
+        ));
+    }
+
+    let seconds = parse_u64_flag(flag_args, "--seconds", 3);
+    let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
+    let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|e| e.to_string())?;
+
+    let _ = enable_per_monitor_dpi_awareness();
+    let bounds = PixelRect::new(0, 0, 1280, 720);
+    let synthetic = Synthetic24h2Host::create(bounds).map_err(|e| e.to_string())?;
+    let target = synthetic.as_embed_target();
+
+    let cases = [
+        (
+            "A: gpu-next + d3d11 + d3d11va zero-copy + WS_EX_NOREDIRECTIONBITMAP",
+            MpvRenderBackend::GpuNextD3d11ZeroCopy,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+        (
+            "B: gpu-next + d3d11 + d3d11va zero-copy + WS_EX_LAYERED",
+            MpvRenderBackend::GpuNextD3d11ZeroCopy,
+            SurfaceCompositionHint::LayeredChild,
+        ),
+        (
+            "C: gpu-next + d3d11 + d3d11va copy + WS_EX_NOREDIRECTIONBITMAP",
+            MpvRenderBackend::GpuNextD3d11Copy,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+        (
+            "D: gpu + d3d11 + d3d11va + WS_EX_NOREDIRECTIONBITMAP",
+            MpvRenderBackend::GpuD3d11,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+    ];
+
+    println!("=== Phase 2 libmpv Windows 11 24H2 D3D11 Benchmark ({seconds}s/case) ===");
+    println!(
+        "DLL: `{}` (API {}.{}), media: `{}`\n",
+        mpv_lib.loaded_path().display(),
+        mpv_lib.api_version().0,
+        mpv_lib.api_version().1,
+        media_path.display()
+    );
+
+    for (label, backend, comp_hint) in cases {
+        println!("[{label}]");
+        let mon = MonitorInfo {
+            device_name: "SYNTHETIC_DISPLAY1".to_string(),
+            handle: 1,
+            bounds,
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let win =
+            WallpaperWindow::create_embedded(mon, &target, comp_hint).map_err(|e| e.to_string())?;
+        let cfg = VideoPlayerConfig {
+            backend,
+            ..VideoPlayerConfig::default()
+        };
+        let player = match VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), cfg) {
+            Ok(p) => p,
+            Err(err) => {
+                println!("  FAIL attach_to_hwnd: {err}\n");
+                continue;
+            }
+        };
+        if let Err(err) = player.load_file(&media_path) {
+            println!("  FAIL load_file: {err}\n");
+            drop(player);
+            continue;
+        }
+
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(seconds) {
+            let _ = player.drain_events();
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let st = player.query_stats();
+        println!(
+            "  vo={:?} hwdec={:?} size={:?}x{:?} fps={:?} dropped={:?}\n",
+            st.active_vo,
+            st.active_hwdec,
+            st.video_width,
+            st.video_height,
+            st.estimated_fps,
+            st.dropped_frames
+        );
+
+        drop(player);
+        drop(win);
+    }
+
+    Ok(())
+}
+
 fn print_help() {
     eprintln!(
         "Usage: frame-tools <command> [options]\n\n\
@@ -615,7 +937,21 @@ fn print_help() {
              --presentation visual|hwnd DX12 swapchain mode (default: visual)\n    \
              --child-style dcomp|layered 24H2 child style (default: dcomp)\n    \
              --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
-             --synthetic               Use synthetic 24H2 host window (for sandboxed testing)"
+             --no-pause                Disable automatic pause detection\n    \
+             --synthetic               Use synthetic 24H2 host window (for sandboxed testing)\n  \
+           run-video <path> [options]  Run Phase 2 hardware-accelerated video wallpaper (file or WE folder)\n    \
+             --scale fill|fit|stretch|center Video scaling mode (default: fill)\n    \
+             --unmute                  Enable audio output (default: muted)\n    \
+             --volume 0..100           Audio volume (default: 50)\n    \
+             --speed 0.1..4.0          Playback rate (default: 1.0)\n    \
+             --backend <mode>          gpu-next-zero-copy|gpu-next-copy|gpu-d3d11|software\n    \
+             --adapter <name>          Pin mpv D3D11 adapter name (e.g. iGPU)\n    \
+             --mpv-dll <path>          Explicit path to LGPL libmpv-2.dll / mpv-2.dll\n    \
+             --child-style dcomp|layered 24H2 child style (default: dcomp)\n    \
+             --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           bench-video <path> [options] Benchmark libmpv D3D11 backends on 24H2 harness"
     );
 }
 

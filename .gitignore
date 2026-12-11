@@ -15,6 +15,7 @@ desktop.ini
 /tests/fixtures/*
 !/tests/fixtures/README.md
 /tests/output/
+/third_party/mpv/*.dll
 *.pkg
 *.tex
 *.mp4
