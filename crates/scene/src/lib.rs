@@ -1,12 +1,20 @@
 //! Data model for `project.json`, `scene.json`, materials, effects,
 //! particle systems, puppet rigs, and Steam library resolution.
 
+pub mod material;
 pub mod project;
+pub mod scene;
 pub mod steam;
 
+pub use material::{MaterialDefinition, MaterialPass, ModelDefinition};
 pub use project::{
     ComboOption, ProjectError, ProjectGeneral, ProjectProperty, Result, WallpaperProject,
     WallpaperType,
+};
+pub use scene::{
+    BoundPropertyValue, DynamicValue, EffectPassOverride, OrthogonalProjection, SceneCamera,
+    SceneDocument, SceneEffect, SceneGeneral, SceneObject, SceneObjectKind, parse_vec2_str,
+    parse_vec3_str,
 };
 pub use steam::{WALLPAPER_ENGINE_APP_ID, WallpaperEnginePaths, parse_steam_library_paths};
 

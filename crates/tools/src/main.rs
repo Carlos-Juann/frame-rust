@@ -1,6 +1,8 @@
 //! Developer CLI utilities (desktop embedding probes, GPU swapchain
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
+mod phase4a;
+
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,9 @@ fn main() -> ExitCode {
         "run-color" => cmd_run_color(&args[1..]),
         "run-video" => cmd_run_video(&args[1..]),
         "bench-video" => cmd_bench_video(&args[1..]),
+        "pkg-extract" => phase4a::cmd_pkg_extract(&args[1..]),
+        "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
+        "scene-dump" => phase4a::cmd_scene_dump(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -951,7 +956,10 @@ fn print_help() {
              --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
              --seconds N               Auto-exit after N seconds\n    \
              --synthetic               Use synthetic 24H2 host window\n  \
-           bench-video <path> [options] Benchmark libmpv D3D11 backends on 24H2 harness"
+           bench-video <path> [options] Benchmark libmpv D3D11 backends on 24H2 harness\n  \
+           pkg-extract <pkg> <out-dir> Extract all files from a .pkg archive safely\n  \
+           tex-to-png <in> <out-dir>   Convert .tex (file, folder, or .pkg) to PNG & audit formats\n  \
+           scene-dump <in>             Dump scene.json / materials / effects & unknown-field audit"
     );
 }
 

@@ -1,0 +1,603 @@
+//! Clean-room `serde` data model for Wallpaper Engine `scene.json` with explicit
+//! tracking of every unmodeled/unknown field (never silently dropped).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Parses a space-separated Wallpaper Engine vector string (e.g. `"960 540 0"` -> `[960.0, 540.0, 0.0]`).
+#[must_use]
+pub fn parse_vec3_str(s: &str) -> Option<[f32; 3]> {
+    let mut parts = s.split_whitespace();
+    let x = parts.next()?.parse::<f32>().ok()?;
+    let y = parts.next()?.parse::<f32>().ok()?;
+    let z = parts.next()?.parse::<f32>().ok()?;
+    Some([x, y, z])
+}
+
+/// Parses a space-separated 2D vector string (e.g. `"1920 1080"` -> `[1920.0, 1080.0]`).
+#[must_use]
+pub fn parse_vec2_str(s: &str) -> Option<[f32; 2]> {
+    let mut parts = s.split_whitespace();
+    let x = parts.next()?.parse::<f32>().ok()?;
+    let y = parts.next()?.parse::<f32>().ok()?;
+    Some([x, y])
+}
+
+/// A scene property value that may appear as either a literal JSON value (`1.0`, `true`, `"0 0 0"`)
+/// or a structured binding object (`{ "value": ..., "user": "...", "script": "...", "animation": ... }`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum DynamicValue {
+    /// Bound property object with optional user property, SceneScript, or timeline animation.
+    Bound(Box<BoundPropertyValue>),
+    /// Plain literal JSON value (number, bool, string, array, null).
+    Literal(Value),
+}
+
+impl DynamicValue {
+    /// Returns the underlying base value.
+    #[must_use]
+    pub fn base_value(&self) -> Option<&Value> {
+        match self {
+            Self::Bound(b) => b.value.as_ref(),
+            Self::Literal(v) => Some(v),
+        }
+    }
+
+    /// Returns `true` if this property carries a SceneScript expression.
+    #[must_use]
+    pub fn has_script(&self) -> bool {
+        matches!(self, Self::Bound(b) if b.script.is_some())
+    }
+
+    /// Returns the bound user property name if present.
+    #[must_use]
+    pub fn user_binding(&self) -> Option<&str> {
+        match self {
+            Self::Bound(b) => b.user.as_deref(),
+            Self::Literal(_) => None,
+        }
+    }
+
+    /// Collects any unknown keys inside a `Bound` object.
+    pub fn collect_unknown_fields(&self, prefix: &str, out: &mut Vec<String>) {
+        if let Self::Bound(b) = self {
+            for key in b.unknown_fields.keys() {
+                out.push(format!("{prefix}.{key}"));
+            }
+        }
+    }
+}
+
+/// Object form of a [`DynamicValue`] binding in `scene.json`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct BoundPropertyValue {
+    /// Base/fallback value.
+    #[serde(default)]
+    pub value: Option<Value>,
+    /// User property key from `project.json` (may be string or nested binding object in some versions).
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Inline SceneScript JavaScript source.
+    #[serde(default)]
+    pub script: Option<String>,
+    /// Script properties object (`scriptproperties`).
+    #[serde(default)]
+    pub scriptproperties: Option<Value>,
+    /// Keyframe timeline animation payload.
+    #[serde(default)]
+    pub animation: Option<Value>,
+    /// Any unmodeled binding metadata keys.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+/// Root `scene.json` document.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SceneDocument {
+    /// Camera eye/center/up definition.
+    #[serde(default)]
+    pub camera: SceneCamera,
+    /// Global scene rendering, projection, parallax, and bloom settings.
+    #[serde(default)]
+    pub general: SceneGeneral,
+    /// Ordered scene object nodes (layers, particles, lights, text, sound).
+    #[serde(default)]
+    pub objects: Vec<SceneObject>,
+    /// Optional scene format version integer.
+    #[serde(default)]
+    pub version: Option<u32>,
+    /// Any unmodeled top-level fields in `scene.json`.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl SceneDocument {
+    /// Parses a `scene.json` string.
+    pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// Traverses the entire parsed scene and returns every unrecognized JSON field path.
+    #[must_use]
+    pub fn collect_all_unknown_fields(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in self.unknown_fields.keys() {
+            out.push(key.clone());
+        }
+        self.camera.collect_unknown_fields("camera", &mut out);
+        self.general.collect_unknown_fields("general", &mut out);
+        for (idx, obj) in self.objects.iter().enumerate() {
+            obj.collect_unknown_fields(&format!("objects[{idx}]"), &mut out);
+        }
+        out
+    }
+}
+
+/// `camera` block in `scene.json`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SceneCamera {
+    /// Look-at target `"x y z"`.
+    #[serde(default)]
+    pub center: Option<String>,
+    /// Camera eye position `"x y z"`.
+    #[serde(default)]
+    pub eye: Option<String>,
+    /// Up vector `"x y z"`.
+    #[serde(default)]
+    pub up: Option<String>,
+    /// Any unmodeled camera fields.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl SceneCamera {
+    fn collect_unknown_fields(&self, prefix: &str, out: &mut Vec<String>) {
+        for key in self.unknown_fields.keys() {
+            out.push(format!("{prefix}.{key}"));
+        }
+    }
+}
+
+/// `general.orthogonalprojection` dimensions.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct OrthogonalProjection {
+    /// Logical scene canvas width.
+    #[serde(default)]
+    pub width: u32,
+    /// Logical scene canvas height.
+    #[serde(default)]
+    pub height: u32,
+    /// Any unmodeled projection fields.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+/// `general` block in `scene.json`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SceneGeneral {
+    /// Ambient light RGB string.
+    #[serde(default)]
+    pub ambientcolor: Option<DynamicValue>,
+    /// Skylight RGB string.
+    #[serde(default)]
+    pub skylightcolor: Option<DynamicValue>,
+    /// Background clear color RGB string.
+    #[serde(default)]
+    pub clearcolor: Option<DynamicValue>,
+    /// Whether to clear the backbuffer before drawing.
+    #[serde(default)]
+    pub clearenabled: Option<bool>,
+    /// Enable bloom post-processing.
+    #[serde(default)]
+    pub bloom: Option<DynamicValue>,
+    /// Bloom strength.
+    #[serde(default)]
+    pub bloomstrength: Option<DynamicValue>,
+    /// Bloom luminance threshold.
+    #[serde(default)]
+    pub bloomthreshold: Option<DynamicValue>,
+    /// Bloom tint RGB.
+    #[serde(default)]
+    pub bloomtint: Option<DynamicValue>,
+    /// HDR bloom feather.
+    #[serde(default)]
+    pub bloomhdrfeather: Option<DynamicValue>,
+    /// HDR bloom iterations.
+    #[serde(default)]
+    pub bloomhdriterations: Option<DynamicValue>,
+    /// HDR bloom scatter.
+    #[serde(default)]
+    pub bloomhdrscatter: Option<DynamicValue>,
+    /// HDR bloom strength.
+    #[serde(default)]
+    pub bloomhdrstrength: Option<DynamicValue>,
+    /// HDR bloom threshold.
+    #[serde(default)]
+    pub bloomhdrthreshold: Option<DynamicValue>,
+    /// Enable camera fade-in.
+    #[serde(default)]
+    pub camerafade: Option<bool>,
+    /// Enable mouse parallax.
+    #[serde(default)]
+    pub cameraparallax: Option<DynamicValue>,
+    /// Parallax amount.
+    #[serde(default)]
+    pub cameraparallaxamount: Option<DynamicValue>,
+    /// Parallax delay.
+    #[serde(default)]
+    pub cameraparallaxdelay: Option<DynamicValue>,
+    /// Parallax mouse influence.
+    #[serde(default)]
+    pub cameraparallaxmouseinfluence: Option<DynamicValue>,
+    /// Editor camera preview flag.
+    #[serde(default)]
+    pub camerapreview: Option<bool>,
+    /// Camera shake enabled.
+    #[serde(default)]
+    pub camerashake: Option<DynamicValue>,
+    /// Camera shake amplitude.
+    #[serde(default)]
+    pub camerashakeamplitude: Option<DynamicValue>,
+    /// Camera shake roughness.
+    #[serde(default)]
+    pub camerashakeroughness: Option<DynamicValue>,
+    /// Camera shake speed.
+    #[serde(default)]
+    pub camerashakespeed: Option<DynamicValue>,
+    /// Perspective field of view.
+    #[serde(default)]
+    pub fov: Option<f32>,
+    /// Near clip plane.
+    #[serde(default)]
+    pub nearz: Option<f32>,
+    /// Far clip plane.
+    #[serde(default)]
+    pub farz: Option<f32>,
+    /// Orthographic canvas dimensions.
+    #[serde(default)]
+    pub orthogonalprojection: Option<OrthogonalProjection>,
+    /// Global scene zoom factor.
+    #[serde(default)]
+    pub zoom: Option<f32>,
+    /// HDR rendering toggle.
+    #[serde(default)]
+    pub hdr: Option<bool>,
+    /// Any unmodeled `general` fields.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl SceneGeneral {
+    fn collect_unknown_fields(&self, prefix: &str, out: &mut Vec<String>) {
+        for key in self.unknown_fields.keys() {
+            out.push(format!("{prefix}.{key}"));
+        }
+        if let Some(proj) = &self.orthogonalprojection {
+            for key in proj.unknown_fields.keys() {
+                out.push(format!("{prefix}.orthogonalprojection.{key}"));
+            }
+        }
+    }
+}
+
+/// High-level classification of a [`SceneObject`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SceneObjectKind {
+    /// Image / model / solid / compose layer.
+    ImageOrModel,
+    /// Particle emitter layer.
+    Particle,
+    /// Sound layer.
+    Sound,
+    /// Text layer.
+    Text,
+    /// Dynamic light layer.
+    Light,
+    /// Empty / group / unrecognized node.
+    Other,
+}
+
+/// Single node inside `scene.json` `objects[]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SceneObject {
+    /// Unique numeric object ID.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Human-readable layer name.
+    #[serde(default)]
+    pub name: String,
+    /// Optional parent object ID.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// Model JSON path (`models/*.json`) for image/puppet layers.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Particle JSON path (`particles/*.json`).
+    #[serde(default)]
+    pub particle: Option<String>,
+    /// Sound asset paths.
+    #[serde(default)]
+    pub sound: Vec<String>,
+    /// Text payload for text layers.
+    #[serde(default)]
+    pub text: Option<DynamicValue>,
+    /// Light type (`point`, `spot`, `directional`, ...).
+    #[serde(default)]
+    pub light: Option<String>,
+    /// Position `"x y z"` (or bound property/script).
+    #[serde(default)]
+    pub origin: Option<DynamicValue>,
+    /// Scale `"x y z"`.
+    #[serde(default)]
+    pub scale: Option<DynamicValue>,
+    /// Euler angles `"x y z"`.
+    #[serde(default)]
+    pub angles: Option<DynamicValue>,
+    /// Explicit size `"w h"`.
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Parallax depth `"x y"`.
+    #[serde(default)]
+    pub parallax_depth: Option<String>,
+    /// Alternate camelCase key (`parallaxDepth`) used in `scene.json`.
+    #[serde(rename = "parallaxDepth", default)]
+    pub parallax_depth_camel: Option<String>,
+    /// Layer alignment (`center`, `left`, `right`, ...).
+    #[serde(default)]
+    pub alignment: Option<String>,
+    /// Layer visibility.
+    #[serde(default)]
+    pub visible: Option<DynamicValue>,
+    /// Layer opacity (`0.0..1.0`).
+    #[serde(default)]
+    pub alpha: Option<DynamicValue>,
+    /// Tint color `"r g b"`.
+    #[serde(default)]
+    pub color: Option<DynamicValue>,
+    /// Brightness multiplier.
+    #[serde(default)]
+    pub brightness: Option<DynamicValue>,
+    /// Color blend mode index.
+    #[serde(rename = "colorBlendMode", default)]
+    pub color_blend_mode: Option<i32>,
+    /// Solid color layer flag.
+    #[serde(default)]
+    pub solid: Option<bool>,
+    /// Copy framebuffer background before effects.
+    #[serde(default)]
+    pub copybackground: Option<bool>,
+    /// Fullscreen layer flag.
+    #[serde(default)]
+    pub fullscreen: Option<bool>,
+    /// Perspective projection flag.
+    #[serde(default)]
+    pub perspective: Option<bool>,
+    /// Depth/locking flags from editor.
+    #[serde(default)]
+    pub locktransforms: Option<bool>,
+    /// Attached multi-pass shader effects.
+    #[serde(default)]
+    pub effects: Vec<SceneEffect>,
+    /// Optional particle instance overrides.
+    #[serde(default)]
+    pub instanceoverride: Option<Value>,
+    /// Optional animation layers (puppet rigs).
+    #[serde(default)]
+    pub animationlayers: Vec<Value>,
+    /// Sound playback mode (`loop`, `random`, ...).
+    #[serde(default)]
+    pub playbackmode: Option<String>,
+    /// Sound volume.
+    #[serde(default)]
+    pub volume: Option<DynamicValue>,
+    /// Light radius / intensity.
+    #[serde(default)]
+    pub radius: Option<DynamicValue>,
+    /// Light intensity.
+    #[serde(default)]
+    pub intensity: Option<DynamicValue>,
+    /// Text font & pointsize.
+    #[serde(default)]
+    pub font: Option<String>,
+    /// Text point size.
+    #[serde(default)]
+    pub pointsize: Option<DynamicValue>,
+    /// Any unmodeled object fields (never silently discarded!).
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl SceneObject {
+    /// Classifies this scene object by its primary payload field.
+    #[must_use]
+    pub fn kind(&self) -> SceneObjectKind {
+        if self.particle.is_some() {
+            SceneObjectKind::Particle
+        } else if !self.sound.is_empty() {
+            SceneObjectKind::Sound
+        } else if self.text.is_some() {
+            SceneObjectKind::Text
+        } else if self.light.is_some() {
+            SceneObjectKind::Light
+        } else if self.image.is_some() || self.solid == Some(true) {
+            SceneObjectKind::ImageOrModel
+        } else {
+            SceneObjectKind::Other
+        }
+    }
+
+    /// Counts how many properties on this object carry SceneScript snippets.
+    #[must_use]
+    pub fn script_binding_count(&self) -> usize {
+        let props = [
+            &self.origin,
+            &self.scale,
+            &self.angles,
+            &self.visible,
+            &self.alpha,
+            &self.color,
+            &self.brightness,
+            &self.text,
+            &self.volume,
+            &self.radius,
+            &self.intensity,
+            &self.pointsize,
+        ];
+        let mut count = props
+            .iter()
+            .filter(|p| p.as_ref().is_some_and(DynamicValue::has_script))
+            .count();
+        for eff in &self.effects {
+            if eff.visible.as_ref().is_some_and(DynamicValue::has_script) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn collect_unknown_fields(&self, prefix: &str, out: &mut Vec<String>) {
+        for key in self.unknown_fields.keys() {
+            out.push(format!("{prefix}.{key}"));
+        }
+        for (name, field) in [
+            ("origin", &self.origin),
+            ("scale", &self.scale),
+            ("angles", &self.angles),
+            ("visible", &self.visible),
+            ("alpha", &self.alpha),
+            ("color", &self.color),
+        ] {
+            if let Some(dv) = field {
+                dv.collect_unknown_fields(&format!("{prefix}.{name}"), out);
+            }
+        }
+        for (idx, eff) in self.effects.iter().enumerate() {
+            eff.collect_unknown_fields(&format!("{prefix}.effects[{idx}]"), out);
+        }
+    }
+}
+
+/// Effect attached to a [`SceneObject`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SceneEffect {
+    /// Relative path to effect definition JSON (e.g. `"effects/waterwaves/effect.json"`).
+    #[serde(default)]
+    pub file: String,
+    /// Optional effect ID.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Effect visibility (literal bool or bound property/script).
+    #[serde(default)]
+    pub visible: Option<DynamicValue>,
+    /// Per-pass uniform, combo, and texture overrides.
+    #[serde(default)]
+    pub passes: Vec<EffectPassOverride>,
+    /// Any unmodeled effect fields.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl SceneEffect {
+    fn collect_unknown_fields(&self, prefix: &str, out: &mut Vec<String>) {
+        for key in self.unknown_fields.keys() {
+            out.push(format!("{prefix}.{key}"));
+        }
+        for (idx, p) in self.passes.iter().enumerate() {
+            p.collect_unknown_fields(&format!("{prefix}.passes[{idx}]"), out);
+        }
+    }
+}
+
+/// Per-pass override block inside `objects[i].effects[j].passes[k]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EffectPassOverride {
+    /// Pass ID.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Shader combo overrides.
+    #[serde(default)]
+    pub combos: BTreeMap<String, Value>,
+    /// Constant shader uniform overrides.
+    #[serde(default)]
+    pub constantshadervalues: BTreeMap<String, Value>,
+    /// Texture slot overrides (`.tex` paths or `null` for pass-through).
+    #[serde(default)]
+    pub textures: Vec<Option<String>>,
+    /// Any unmodeled pass override fields.
+    #[serde(flatten)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl EffectPassOverride {
+    fn collect_unknown_fields(&self, prefix: &str, out: &mut Vec<String>) {
+        for key in self.unknown_fields.keys() {
+            out.push(format!("{prefix}.{key}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scene_json_with_dynamic_bindings_and_surfaces_unknown_fields() {
+        let json = r#"{
+            "camera": { "center": "960 540 0", "eye": "960 540 100", "up": "0 1 0" },
+            "general": {
+                "clearcolor": "0 0 0",
+                "bloom": true,
+                "orthogonalprojection": { "width": 1920, "height": 1080 },
+                "future_experimental_flag": 42
+            },
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "Background",
+                    "image": "models/bg.json",
+                    "origin": "960 540 0",
+                    "alpha": { "user": "bg_opacity", "value": 0.9 },
+                    "visible": { "script": "export function update(v) { return v; }", "value": true },
+                    "effects": [
+                        {
+                            "file": "effects/waterwaves/effect.json",
+                            "name": "Water Waves",
+                            "visible": true,
+                            "passes": [
+                                {
+                                    "combos": { "MASK": 1 },
+                                    "constantshadervalues": { "speed": 2.5 },
+                                    "textures": [null, "masks/water_mask.tex"]
+                                }
+                            ]
+                        }
+                    ],
+                    "unmodeled_layer_key": "hello"
+                }
+            ]
+        }"#;
+
+        let doc = SceneDocument::parse_str(json).expect("valid scene.json");
+        assert_eq!(doc.objects.len(), 1);
+        assert_eq!(doc.objects[0].kind(), SceneObjectKind::ImageOrModel);
+        assert_eq!(
+            doc.objects[0].alpha.as_ref().unwrap().user_binding(),
+            Some("bg_opacity")
+        );
+        assert_eq!(doc.objects[0].script_binding_count(), 1);
+        assert_eq!(
+            parse_vec3_str(doc.camera.center.as_deref().unwrap()),
+            Some([960.0, 540.0, 0.0])
+        );
+
+        let unknowns = doc.collect_all_unknown_fields();
+        assert!(unknowns.contains(&"general.future_experimental_flag".to_string()));
+        assert!(unknowns.contains(&"objects[0].unmodeled_layer_key".to_string()));
+    }
+}
