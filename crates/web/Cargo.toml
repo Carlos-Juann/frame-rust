@@ -7,3 +7,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+frame-scene = { version = "0.1.0", path = "../scene" }
+raw-window-handle = "0.6.2"
+serde_json = "1.0.157"
+tracing = "0.1.44"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview", "devtools"] }

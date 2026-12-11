@@ -1,0 +1,461 @@
+//! Wallpaper Engine Web Wallpaper JavaScript API compatibility shim
+//! (`docs.wallpaperengine.io/en/web/api/`).
+//!
+//! Injected synchronously before page scripts execute via WebView2's initialization script hook.
+
+use std::collections::BTreeMap;
+
+use frame_scene::WallpaperProject;
+use serde_json::{Map, Value};
+
+use crate::error::{Result, WebError};
+
+/// Playback state constants matching `window.wallpaperMediaIntegration`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MediaPlaybackState {
+    /// No media playing (`PLAYBACK_STOPPED = 0`).
+    Stopped = 0,
+    /// Media actively playing (`PLAYBACK_PLAYING = 1`).
+    Playing = 1,
+    /// Media paused (`PLAYBACK_PAUSED = 2`).
+    Paused = 2,
+}
+
+/// Media track metadata matching `window.wallpaperRegisterMediaPropertiesListener`.
+#[derive(Debug, Clone, Default)]
+pub struct MediaPropertiesEvent {
+    /// Track title.
+    pub title: String,
+    /// Track artist.
+    pub artist: String,
+    /// Optional subtitle.
+    pub sub_title: String,
+    /// Album title.
+    pub album_title: String,
+    /// Album artist.
+    pub album_artist: String,
+    /// Genre tags.
+    pub genres: String,
+    /// Content type (`music`, `video`, ...).
+    pub content_type: String,
+}
+
+/// Media timeline snapshot matching `window.wallpaperRegisterMediaTimelineListener`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MediaTimelineEvent {
+    /// Current playback position in seconds.
+    pub position: f64,
+    /// Total media duration in seconds.
+    pub duration: f64,
+}
+
+/// Media thumbnail + extracted accent colors matching `window.wallpaperRegisterMediaThumbnailListener`.
+#[derive(Debug, Clone, Default)]
+pub struct MediaThumbnailEvent {
+    /// Base64 data URI (e.g. `data:image/png;base64,...`).
+    pub thumbnail: String,
+    /// Primary accent hex color (`#RRGGBB`).
+    pub primary_color: String,
+    /// Secondary accent hex color.
+    pub secondary_color: String,
+    /// Tertiary accent hex color.
+    pub tertiary_color: String,
+    /// Foreground text hex color.
+    pub text_color: String,
+    /// High-contrast foreground text hex color.
+    pub high_contrast_color: String,
+}
+
+/// Generates the preload JavaScript shim injected before any wallpaper script runs.
+#[must_use]
+pub fn build_preload_shim_js(
+    initial_user_props_json: &str,
+    initial_general_props_json: &str,
+) -> String {
+    format!(
+        r#"
+(function() {{
+  if (window.__frameWeShimInstalled) return;
+  window.__frameWeShimInstalled = true;
+
+  const state = {{
+    audioListeners: [],
+    mediaStatusListeners: [],
+    mediaPropertiesListeners: [],
+    mediaPlaybackListeners: [],
+    mediaTimelineListeners: [],
+    mediaThumbnailListeners: [],
+    randomFileCallbacks: Object.create(null),
+    nextRandomReqId: 1,
+    initialUserProps: {initial_user_props_json},
+    initialGeneralProps: {initial_general_props_json},
+    initialDelivered: false,
+  }};
+
+  window.wallpaperMediaIntegration = Object.freeze({{
+    PLAYBACK_STOPPED: 0,
+    PLAYBACK_PLAYING: 1,
+    PLAYBACK_PAUSED: 2,
+    playback: Object.freeze({{
+      STOPPED: 0,
+      PLAYING: 1,
+      PAUSED: 2,
+    }}),
+  }});
+
+  window.wallpaperRegisterAudioListener = function(callback) {{
+    if (typeof callback === "function") {{
+      state.audioListeners.push(callback);
+    }}
+  }};
+
+  window.wallpaperRegisterMediaStatusListener = function(callback) {{
+    if (typeof callback === "function") {{
+      state.mediaStatusListeners.push(callback);
+    }}
+  }};
+
+  window.wallpaperRegisterMediaPropertiesListener = function(callback) {{
+    if (typeof callback === "function") {{
+      state.mediaPropertiesListeners.push(callback);
+    }}
+  }};
+
+  window.wallpaperRegisterMediaPlaybackListener = function(callback) {{
+    if (typeof callback === "function") {{
+      state.mediaPlaybackListeners.push(callback);
+    }}
+  }};
+
+  window.wallpaperRegisterMediaTimelineListener = function(callback) {{
+    if (typeof callback === "function") {{
+      state.mediaTimelineListeners.push(callback);
+    }}
+  }};
+
+  window.wallpaperRegisterMediaThumbnailListener = function(callback) {{
+    if (typeof callback === "function") {{
+      state.mediaThumbnailListeners.push(callback);
+    }}
+  }};
+
+  window.wallpaperRequestRandomFileForProperty = function(propertyName, callback) {{
+    const id = state.nextRandomReqId++;
+    if (typeof callback === "function") {{
+      state.randomFileCallbacks[id] = callback;
+    }}
+    if (window.ipc && typeof window.ipc.postMessage === "function") {{
+      window.ipc.postMessage(JSON.stringify({{
+        type: "requestRandomFile",
+        id: id,
+        propertyName: String(propertyName || ""),
+      }}));
+    }}
+  }};
+
+  // Match WE security behavior: block live microphone/camera access via getUserMedia.
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {{
+    navigator.mediaDevices.getUserMedia = function() {{
+      return Promise.reject(new DOMException("Blocked in wallpaper environment", "NotAllowedError"));
+    }};
+  }}
+
+  function deliverInitialProperties() {{
+    if (state.initialDelivered) return;
+    const listener = window.wallpaperPropertyListener;
+    if (!listener || typeof listener !== "object") return;
+    state.initialDelivered = true;
+    try {{
+      if (typeof listener.applyGeneralProperties === "function") {{
+        listener.applyGeneralProperties(state.initialGeneralProps);
+      }}
+      if (typeof listener.applyUserProperties === "function") {{
+        listener.applyUserProperties(state.initialUserProps);
+      }}
+    }} catch (err) {{
+      console.error("[frame-web] initial wallpaperPropertyListener error:", err);
+    }}
+  }}
+
+  document.addEventListener("DOMContentLoaded", deliverInitialProperties);
+  window.addEventListener("load", deliverInitialProperties);
+
+  window.__frameBridge = {{
+    deliverInitial: deliverInitialProperties,
+    applyUserProperties: function(props) {{
+      state.initialUserProps = Object.assign({{}}, state.initialUserProps, props);
+      const l = window.wallpaperPropertyListener;
+      if (l && typeof l.applyUserProperties === "function") {{
+        l.applyUserProperties(props);
+      }}
+    }},
+    applyGeneralProperties: function(props) {{
+      state.initialGeneralProps = Object.assign({{}}, state.initialGeneralProps, props);
+      const l = window.wallpaperPropertyListener;
+      if (l && typeof l.applyGeneralProperties === "function") {{
+        l.applyGeneralProperties(props);
+      }}
+    }},
+    setPaused: function(isPaused) {{
+      const l = window.wallpaperPropertyListener;
+      if (l && typeof l.setPaused === "function") {{
+        l.setPaused(Boolean(isPaused));
+      }}
+    }},
+    directoryFilesAddedOrChanged: function(propertyName, changedFiles) {{
+      const l = window.wallpaperPropertyListener;
+      if (l && typeof l.userDirectoryFilesAddedOrChanged === "function") {{
+        l.userDirectoryFilesAddedOrChanged(propertyName, changedFiles);
+      }}
+    }},
+    directoryFilesRemoved: function(propertyName, removedFiles) {{
+      const l = window.wallpaperPropertyListener;
+      if (l && typeof l.userDirectoryFilesRemoved === "function") {{
+        l.userDirectoryFilesRemoved(propertyName, removedFiles);
+      }}
+    }},
+    resolveRandomFile: function(id, propertyName, filePath) {{
+      const cb = state.randomFileCallbacks[id];
+      delete state.randomFileCallbacks[id];
+      if (typeof cb === "function") {{
+        cb(propertyName, filePath);
+      }}
+    }},
+    dispatchAudio: function(samples128) {{
+      for (let i = 0; i < state.audioListeners.length; i++) {{
+        try {{
+          state.audioListeners[i](samples128);
+        }} catch (_) {{}}
+      }}
+    }},
+    dispatchMediaStatus: function(enabled) {{
+      const ev = {{ enabled: Boolean(enabled) }};
+      for (const cb of state.mediaStatusListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
+    }},
+    dispatchMediaProperties: function(ev) {{
+      for (const cb of state.mediaPropertiesListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
+    }},
+    dispatchMediaPlayback: function(playbackState) {{
+      const ev = {{ state: playbackState }};
+      for (const cb of state.mediaPlaybackListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
+    }},
+    dispatchMediaTimeline: function(position, duration) {{
+      const ev = {{ position: position, duration: duration }};
+      for (const cb of state.mediaTimelineListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
+    }},
+    dispatchMediaThumbnail: function(ev) {{
+      for (const cb of state.mediaThumbnailListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
+    }},
+    dispatchMouseMove: function(clientX, clientY) {{
+      const target = document.elementFromPoint(clientX, clientY) || document.body || window;
+      const ev = new MouseEvent("mousemove", {{
+        bubbles: true,
+        cancelable: true,
+        clientX: clientX,
+        clientY: clientY,
+      }});
+      target.dispatchEvent(ev);
+    }},
+  }};
+
+  // Notify host once the document finishes parsing so Rust knows the bridge is live.
+  document.addEventListener("DOMContentLoaded", function() {{
+    if (window.ipc && typeof window.ipc.postMessage === "function") {{
+      window.ipc.postMessage(JSON.stringify({{ type: "domReady" }}));
+    }}
+  }});
+}})();
+"#
+    )
+}
+
+/// Converts a parsed [`WallpaperProject`]'s `properties` map into the JSON structure
+/// expected by `window.wallpaperPropertyListener.applyUserProperties(props)`.
+#[must_use]
+pub fn project_properties_to_js_map(project: &WallpaperProject) -> Map<String, Value> {
+    let mut map = Map::new();
+    for (key, prop) in project.all_properties() {
+        let mut entry = Map::new();
+        entry.insert("value".to_string(), prop.value.clone());
+        if !prop.property_type.is_empty() {
+            entry.insert(
+                "type".to_string(),
+                Value::String(prop.property_type.clone()),
+            );
+        }
+        map.insert(key.clone(), Value::Object(entry));
+    }
+    map
+}
+
+/// Builds a JS call updating user properties (`applyUserProperties`).
+pub fn build_apply_user_properties_js(props: &BTreeMap<String, Value>) -> Result<String> {
+    let mut obj = Map::new();
+    for (k, v) in props {
+        let mut inner = Map::new();
+        inner.insert("value".to_string(), v.clone());
+        obj.insert(k.clone(), Value::Object(inner));
+    }
+    let json = serde_json::to_string(&Value::Object(obj))
+        .map_err(|e| WebError::Serialization(e.to_string()))?;
+    Ok(format!(
+        "window.__frameBridge && window.__frameBridge.applyUserProperties({json});"
+    ))
+}
+
+/// Builds a JS call updating general settings (`fps`, `language`).
+pub fn build_apply_general_properties_js(fps: u32, language: &str) -> Result<String> {
+    let payload = serde_json::json!({
+        "fps": fps,
+        "language": language,
+    });
+    let json =
+        serde_json::to_string(&payload).map_err(|e| WebError::Serialization(e.to_string()))?;
+    Ok(format!(
+        "window.__frameBridge && window.__frameBridge.applyGeneralProperties({json});"
+    ))
+}
+
+/// Builds a JS call notifying pause/resume (`setPaused`).
+#[must_use]
+pub fn build_set_paused_js(paused: bool) -> String {
+    format!(
+        "window.__frameBridge && window.__frameBridge.setPaused({});",
+        if paused { "true" } else { "false" }
+    )
+}
+
+/// Builds a JS call delivering 128 stereo FFT audio floats (`0..63` L, `64..127` R).
+#[must_use]
+pub fn build_audio_dispatch_js(samples: &[f32; 128]) -> String {
+    let mut out = String::with_capacity(128 * 7 + 64);
+    out.push_str("window.__frameBridge && window.__frameBridge.dispatchAudio([");
+    for (i, &v) in samples.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let clamped = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{clamped:.4}");
+    }
+    out.push_str("]);");
+    out
+}
+
+/// Builds a JS call delivering a `MediaPropertiesEvent`.
+pub fn build_media_properties_js(ev: &MediaPropertiesEvent) -> Result<String> {
+    let payload = serde_json::json!({
+        "title": ev.title,
+        "artist": ev.artist,
+        "subTitle": ev.sub_title,
+        "albumTitle": ev.album_title,
+        "albumArtist": ev.album_artist,
+        "genres": ev.genres,
+        "contentType": ev.content_type,
+    });
+    let json =
+        serde_json::to_string(&payload).map_err(|e| WebError::Serialization(e.to_string()))?;
+    Ok(format!(
+        "window.__frameBridge && window.__frameBridge.dispatchMediaProperties({json});"
+    ))
+}
+
+/// Builds a JS call delivering a `MediaThumbnailEvent`.
+pub fn build_media_thumbnail_js(ev: &MediaThumbnailEvent) -> Result<String> {
+    let payload = serde_json::json!({
+        "thumbnail": ev.thumbnail,
+        "primaryColor": ev.primary_color,
+        "secondaryColor": ev.secondary_color,
+        "tertiaryColor": ev.tertiary_color,
+        "textColor": ev.text_color,
+        "highContrastColor": ev.high_contrast_color,
+    });
+    let json =
+        serde_json::to_string(&payload).map_err(|e| WebError::Serialization(e.to_string()))?;
+    Ok(format!(
+        "window.__frameBridge && window.__frameBridge.dispatchMediaThumbnail({json});"
+    ))
+}
+
+/// Builds a JS call resolving a `wallpaperRequestRandomFileForProperty` request.
+pub fn build_resolve_random_file_js(
+    req_id: u64,
+    property_name: &str,
+    file_path: &str,
+) -> Result<String> {
+    let prop_json =
+        serde_json::to_string(property_name).map_err(|e| WebError::Serialization(e.to_string()))?;
+    let path_json =
+        serde_json::to_string(file_path).map_err(|e| WebError::Serialization(e.to_string()))?;
+    Ok(format!(
+        "window.__frameBridge && window.__frameBridge.resolveRandomFile({req_id}, {prop_json}, {path_json});"
+    ))
+}
+
+/// Builds a JS call notifying directory additions/changes (`fetchall` mode).
+pub fn build_directory_files_js(
+    property_name: &str,
+    files: &[String],
+    removed: bool,
+) -> Result<String> {
+    let prop_json =
+        serde_json::to_string(property_name).map_err(|e| WebError::Serialization(e.to_string()))?;
+    let files_json =
+        serde_json::to_string(files).map_err(|e| WebError::Serialization(e.to_string()))?;
+    let fn_name = if removed {
+        "directoryFilesRemoved"
+    } else {
+        "directoryFilesAddedOrChanged"
+    };
+    Ok(format!(
+        "window.__frameBridge && window.__frameBridge.{fn_name}({prop_json}, {files_json});"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_we_api_preload_and_dispatch_scripts() {
+        let shim = build_preload_shim_js(r#"{"speed":{"value":2}}"#, r#"{"fps":30}"#);
+        assert!(shim.contains("wallpaperRegisterAudioListener"));
+        assert!(shim.contains("wallpaperRegisterMediaPropertiesListener"));
+        assert!(shim.contains("wallpaperRequestRandomFileForProperty"));
+        assert!(shim.contains("PLAYBACK_PLAYING: 1"));
+
+        let samples = [0.25f32; 128];
+        let audio_js = build_audio_dispatch_js(&samples);
+        assert!(
+            audio_js
+                .starts_with("window.__frameBridge && window.__frameBridge.dispatchAudio([0.2500,")
+        );
+        assert!(audio_js.ends_with("0.2500]);"));
+
+        let pause_js = build_set_paused_js(true);
+        assert!(pause_js.contains("setPaused(true)"));
+    }
+
+    #[test]
+    fn converts_project_json_properties_to_we_listener_shape() {
+        let proj = WallpaperProject::parse_str(
+            r#"{
+                "title": "Clock",
+                "type": "web",
+                "file": "index.html",
+                "general": {
+                    "properties": {
+                        "clock_color": { "type": "color", "value": "1 0.5 0" },
+                        "show_seconds": { "type": "bool", "value": true }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let map = project_properties_to_js_map(&proj);
+        assert_eq!(map["show_seconds"]["value"], Value::Bool(true));
+        assert_eq!(map["clock_color"]["value"], Value::String("1 0.5 0".into()));
+    }
+}

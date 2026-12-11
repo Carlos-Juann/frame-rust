@@ -67,7 +67,25 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   - **Future Scene Videos**: `mpv_render_context_create` (D3D11 `render_d3d11.h` in mpv 0.42+) is deferred to Phase 4+ when video frames must be sampled as textures inside multi-pass Scene shaders.
 - **Alternatives Considered**: Static `libmpv2` crate (LGPL-2.1 static link friction); OpenGL `mpv_render_context` (higher driver overhead and dGPU wake risk); Windows Media Foundation `IMFMediaEngine` (narrower codec support for WebM/VP9/AV1/MKV).
 
+## ADR-009: Phase 3 WebView2 Wrapper (`wry` v0.58.2 vs Raw `webview2-com`)
+- **Date**: 2026-12-11
+- **Status**: Accepted (Empirically Verified Live on Windows 11 Build 26200)
+- **Decision**: Use `wry v0.58.2` (`default-features = false, features = ["os-webview", "devtools"]`, Apache-2.0 OR MIT) with `WebViewBuilder::build_as_child(&window)`, `with_https_scheme(true)`, custom protocol `https://frame.localhost/`, `with_initialization_script`, and `with_ipc_handler`.
+- **Rationale**:
+  - `wry` wraps `webview2-com` cleanly on Windows while accepting our existing `WallpaperWindow` (`HasWindowHandle`) directly, eliminating ~400 lines of manual COM STA/controller/bounds boilerplate.
+  - Still exposes `WebViewExtWindows` (`ICoreWebView2`, `ICoreWebView2Controller`) when we later want advanced WebView2 features such as `ICoreWebView2_3::TrySuspend()`.
+  - Serving local web wallpaper folders over `https://frame.localhost/` via `with_custom_protocol` + `with_https_scheme(true)` avoids `file://` CORS failures for ES modules, WebGL textures, and `fetch()`, while strictly blocking `..` path traversal.
+  - Verified live on Windows 11 Build 26200 via `frame-tools test-web-shim` (`dom_ready=true, random_file_ipc=true, pushed_audio_and_media=true`).
+- **Alternatives Considered**: Raw `webview2-com` directly (high COM boilerplate and separate older `windows` crate glue without solving any problem `wry` doesn't already handle cleanly).
+
+## ADR-010: Phase 4a Clean-Room `.pkg`/`.tex` Crates (`lz4_flex` + Minimal `image`) & Strict Unknown-Field Auditing
+- **Date**: 2026-12-11
+- **Status**: Accepted (Phase 4a)
+- **Decision**:
+  - Use pure-Rust `lz4_flex v0.14.2` (MIT, safe block decode) + minimal `image v0.25.10` (`png`, `jpeg`, `gif`, `webp` only) + our own clean-room pure-Rust BC1/BC2/BC3 (DXT1/DXT3/DXT5) block decoder in `frame-pkg`.
+  - Include `#[serde(flatten)] pub unknown_fields: BTreeMap<String, Value>` on every `scene.json` / material / model / effect struct in `frame-scene` and surface every unrecognized key path in `frame-tools scene-dump`.
+- **Rationale**: Pure-Rust dependencies keep Windows builds zero-C-toolchain and fast; explicit `UnsupportedTexFormat(id)` errors and unknown-field audits prevent silent format incompatibilities from hiding during real Workshop fixture testing.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
-- **PD-004 (Phase 3+)**: WebView2 wrapper (`wry` vs `webview2-com`).
 - **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

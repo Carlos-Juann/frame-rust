@@ -1,6 +1,7 @@
 //! Developer CLI utilities (desktop embedding probes, GPU swapchain
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
+mod phase3;
 mod phase4a;
 
 use std::collections::HashMap;
@@ -42,6 +43,8 @@ fn main() -> ExitCode {
         "pkg-extract" => phase4a::cmd_pkg_extract(&args[1..]),
         "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
         "scene-dump" => phase4a::cmd_scene_dump(&args[1..]),
+        "run-web" => phase3::cmd_run_web(&args[1..]),
+        "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -62,7 +65,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_u64_flag(args: &[String], flag: &str, default_val: u64) -> u64 {
+pub(crate) fn parse_u64_flag(args: &[String], flag: &str, default_val: u64) -> u64 {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag
@@ -75,7 +78,7 @@ fn parse_u64_flag(args: &[String], flag: &str, default_val: u64) -> u64 {
     default_val
 }
 
-fn parse_opt_u64_flag(args: &[String], flag: &str) -> Option<u64> {
+pub(crate) fn parse_opt_u64_flag(args: &[String], flag: &str) -> Option<u64> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag
@@ -88,7 +91,7 @@ fn parse_opt_u64_flag(args: &[String], flag: &str) -> Option<u64> {
     None
 }
 
-fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag
@@ -100,11 +103,11 @@ fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
+pub(crate) fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_handler = Arc::clone(&stop);
     ctrlc::set_handler(move || {
@@ -959,7 +962,15 @@ fn print_help() {
            bench-video <path> [options] Benchmark libmpv D3D11 backends on 24H2 harness\n  \
            pkg-extract <pkg> <out-dir> Extract all files from a .pkg archive safely\n  \
            tex-to-png <in> <out-dir>   Convert .tex (file, folder, or .pkg) to PNG & audit formats\n  \
-           scene-dump <in>             Dump scene.json / materials / effects & unknown-field audit"
+           scene-dump <in>             Dump scene.json / materials / effects & unknown-field audit\n  \
+           run-web <path> [options]    Run Phase 3 WebView2 web wallpaper (WE folder or .html)\n    \
+             --fps N                   Target FPS reported via applyGeneralProperties (default: 60)\n    \
+             --devtools                Enable WebView2 DevTools\n    \
+             --child-style dcomp|layered 24H2 child style (default: layered)\n    \
+             --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           test-web-shim [--seconds N] Live WebView2 + WE JS API round-trip smoke test"
     );
 }
 

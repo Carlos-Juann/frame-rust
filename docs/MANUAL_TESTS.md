@@ -81,3 +81,48 @@ cargo run --release -p frame-tools -- run-video tests/fixtures/video/sample_vide
 - [ ] **Scaling modes**: Verify `--scale fill`, `--scale fit`, `--scale stretch`, and `--scale center` behave as expected.
 - [ ] **Audio & fullscreen pause**: `--unmute` plays audio; launching a fullscreen app pauses BOTH video decoding and audio (`0%` GPU/Video Decode); exiting fullscreen resumes seamlessly.
 - [ ] **Multi-monitor playback**: Video runs cleanly on all connected monitors with independent per-monitor fullscreen pause.
+
+---
+
+## Phase 3: Web Wallpaper (`frame-web` — WebView2 + WE JS API)
+
+### Required Local Fixture (Gitignored — Do Not Commit)
+Place a Wallpaper Engine web wallpaper folder (containing `project.json` + `index.html` and assets) at:
+`c:\Data\Projects\frame-rust\tests\fixtures\web\<wallpaper_folder>\`
+
+### Commands to Run
+```powershell
+# 1. Self-contained WebView2 + WE JS API round-trip check (no fixtures needed)
+cargo run -p frame-tools -- test-web-shim --seconds 3
+
+# 2. Run a real Wallpaper Engine web wallpaper behind desktop icons
+cargo run --release -p frame-tools -- run-web tests/fixtures/web/<wallpaper_folder>
+
+# Optional: test with DevTools or alternate 24H2 child style
+cargo run --release -p frame-tools -- run-web tests/fixtures/web/<wallpaper_folder> --devtools
+cargo run --release -p frame-tools -- run-web tests/fixtures/web/<wallpaper_folder> --child-style dcomp
+```
+
+### Checklist
+- [ ] **Z-order behind icons**: Web wallpaper renders smoothly **behind** clickable Windows desktop icons with no white startup flash (`background_color = black`).
+- [ ] **Assets & scripts load cleanly**: Relative JS/CSS/WebGL/image/audio assets load over `https://frame.localhost/` with zero CORS errors (verify with `--devtools` Console if anything looks off).
+- [ ] **WE `wallpaperPropertyListener`**: Initial defaults from `project.json` are delivered via `applyUserProperties` + `applyGeneralProperties({ fps })` and reflected visually.
+- [ ] **Mouse interaction behind icons**: Moving the mouse across empty desktop space triggers hover/parallax effects in the web wallpaper while desktop icons & right-click menu remain unbroken.
+- [ ] **Fullscreen & Battery Saver pause**: Launching a fullscreen app hides/pauses WebView2 (`setPaused(true)` + visibility off) and drops CPU/GPU usage near `0%`; leaving fullscreen resumes smoothly.
+- [ ] **Multi-monitor & clean exit (`Ctrl-C`)**: Spawns on all monitors, handles display resize, and restores the Windows desktop cleanly on `Ctrl-C`.
+
+---
+
+## Phase 4a: Scene `.pkg` / `.tex` / `scene.json` Verification
+
+### Required Local Fixture (Gitignored — Do Not Commit)
+Place a Wallpaper Engine scene wallpaper folder (containing `project.json` + `scene.pkg` or `scene.json`) at:
+`c:\Data\Projects\frame-rust\tests\fixtures\scene\<wallpaper_folder>\`
+
+### Commands to Run
+```powershell
+cargo run -p frame-tools -- pkg-extract tests/fixtures/scene/<wallpaper_folder>/scene.pkg tests/output/extracted
+cargo run -p frame-tools -- tex-to-png tests/fixtures/scene/<wallpaper_folder>/scene.pkg tests/output/pngs
+cargo run -p frame-tools -- scene-dump tests/fixtures/scene/<wallpaper_folder>
+```
+Verify all PNGs in `tests/output/pngs` open cleanly with correct orientation/transparency, and note any reported unsupported `.tex` format IDs or unknown JSON fields so we can add support next.
