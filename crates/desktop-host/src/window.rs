@@ -1,0 +1,277 @@
+//! Per-monitor Win32 wallpaper window backed by `OwnedHwnd` and `raw-window-handle`.
+
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
+};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect, GetDC};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GA_PARENT, GW_HWNDPREV, GetAncestor,
+    GetClientRect, GetParent, GetWindow, GetWindowRect, RegisterClassW, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
+};
+use windows::core::PCWSTR;
+
+use crate::embed::{
+    DesktopEmbedTarget, EmbeddingMode, SurfaceCompositionHint, attach_window_to_desktop,
+};
+use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
+use crate::monitor::{MonitorInfo, PixelRect};
+use crate::raii::{OwnedBrush, OwnedHwnd, OwnedWindowDc, WindowClassGuard, to_wide_null};
+
+static CLASS_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+/// A single per-monitor wallpaper window embedded behind Windows desktop icons.
+#[derive(Debug)]
+pub struct WallpaperWindow {
+    hwnd: OwnedHwnd,
+    _class_guard: WindowClassGuard,
+    hinstance: HINSTANCE,
+    monitor: MonitorInfo,
+    local_rect: PixelRect,
+    composition_hint: SurfaceCompositionHint,
+}
+
+impl WallpaperWindow {
+    /// Creates and embeds a borderless wallpaper window covering `monitor` inside `target`.
+    pub fn create_embedded(
+        monitor: MonitorInfo,
+        target: &DesktopEmbedTarget,
+        composition_hint: SurfaceCompositionHint,
+    ) -> Result<Self> {
+        // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable.
+        let hmodule =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| win32_err("GetModuleHandleW", e))?;
+        let hinstance = HINSTANCE(hmodule.0);
+
+        let id = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let class_name = format!("FrameRustWallpaperWindow_{id}");
+        let class_name_wide = to_wide_null(&class_name);
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wallpaper_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR::from_raw(class_name_wide.as_ptr()),
+            ..Default::default()
+        };
+
+        // SAFETY: `wc` points to a valid NUL-terminated class name and `wallpaper_wnd_proc`.
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0 {
+            return Err(last_win32_err("RegisterClassW"));
+        }
+
+        // SAFETY: `class_name_wide` was just registered against `hinstance`.
+        let class_guard = unsafe { WindowClassGuard::new(class_name_wide, hinstance) };
+
+        let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        if target.mode == EmbeddingMode::RaisedDesktopProgmanChild {
+            match composition_hint {
+                SurfaceCompositionHint::LayeredChild => ex_style |= WS_EX_LAYERED,
+                SurfaceCompositionHint::DirectCompositionChild => {
+                    ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+                }
+            }
+        }
+
+        let title_wide = to_wide_null(&format!("frame-rust ({})", monitor.device_name));
+        // SAFETY: `class_guard.as_pcwstr()` and `title_wide` are valid NUL-terminated UTF-16.
+        let raw_hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_guard.as_pcwstr(),
+                PCWSTR::from_raw(title_wide.as_ptr()),
+                WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                monitor.bounds.left,
+                monitor.bounds.top,
+                monitor.bounds.width() as i32,
+                monitor.bounds.height() as i32,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| win32_err("CreateWindowExW", e))?;
+
+        if raw_hwnd.0.is_null() {
+            return Err(DesktopHostError::InvalidWindowHandle(
+                "CreateWindowExW returned null",
+            ));
+        }
+
+        // SAFETY: `raw_hwnd` was freshly created on this thread and is exclusively owned here.
+        let hwnd = unsafe { OwnedHwnd::from_raw(raw_hwnd) };
+        let local_rect =
+            attach_window_to_desktop(hwnd.raw(), target, monitor.bounds, composition_hint)?;
+
+        Ok(Self {
+            hwnd,
+            _class_guard: class_guard,
+            hinstance,
+            monitor,
+            local_rect,
+            composition_hint,
+        })
+    }
+
+    /// Returns the raw Win32 `HWND`.
+    #[must_use]
+    pub const fn hwnd(&self) -> HWND {
+        self.hwnd.raw()
+    }
+
+    /// Returns the raw Win32 `HWND` as `isize`.
+    #[must_use]
+    pub fn hwnd_isize(&self) -> isize {
+        self.hwnd.as_isize()
+    }
+
+    /// Returns the monitor metadata associated with this window.
+    #[must_use]
+    pub const fn monitor(&self) -> &MonitorInfo {
+        &self.monitor
+    }
+
+    /// Returns the window's bounds in parent client coordinates.
+    #[must_use]
+    pub const fn local_rect(&self) -> PixelRect {
+        self.local_rect
+    }
+
+    /// Returns the surface composition hint used for this window.
+    #[must_use]
+    pub const fn composition_hint(&self) -> SurfaceCompositionHint {
+        self.composition_hint
+    }
+
+    /// Re-attaches and repositions this window (e.g. after monitor move/resize or Explorer restart).
+    pub fn reattach(&mut self, monitor: MonitorInfo, target: &DesktopEmbedTarget) -> Result<()> {
+        let local_rect = attach_window_to_desktop(
+            self.hwnd.raw(),
+            target,
+            monitor.bounds,
+            self.composition_hint,
+        )?;
+        self.monitor = monitor;
+        self.local_rect = local_rect;
+        Ok(())
+    }
+
+    /// Paints a solid RGB color directly via GDI (`FillRect`) for Phase 1 Stage 1
+    /// non-GPU embedding verification.
+    pub fn fill_solid_gdi(&self, r: u8, g: u8, b: u8) -> Result<()> {
+        // SAFETY: `self.hwnd.raw()` is a valid owned window.
+        let raw_dc = unsafe { GetDC(Some(self.hwnd.raw())) };
+        if raw_dc.0.is_null() {
+            return Err(last_win32_err("GetDC"));
+        }
+        // SAFETY: `raw_dc` was acquired via `GetDC` for `self.hwnd.raw()`.
+        let dc = unsafe { OwnedWindowDc::from_raw(self.hwnd.raw(), raw_dc) };
+
+        let colorref = COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16));
+        // SAFETY: `CreateSolidBrush` creates an owned GDI brush handle.
+        let raw_brush = unsafe { CreateSolidBrush(colorref) };
+        if raw_brush.0.is_null() {
+            return Err(last_win32_err("CreateSolidBrush"));
+        }
+        // SAFETY: `raw_brush` is a newly created, non-stock brush handle.
+        let brush = unsafe { OwnedBrush::from_raw(raw_brush) };
+
+        let mut client = RECT::default();
+        // SAFETY: `self.hwnd.raw()` is valid and `client` is writable.
+        unsafe { GetClientRect(self.hwnd.raw(), &mut client) }
+            .map_err(|e| win32_err("GetClientRect", e))?;
+
+        // SAFETY: `dc`, `client`, and `brush` are all valid for the duration of `FillRect`.
+        let filled = unsafe { FillRect(dc.raw(), &client, brush.raw()) };
+        if filled == 0 {
+            return Err(last_win32_err("FillRect"));
+        }
+
+        Ok(())
+    }
+
+    /// Queries live Win32 verification metadata (actual parent, previous Z-order sibling,
+    /// actual screen bounds) to validate embedding empirically.
+    #[must_use]
+    pub fn inspect_live_state(&self) -> EmbeddedWindowInspection {
+        // SAFETY: `self.hwnd.raw()` is a valid owned window.
+        let parent = unsafe { GetParent(self.hwnd.raw()) }
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .or_else(|| {
+                // SAFETY: `GetAncestor(GA_PARENT)` is safe on valid owned HWND.
+                let a = unsafe { GetAncestor(self.hwnd.raw(), GA_PARENT) };
+                (!a.0.is_null()).then_some(a)
+            })
+            .map(|h| h.0 as isize);
+
+        // SAFETY: `GW_HWNDPREV` returns the window immediately above this window in Z-order.
+        let prev_in_z_order = unsafe { GetWindow(self.hwnd.raw(), GW_HWNDPREV) }
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .map(|h| h.0 as isize);
+
+        let mut rect = RECT::default();
+        // SAFETY: `self.hwnd.raw()` is valid and `rect` is writable.
+        let screen_rect = unsafe { GetWindowRect(self.hwnd.raw(), &mut rect) }
+            .ok()
+            .map(|()| PixelRect::from(rect));
+
+        EmbeddedWindowInspection {
+            hwnd: self.hwnd.as_isize(),
+            parent,
+            prev_in_z_order,
+            screen_rect,
+        }
+    }
+}
+
+/// Live Win32 verification state of an embedded `WallpaperWindow`.
+#[derive(Debug, Clone)]
+pub struct EmbeddedWindowInspection {
+    /// Window handle.
+    pub hwnd: isize,
+    /// Reported parent HWND (`Progman` or `WorkerW`).
+    pub parent: Option<isize>,
+    /// Sibling window immediately in front in Z-order (expected: `SHELLDLL_DefView` on 24H2).
+    pub prev_in_z_order: Option<isize>,
+    /// Actual screen bounds reported by `GetWindowRect`.
+    pub screen_rect: Option<PixelRect>,
+}
+
+impl HasWindowHandle for WallpaperWindow {
+    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+        let hwnd_nz = NonZeroIsize::new(self.hwnd.as_isize()).ok_or(HandleError::Unavailable)?;
+        let mut handle = Win32WindowHandle::new(hwnd_nz);
+        handle.hinstance = NonZeroIsize::new(self.hinstance.0 as isize);
+        // SAFETY: `self.hwnd` stays alive for at least the lifetime of `&self`.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
+}
+
+impl HasDisplayHandle for WallpaperWindow {
+    fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+        let handle = WindowsDisplayHandle::new();
+        // SAFETY: `WindowsDisplayHandle` carries no borrowed pointers and is always valid on Win32.
+        Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(handle)) })
+    }
+}
+
+unsafe extern "system" fn wallpaper_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Forwarding unhandled messages to `DefWindowProcW` is standard Win32 contract.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
