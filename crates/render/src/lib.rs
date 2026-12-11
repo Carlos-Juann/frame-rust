@@ -4,6 +4,7 @@
 pub mod animated_color;
 pub mod context;
 pub mod error;
+pub mod we_shader;
 
 pub use animated_color::{AnimatedColorPipeline, MonitorSurface, MonitorUniformBinding};
 pub use context::{
@@ -11,6 +12,10 @@ pub use context::{
     GraphicsBackendPreference,
 };
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
+pub use we_shader::{
+    ReflectedSampler, ReflectedUniform, ShaderTranslateError, TranslatedShader, WeShaderStage,
+    translate_we_shader, translate_we_shader_pair,
+};
 
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]

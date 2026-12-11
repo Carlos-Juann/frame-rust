@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use frame_pkg::{PkgArchive, PkgError, TexFile, normalize_virtual_path};
+use frame_render::{WeShaderStage, translate_we_shader};
 use frame_scene::{
     MaterialDefinition, ModelDefinition, SceneDocument, SceneObjectKind, WallpaperProject,
 };
@@ -466,6 +467,99 @@ fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Resu
         }
     }
     out.sort();
+    Ok(())
+}
+
+/// `frame-tools shader-audit <we-assets-dir>`
+/// Scans all `.vert` and `.frag` shaders under `<we-assets-dir>/shaders` and `<we-assets-dir>/effects`,
+/// translating each through our clean-room WE -> GLSL 450 -> `naga` -> WGSL pipeline.
+pub fn cmd_shader_audit(args: &[String]) -> Result<(), String> {
+    let assets_dir = args.first().map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\assets")
+    });
+    if !assets_dir.is_dir() {
+        return Err(format!(
+            "WE assets directory not found: `{}` (pass path explicitly)",
+            assets_dir.display()
+        ));
+    }
+
+    let shaders_dir = assets_dir.join("shaders");
+    let mut files = Vec::new();
+    for subdir in ["shaders", "effects"] {
+        let dir = assets_dir.join(subdir);
+        if dir.is_dir() {
+            collect_files_with_ext(&dir, "vert", &mut files)?;
+            collect_files_with_ext(&dir, "frag", &mut files)?;
+        }
+    }
+    files.sort();
+
+    let mut passed = 0usize;
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let combos = BTreeMap::new();
+
+    for path in &files {
+        let stage = if has_ext(path, "vert") {
+            WeShaderStage::Vertex
+        } else {
+            WeShaderStage::Fragment
+        };
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                failed.push((path.display().to_string(), format!("io: {e}")));
+                continue;
+            }
+        };
+        let parent_dir = path.parent().unwrap_or(&shaders_dir);
+        let rel_label = path
+            .strip_prefix(&assets_dir)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+
+        let res = translate_we_shader(&src, stage, &combos, None, |inc| {
+            let candidates = [
+                parent_dir.join(inc),
+                shaders_dir.join(inc),
+                assets_dir.join(inc),
+            ];
+            for c in candidates {
+                if c.is_file()
+                    && let Ok(text) = fs::read_to_string(&c)
+                {
+                    return Some(text);
+                }
+            }
+            None
+        });
+
+        match res {
+            Ok(_) => passed += 1,
+            Err(err) => failed.push((rel_label, err.to_string())),
+        }
+    }
+
+    let total = files.len();
+    let pct = if total > 0 {
+        passed as f64 * 100.0 / total as f64
+    } else {
+        0.0
+    };
+    println!("=== WE Stock Shader -> naga/WGSL Corpus Audit ===");
+    println!("Assets dir : {}", assets_dir.display());
+    println!("Total      : {total}");
+    println!("Passed     : {passed} ({pct:.1}%)");
+    println!("Failed     : {}", failed.len());
+
+    if !failed.is_empty() {
+        println!("\nAll {} failures:", failed.len());
+        for (file, err) in &failed {
+            let one_line = err.lines().next().unwrap_or(err);
+            println!("  [FAIL] {file}: {one_line}");
+        }
+    }
     Ok(())
 }
 

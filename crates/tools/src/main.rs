@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         "pkg-extract" => phase4a::cmd_pkg_extract(&args[1..]),
         "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
         "scene-dump" => phase4a::cmd_scene_dump(&args[1..]),
+        "shader-audit" => phase4a::cmd_shader_audit(&args[1..]),
         "run-web" => phase3::cmd_run_web(&args[1..]),
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         "help" | "--help" | "-h" => {

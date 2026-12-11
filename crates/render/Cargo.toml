@@ -9,7 +9,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+frame-pkg = { version = "0.1.0", path = "../pkg" }
+frame-scene = { version = "0.1.0", path = "../scene" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+naga = { version = "31.0.1", features = ["glsl-in", "wgsl-out"] }
 pollster = "1.0.3"
 raw-window-handle = "0.6.2"
+serde_json = "1.0.157"
 tracing = "0.1.44"
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"] }
