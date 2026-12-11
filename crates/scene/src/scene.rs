@@ -25,6 +25,34 @@ pub fn parse_vec2_str(s: &str) -> Option<[f32; 2]> {
     Some([x, y])
 }
 
+/// User property reference inside a [`BoundPropertyValue`]:
+/// either a plain property name (`"rain"`) or a conditional binding
+/// (`{ "name": "background", "condition": "2" }`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum UserPropertyBinding {
+    /// Direct binding to a user property by key.
+    Name(String),
+    /// Conditional binding that evaluates to `true` when `user_props[name] == condition`.
+    Conditional {
+        /// Property key in `project.json`.
+        name: String,
+        /// Expected property value for this condition to be active.
+        #[serde(default)]
+        condition: Option<Value>,
+    },
+}
+
+impl UserPropertyBinding {
+    /// Returns the referenced user property key.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Name(n) | Self::Conditional { name: n, .. } => n.as_str(),
+        }
+    }
+}
+
 /// A scene property value that may appear as either a literal JSON value (`1.0`, `true`, `"0 0 0"`)
 /// or a structured binding object (`{ "value": ..., "user": "...", "script": "...", "animation": ... }`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -37,12 +65,40 @@ pub enum DynamicValue {
 }
 
 impl DynamicValue {
-    /// Returns the underlying base value.
+    /// Returns the underlying base value (ignoring user property overrides).
     #[must_use]
     pub fn base_value(&self) -> Option<&Value> {
         match self {
             Self::Bound(b) => b.value.as_ref(),
             Self::Literal(v) => Some(v),
+        }
+    }
+
+    /// Resolves this dynamic property against `user_props` (from `project.json` defaults or user overrides).
+    #[must_use]
+    pub fn resolve_value(&self, user_props: &BTreeMap<String, Value>) -> Option<Value> {
+        match self {
+            Self::Literal(v) => Some(v.clone()),
+            Self::Bound(b) => {
+                if let Some(binding) = &b.user {
+                    match binding {
+                        UserPropertyBinding::Name(key) => {
+                            if let Some(v) = user_props.get(key) {
+                                return Some(v.clone());
+                            }
+                        }
+                        UserPropertyBinding::Conditional { name, condition } => {
+                            if let Some(prop_val) = user_props.get(name) {
+                                if let Some(cond) = condition {
+                                    return Some(Value::Bool(json_values_match(prop_val, cond)));
+                                }
+                                return Some(prop_val.clone());
+                            }
+                        }
+                    }
+                }
+                b.value.clone()
+            }
         }
     }
 
@@ -56,7 +112,7 @@ impl DynamicValue {
     #[must_use]
     pub fn user_binding(&self) -> Option<&str> {
         match self {
-            Self::Bound(b) => b.user.as_deref(),
+            Self::Bound(b) => b.user.as_ref().map(UserPropertyBinding::name),
             Self::Literal(_) => None,
         }
     }
@@ -71,15 +127,35 @@ impl DynamicValue {
     }
 }
 
+/// Compares a `project.json` property value with a `scene.json` `condition` value
+/// (handling string/number/bool equivalence such as `"1"` vs `1`).
+fn json_values_match(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let sa = value_to_comparable_string(a);
+    let sb = value_to_comparable_string(b);
+    sa.eq_ignore_ascii_case(&sb)
+}
+
+fn value_to_comparable_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Object form of a [`DynamicValue`] binding in `scene.json`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct BoundPropertyValue {
     /// Base/fallback value.
     #[serde(default)]
     pub value: Option<Value>,
-    /// User property key from `project.json` (may be string or nested binding object in some versions).
+    /// User property binding (`"prop_key"` or `{"name": "prop_key", "condition": "..."}`).
     #[serde(default)]
-    pub user: Option<String>,
+    pub user: Option<UserPropertyBinding>,
     /// Inline SceneScript JavaScript source.
     #[serde(default)]
     pub script: Option<String>,
@@ -599,5 +675,63 @@ mod tests {
         let unknowns = doc.collect_all_unknown_fields();
         assert!(unknowns.contains(&"general.future_experimental_flag".to_string()));
         assert!(unknowns.contains(&"objects[0].unmodeled_layer_key".to_string()));
+    }
+
+    #[test]
+    fn resolves_conditional_user_property_bindings_accurately() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "Original",
+                    "image": "models/orig.json",
+                    "visible": { "user": { "name": "background", "condition": "1" }, "value": true }
+                },
+                {
+                    "id": 2,
+                    "name": "Improved",
+                    "image": "models/imp.json",
+                    "visible": { "user": { "name": "background", "condition": "2" }, "value": false }
+                }
+            ]
+        }"#;
+        let doc = SceneDocument::parse_str(json).expect("parse conditional bindings");
+        let mut props = BTreeMap::new();
+        props.insert("background".to_string(), Value::String("1".to_string()));
+
+        assert_eq!(
+            doc.objects[0]
+                .visible
+                .as_ref()
+                .unwrap()
+                .resolve_value(&props),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            doc.objects[1]
+                .visible
+                .as_ref()
+                .unwrap()
+                .resolve_value(&props),
+            Some(Value::Bool(false))
+        );
+        // Switching user property to "2" flips visibility cleanly.
+        props.insert("background".to_string(), Value::String("2".to_string()));
+        assert_eq!(
+            doc.objects[0]
+                .visible
+                .as_ref()
+                .unwrap()
+                .resolve_value(&props),
+            Some(Value::Bool(false))
+        );
+        assert_eq!(
+            doc.objects[1]
+                .visible
+                .as_ref()
+                .unwrap()
+                .resolve_value(&props),
+            Some(Value::Bool(true))
+        );
     }
 }

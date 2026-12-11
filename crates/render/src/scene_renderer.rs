@@ -276,6 +276,7 @@ impl SceneRenderer {
             .ok_or_else(|| RenderError::SceneAsset("scene.json not found".to_string()))?;
         let doc = SceneDocument::parse_str(&scene_text)
             .map_err(|e| RenderError::SceneAsset(format!("parse scene.json: {e}")))?;
+        let user_props = assets.load_user_property_defaults();
 
         let ortho_w = doc
             .general
@@ -292,7 +293,7 @@ impl SceneRenderer {
             .general
             .clearcolor
             .as_ref()
-            .and_then(dynamic_to_vec3)
+            .and_then(|d| dynamic_to_vec3(d, &user_props))
             .unwrap_or([0.0, 0.0, 0.0]);
         let clear_color = wgpu::Color {
             r: f64::from(clear_rgb[0]),
@@ -305,19 +306,19 @@ impl SceneRenderer {
             .general
             .cameraparallax
             .as_ref()
-            .and_then(dynamic_to_bool)
+            .and_then(|d| dynamic_to_bool(d, &user_props))
             .unwrap_or(false);
         let parallax_amount = doc
             .general
             .cameraparallaxamount
             .as_ref()
-            .and_then(dynamic_to_f32)
+            .and_then(|d| dynamic_to_f32(d, &user_props))
             .unwrap_or(0.5);
         let parallax_mouse_influence = doc
             .general
             .cameraparallaxmouseinfluence
             .as_ref()
-            .and_then(dynamic_to_f32)
+            .and_then(|d| dynamic_to_f32(d, &user_props))
             .unwrap_or(0.5);
 
         // Index objects by ID so parent-child transform chains can be resolved cleanly.
@@ -344,7 +345,7 @@ impl SceneRenderer {
             let visible = obj
                 .visible
                 .as_ref()
-                .and_then(dynamic_to_bool)
+                .and_then(|d| dynamic_to_bool(d, &user_props))
                 .unwrap_or(true);
             if !visible {
                 skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
@@ -530,22 +531,22 @@ impl SceneRenderer {
                     cache: None,
                 });
 
-            let origin = obj.origin.as_ref().and_then(dynamic_to_vec3).unwrap_or([
-                ortho_w as f32 * 0.5,
-                ortho_h as f32 * 0.5,
-                0.0,
-            ]);
+            let origin = obj
+                .origin
+                .as_ref()
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .unwrap_or([ortho_w as f32 * 0.5, ortho_h as f32 * 0.5, 0.0]);
             let scale = obj
                 .scale
                 .as_ref()
-                .and_then(dynamic_to_vec3)
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([1.0, 1.0, 1.0]);
             let angles = obj
                 .angles
                 .as_ref()
-                .and_then(dynamic_to_vec3)
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([0.0, 0.0, 0.0]);
-            let parent_transform = compute_parent_transform(obj.parent, &obj_by_id);
+            let parent_transform = compute_parent_transform(obj.parent, &obj_by_id, &user_props);
             let parallax_depth = obj
                 .parallax_depth_camel
                 .as_deref()
@@ -555,14 +556,18 @@ impl SceneRenderer {
             let color = obj
                 .color
                 .as_ref()
-                .and_then(dynamic_to_vec3)
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
                 .unwrap_or([1.0, 1.0, 1.0]);
             let brightness = obj
                 .brightness
                 .as_ref()
-                .and_then(dynamic_to_f32)
+                .and_then(|d| dynamic_to_f32(d, &user_props))
                 .unwrap_or(1.0);
-            let alpha = obj.alpha.as_ref().and_then(dynamic_to_f32).unwrap_or(1.0);
+            let alpha = obj
+                .alpha
+                .as_ref()
+                .and_then(|d| dynamic_to_f32(d, &user_props))
+                .unwrap_or(1.0);
             let fullscreen = obj.fullscreen.unwrap_or(false);
 
             layers.push(PreparedLayer {
@@ -1419,6 +1424,7 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
 fn compute_parent_transform(
     mut parent_id: Option<u64>,
     obj_by_id: &HashMap<u64, &SceneObject>,
+    user_props: &BTreeMap<String, Value>,
 ) -> Mat4 {
     let mut chain = Vec::new();
     let mut depth = 0usize;
@@ -1432,17 +1438,17 @@ fn compute_parent_transform(
         let o = p
             .origin
             .as_ref()
-            .and_then(dynamic_to_vec3)
+            .and_then(|d| dynamic_to_vec3(d, user_props))
             .unwrap_or([0.0; 3]);
         let s = p
             .scale
             .as_ref()
-            .and_then(dynamic_to_vec3)
+            .and_then(|d| dynamic_to_vec3(d, user_props))
             .unwrap_or([1.0; 3]);
         let a = p
             .angles
             .as_ref()
-            .and_then(dynamic_to_vec3)
+            .and_then(|d| dynamic_to_vec3(d, user_props))
             .unwrap_or([0.0; 3]);
         let m = Mat4::mul(
             Mat4::translate(o[0], o[1], o[2]),
@@ -1462,25 +1468,31 @@ fn compute_parent_transform(
     acc
 }
 
-fn dynamic_to_bool(dv: &DynamicValue) -> Option<bool> {
-    match dv.base_value()? {
-        Value::Bool(b) => Some(*b),
+fn dynamic_to_bool(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Option<bool> {
+    match dv.resolve_value(user_props)? {
+        Value::Bool(b) => Some(b),
         Value::Number(n) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn dynamic_to_f32(dv: &DynamicValue) -> Option<f32> {
-    match dv.base_value()? {
+fn dynamic_to_f32(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Option<f32> {
+    match dv.resolve_value(user_props)? {
         Value::Number(n) => n.as_f64().map(|f| f as f32),
         Value::String(s) => s.trim().parse::<f32>().ok(),
+        Value::Bool(b) => Some(if b { 1.0 } else { 0.0 }),
         _ => None,
     }
 }
 
-fn dynamic_to_vec3(dv: &DynamicValue) -> Option<[f32; 3]> {
-    match dv.base_value()? {
-        Value::String(s) => parse_vec3_str(s),
+fn dynamic_to_vec3(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Option<[f32; 3]> {
+    match dv.resolve_value(user_props)? {
+        Value::String(s) => parse_vec3_str(&s),
         _ => None,
     }
 }

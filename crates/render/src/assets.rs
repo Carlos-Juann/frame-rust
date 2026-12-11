@@ -77,6 +77,24 @@ impl SceneAssetSource {
         self.we_assets_dir.as_deref()
     }
 
+    /// Loads default user property values from `project.json` (if present in the scene folder).
+    #[must_use]
+    pub fn load_user_property_defaults(
+        &self,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let mut props = std::collections::BTreeMap::new();
+        if let Some(dir) = &self.scene_dir
+            && let Ok(proj) = frame_scene::WallpaperProject::load_from_dir(dir)
+        {
+            for (k, prop) in proj.all_properties() {
+                if !prop.value.is_null() {
+                    props.insert(k.clone(), prop.value.clone());
+                }
+            }
+        }
+        props
+    }
+
     /// Reads raw bytes for a virtual path (e.g. `"scene.json"`, `"materials/bg.tex"`).
     ///
     /// Rejects path traversal segments (`..`) to prevent escaping the scene or WE asset roots.
