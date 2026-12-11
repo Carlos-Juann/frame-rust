@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 frame-desktop-host = { path = "../desktop-host" }
+frame-render = { path = "../render" }

@@ -266,6 +266,157 @@ impl HasDisplayHandle for WallpaperWindow {
     }
 }
 
+/// Synthetic Windows 11 24H2 `Progman` (`WS_EX_NOREDIRECTIONBITMAP`) +
+/// `SHELLDLL_DefView` (`WS_EX_LAYERED` child) test harness for automated and
+/// sandboxed empirical verification of child-window Z-order, GDI, and `wgpu` swapchains.
+#[derive(Debug)]
+pub struct Synthetic24h2Host {
+    overlay: OwnedHwnd,
+    parent: OwnedHwnd,
+    _class_guard: WindowClassGuard,
+    bounds: PixelRect,
+}
+
+impl Synthetic24h2Host {
+    /// Creates a top-level `WS_EX_NOREDIRECTIONBITMAP` host window and a `WS_EX_LAYERED`
+    /// child overlay window mimicking Windows 11 24H2's Raised Desktop hierarchy.
+    pub fn create(bounds: PixelRect) -> Result<Self> {
+        // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable.
+        let hmodule =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| win32_err("GetModuleHandleW", e))?;
+        let hinstance = HINSTANCE(hmodule.0);
+
+        let id = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let class_name_wide = to_wide_null(&format!("FrameRustSynthetic24h2_{id}"));
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wallpaper_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR::from_raw(class_name_wide.as_ptr()),
+            ..Default::default()
+        };
+
+        // SAFETY: `wc` points to a valid NUL-terminated class name and `wallpaper_wnd_proc`.
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            return Err(last_win32_err("RegisterClassW"));
+        }
+        // SAFETY: `class_name_wide` was just registered against `hinstance`.
+        let class_guard = unsafe { WindowClassGuard::new(class_name_wide, hinstance) };
+
+        let parent_title = to_wide_null("SyntheticProgman24H2");
+        // SAFETY: Creating a top-level window with `WS_EX_NOREDIRECTIONBITMAP` mirroring 24H2 Progman.
+        let raw_parent = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_guard.as_pcwstr(),
+                PCWSTR::from_raw(parent_title.as_ptr()),
+                WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+                bounds.left,
+                bounds.top,
+                bounds.width() as i32,
+                bounds.height() as i32,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| win32_err("CreateWindowExW(SyntheticProgman)", e))?;
+        // SAFETY: `raw_parent` is freshly created and exclusively owned here.
+        let parent = unsafe { OwnedHwnd::from_raw(raw_parent) };
+
+        let overlay_title = to_wide_null("SyntheticDefView");
+        // SAFETY: Create overlay window and reparent into `parent` (matching how Explorer
+        // hosts `SHELLDLL_DefView` as a `WS_EX_LAYERED` child under 24H2 `Progman`).
+        let raw_overlay = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class_guard.as_pcwstr(),
+                PCWSTR::from_raw(overlay_title.as_ptr()),
+                WS_POPUP | WS_VISIBLE,
+                bounds.left,
+                bounds.top,
+                bounds.width() as i32,
+                bounds.height() as i32,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| win32_err("CreateWindowExW(SyntheticDefView)", e))?;
+        // SAFETY: `raw_overlay` is freshly created and exclusively owned here.
+        let overlay = unsafe { OwnedHwnd::from_raw(raw_overlay) };
+
+        // SAFETY: Setting layered alpha and reparenting `overlay` into `parent` mirrors 24H2 `SHELLDLL_DefView`.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
+                overlay.raw(),
+                COLORREF(0),
+                255,
+                windows::Win32::UI::WindowsAndMessaging::LWA_ALPHA,
+            );
+            let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                overlay.raw(),
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+            ) as u32;
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                overlay.raw(),
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                ((style & !WS_POPUP.0) | windows::Win32::UI::WindowsAndMessaging::WS_CHILD.0)
+                    as isize,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(
+                overlay.raw(),
+                Some(parent.raw()),
+            );
+        }
+
+        Ok(Self {
+            overlay,
+            parent,
+            _class_guard: class_guard,
+            bounds,
+        })
+    }
+
+    /// Returns a `DesktopEmbedTarget` pointing to this synthetic 24H2 hierarchy.
+    #[must_use]
+    pub fn as_embed_target(&self) -> DesktopEmbedTarget {
+        DesktopEmbedTarget {
+            mode: EmbeddingMode::RaisedDesktopProgmanChild,
+            parent_hwnd: self.parent.raw(),
+            insert_after_hwnd: Some(self.overlay.raw()),
+            snapshot: crate::embed::DesktopHierarchySnapshot {
+                progman: self.parent.as_isize(),
+                progman_ex_style: WS_EX_NOREDIRECTIONBITMAP.0,
+                progman_has_no_redirection_bitmap: true,
+                progman_child_defview: Some(self.overlay.as_isize()),
+                progman_child_workerw: None,
+                top_level_defview_owner: Some((
+                    self.parent.as_isize(),
+                    "SyntheticProgman24H2".to_string(),
+                )),
+                classic_sibling_workerw: None,
+                progman_rect: Some(self.bounds),
+            },
+        }
+    }
+
+    /// Returns the synthetic `SHELLDLL_DefView` overlay HWND as `isize`.
+    #[must_use]
+    pub fn overlay_hwnd_isize(&self) -> isize {
+        self.overlay.as_isize()
+    }
+
+    /// Returns the synthetic `Progman` parent HWND as `isize`.
+    #[must_use]
+    pub fn parent_hwnd_isize(&self) -> isize {
+        self.parent.as_isize()
+    }
+}
+
 unsafe extern "system" fn wallpaper_wnd_proc(
     hwnd: HWND,
     msg: u32,

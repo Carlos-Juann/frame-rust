@@ -33,10 +33,29 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
 - **Decision**: Use Rust Edition 2024 (`resolver = "3"`) with `rust-toolchain.toml` set to `channel = "stable"` (verified on `rustc 1.100.1`, `x86_64-pc-windows-msvc`).
 - **Rationale**: Matches the locally installed stable toolchain without forcing an extra toolchain download, while guaranteeing `rustfmt` and `clippy` components are installed.
 
+## ADR-005: Project License (`MIT OR Apache-2.0`)
+- **Date**: 2026-12-11
+- **Status**: Accepted (Owner Decision)
+- **Decision**: Dual-license `frame-rust` under `MIT OR Apache-2.0`.
+- **Rationale**: Standard permissive Rust ecosystem license; avoids copyleft restrictions while preserving clean-room compliance.
+
+## ADR-006: Win32 Bindings (`windows` v0.101.0) & Custom HWND RAII Layer
+- **Date**: 2026-12-11
+- **Status**: Accepted (Owner Decision + Phase 1)
+- **Decision**: Use Microsoft's official `windows` crate with minimal feature flags and custom RAII wrappers (`OwnedHwnd`, `WindowClassGuard`, `OwnedWindowDc`, `OwnedBrush`, `WtsSessionNotifyGuard`, `PowerNotifyGuard`) in `frame-desktop-host` instead of `winit`.
+- **Rationale**: Embedding child windows inside Explorer's `Progman`/`WorkerW` requires direct control over `CreateWindowExW`, `WS_CHILD`, `WS_EX_LAYERED`/`WS_EX_NOREDIRECTIONBITMAP`, `SetParent`, `SetWindowPos`, `0x052C`, `TaskbarCreated`, and `WM_INPUT`.
+
+## ADR-007: `wgpu` DX12 DirectComposition (`DxgiFromVisual`) + `LowPower` iGPU Default
+- **Date**: 2026-12-11
+- **Status**: Accepted (Empirically Verified on Windows 11 Build 26200)
+- **Decision**:
+  - Default `frame-render` to `wgpu::Backends::DX12`, `Dx12SwapchainKind::DxgiFromVisual` (DirectComposition), `PowerPreference::LowPower`, `PresentMode::Fifo`, `desired_maximum_frame_latency = 1`, `MemoryHints::MemoryUsage`, and `WS_EX_NOREDIRECTIONBITMAP` child style (with runtime CLI override for `WS_EX_LAYERED` / `DxgiFromHwnd`).
+  - Use `wgpu v31.0.1` with trimmed features (`std`, `dx12`, `vulkan`, `wgsl`).
+- **Rationale**: Verified in `docs/research/24h2-wgpu-experiment.md` on Windows 11 Build 26200 (AMD Radeon 780M iGPU + NVIDIA RTX 4070 dGPU). Selecting `LowPower` keeps the discrete laptop GPU asleep; `DxgiFromVisual` + `WS_EX_NOREDIRECTIONBITMAP` avoids DWM GDI redirection bitmaps (~8 MB/monitor at 1080p, ~33 MB/monitor at 4K) and presents smoothly at 60 Hz VSync with zero device loss across resize and teardown.
+- **Alternatives Considered**: `Backends::DX12 | Backends::VULKAN` (picked Vulkan by default, bypassing DirectComposition); `DxgiFromHwnd` + `WS_EX_LAYERED` (allocates GDI redirection bitmap; kept as fallback option).
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
-- **PD-001 (Phase 0/1)**: Project license (`MIT OR Apache-2.0` placeholder currently in `Cargo.toml`) — confirm preferred license with owner.
-- **PD-002 (Phase 1)**: Win32 bindings crate (`windows` vs `windows-sys`) and window creation (`winit` vs raw Win32 HWND in `desktop-host`).
-- **PD-003 (Phase 2)**: `libmpv` distribution/linking strategy on Windows (`libmpv2` crate + dynamic `libmpv-2.dll` vs alternative crate/packaging; note LGPL/GPL build flags of `libmpv`).
+- **PD-003 (Phase 2)**: `libmpv` rendering path (`wid` + `vo=gpu-next`/`gpu-api=d3d11`/`hwdec=d3d11va` vs render API) and LGPL-only dynamic `libloading` loader — to be benchmarked and recorded in Phase 2.
 - **PD-004 (Phase 3+)**: WebView2 wrapper (`wry` vs `webview2-com`).
 - **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

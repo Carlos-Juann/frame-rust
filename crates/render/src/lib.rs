@@ -1,6 +1,17 @@
 //! `wgpu` rendering pipeline, multi-pass effects, render targets, and
 //! Wallpaper Engine shader translation via `naga`.
 
+pub mod animated_color;
+pub mod context;
+pub mod error;
+
+pub use animated_color::{AnimatedColorPipeline, MonitorSurface, MonitorUniformBinding};
+pub use context::{
+    AdapterSummary, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
+    GraphicsBackendPreference,
+};
+pub use error::{RenderError, Result, SurfaceAcquireFailure};
+
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]
 pub const fn crate_name() -> &'static str {

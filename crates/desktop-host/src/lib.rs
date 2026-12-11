@@ -17,7 +17,7 @@ pub use monitor::{
     DEFAULT_DPI, MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,
     enumerate_monitors, map_screen_rect_to_parent,
 };
-pub use window::{EmbeddedWindowInspection, WallpaperWindow};
+pub use window::{EmbeddedWindowInspection, Synthetic24h2Host, WallpaperWindow};
 
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]
