@@ -2,6 +2,7 @@
 //! particle systems, puppet rigs, and Steam library resolution.
 
 pub mod material;
+pub mod particle;
 pub mod project;
 pub mod scene;
 pub mod steam;
@@ -9,6 +10,10 @@ pub mod steam;
 pub use material::{
     EffectDefinition, EffectFboSpec, EffectPassBind, EffectPassSpec, MaterialDefinition,
     MaterialPass, ModelDefinition,
+};
+pub use particle::{
+    ParticleChild, ParticleControlPoint, ParticleDefinition, ParticleEntry,
+    ParticleInstanceOverride,
 };
 pub use project::{
     ComboOption, ProjectError, ProjectGeneral, ProjectProperty, Result, WallpaperProject,
