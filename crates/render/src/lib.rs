@@ -2,16 +2,20 @@
 //! Wallpaper Engine shader translation via `naga`.
 
 pub mod animated_color;
+pub mod assets;
 pub mod context;
 pub mod error;
+pub mod texture;
 pub mod we_shader;
 
 pub use animated_color::{AnimatedColorPipeline, MonitorSurface, MonitorUniformBinding};
+pub use assets::SceneAssetSource;
 pub use context::{
     AdapterSummary, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
     GraphicsBackendPreference,
 };
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
+pub use texture::GpuTexture;
 pub use we_shader::{
     ReflectedSampler, ReflectedUniform, ShaderTranslateError, TranslatedShader, WeShaderStage,
     translate_we_shader, translate_we_shader_pair,

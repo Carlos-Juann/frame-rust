@@ -1,0 +1,275 @@
+//! Layered virtual filesystem for resolving Wallpaper Engine scene assets at runtime:
+//! 1. Scene `scene.pkg` archive (if present)
+//! 2. Loose scene wallpaper directory (if present)
+//! 3. User's local Steam Wallpaper Engine `assets/` directory (auto-detected or `--we-assets`)
+//!
+//! Never bundles or copies WE stock assets; reads strictly from the user's installation at runtime.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use frame_pkg::PkgArchive;
+use frame_scene::resolve_we_assets_dir;
+
+use crate::error::{RenderError, Result};
+
+/// Layered read-only virtual asset resolver for a Wallpaper Engine scene.
+pub struct SceneAssetSource {
+    pkg: Option<PkgArchive>,
+    scene_dir: Option<PathBuf>,
+    we_assets_dir: Option<PathBuf>,
+}
+
+impl SceneAssetSource {
+    /// Opens a scene directory (containing `scene.pkg` and/or loose `scene.json`) or a direct `.pkg` file.
+    ///
+    /// Automatically detects the user's local Steam Wallpaper Engine `assets/` directory
+    /// unless overridden by `we_assets_override`.
+    pub fn open(scene_path: &Path, we_assets_override: Option<&Path>) -> Result<Self> {
+        let mut pkg = None;
+        let scene_dir = if scene_path.is_dir() {
+            let pkg_path = scene_path.join("scene.pkg");
+            if pkg_path.is_file() {
+                pkg = Some(
+                    PkgArchive::open(&pkg_path)
+                        .map_err(|e| RenderError::SceneAsset(format!("open scene.pkg: {e}")))?,
+                );
+            }
+            Some(scene_path.to_path_buf())
+        } else if scene_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+        {
+            pkg = Some(
+                PkgArchive::open(scene_path)
+                    .map_err(|e| RenderError::SceneAsset(format!("open pkg: {e}")))?,
+            );
+            scene_path.parent().map(Path::to_path_buf)
+        } else {
+            scene_path.parent().map(Path::to_path_buf)
+        };
+
+        let we_assets_dir = resolve_we_assets_dir(we_assets_override);
+        Ok(Self {
+            pkg,
+            scene_dir,
+            we_assets_dir,
+        })
+    }
+
+    /// Constructs a `SceneAssetSource` directly from components (useful for synthetic unit tests).
+    #[must_use]
+    pub const fn from_parts(
+        pkg: Option<PkgArchive>,
+        scene_dir: Option<PathBuf>,
+        we_assets_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            pkg,
+            scene_dir,
+            we_assets_dir,
+        }
+    }
+
+    /// Returns the resolved user Wallpaper Engine `assets/` directory, if found.
+    #[must_use]
+    pub fn we_assets_dir(&self) -> Option<&Path> {
+        self.we_assets_dir.as_deref()
+    }
+
+    /// Reads raw bytes for a virtual path (e.g. `"scene.json"`, `"materials/bg.tex"`).
+    ///
+    /// Rejects path traversal segments (`..`) to prevent escaping the scene or WE asset roots.
+    #[must_use]
+    pub fn read_bytes(&self, virtual_path: &str) -> Option<Vec<u8>> {
+        let norm = normalize_virtual_path(virtual_path)?;
+
+        // 1. Scene .pkg archive (case-insensitive match as Windows/WE paths can vary in case).
+        if let Some(pkg) = &self.pkg {
+            if let Some(bytes) = pkg.get_bytes(&norm) {
+                return Some(bytes.to_vec());
+            }
+            if let Some(entry) = pkg
+                .entries()
+                .iter()
+                .find(|e| e.normalized_path.eq_ignore_ascii_case(&norm))
+            {
+                return Some(pkg.entry_bytes(entry).to_vec());
+            }
+        }
+
+        // 2. Loose scene directory.
+        if let Some(dir) = &self.scene_dir {
+            let full = dir.join(&norm);
+            if full.is_file()
+                && let Ok(bytes) = fs::read(&full)
+            {
+                return Some(bytes);
+            }
+        }
+
+        // 3. User's local Steam WE assets/ directory.
+        if let Some(we_dir) = &self.we_assets_dir {
+            let full = we_dir.join(&norm);
+            if full.is_file()
+                && let Ok(bytes) = fs::read(&full)
+            {
+                return Some(bytes);
+            }
+        }
+
+        None
+    }
+
+    /// Reads a UTF-8 text asset (strips optional UTF-8 BOM).
+    #[must_use]
+    pub fn read_text(&self, virtual_path: &str) -> Option<String> {
+        let bytes = self.read_bytes(virtual_path)?;
+        let s = String::from_utf8_lossy(&bytes);
+        Some(s.trim_start_matches('\u{feff}').to_string())
+    }
+
+    /// Resolves a shader `#include "..."` path against `shaders/` and top-level asset roots.
+    #[must_use]
+    pub fn read_shader_include(&self, include_name: &str) -> Option<String> {
+        let clean = include_name.trim().replace('\\', "/");
+        for candidate in [format!("shaders/{clean}"), clean] {
+            if let Some(text) = self.read_text(&candidate) {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    /// Resolves a WE shader pair (`<name>.vert` and `<name>.frag`).
+    ///
+    /// Handles stock names like `"genericimage2"` (`shaders/genericimage2.{vert,frag}`),
+    /// effect shaders like `"effects/shine_cast"`, and custom workshop shaders.
+    #[must_use]
+    pub fn read_shader_pair(&self, shader_name: &str) -> Option<(String, String)> {
+        let clean = shader_name.trim().replace('\\', "/");
+        let base = clean
+            .strip_suffix(".vert")
+            .or_else(|| clean.strip_suffix(".frag"))
+            .unwrap_or(&clean);
+
+        let candidates = [
+            format!("shaders/{base}"),
+            base.to_string(),
+            format!("effects/{base}"),
+        ];
+        for prefix in candidates {
+            let vert_path = format!("{prefix}.vert");
+            let frag_path = format!("{prefix}.frag");
+            if let (Some(v), Some(f)) = (self.read_text(&vert_path), self.read_text(&frag_path)) {
+                return Some((v, f));
+            }
+        }
+
+        // Also search `effects/<effect_name>/shaders/<base>.{vert,frag}` inside WE assets.
+        if let Some(we_dir) = &self.we_assets_dir {
+            let effects_root = we_dir.join("effects");
+            if let Ok(entries) = fs::read_dir(&effects_root) {
+                for entry in entries.flatten() {
+                    let eff_shaders = entry.path().join("shaders");
+                    let v = eff_shaders.join(format!("{base}.vert"));
+                    let f = eff_shaders.join(format!("{base}.frag"));
+                    if v.is_file()
+                        && f.is_file()
+                        && let (Ok(vs), Ok(fs)) = (fs::read_to_string(v), fs::read_to_string(f))
+                    {
+                        return Some((
+                            vs.trim_start_matches('\u{feff}').to_string(),
+                            fs.trim_start_matches('\u{feff}').to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Resolves a `.tex` texture referenced by a material pass (e.g. `"bg"` -> `"materials/bg.tex"`).
+    #[must_use]
+    pub fn read_texture_bytes(&self, tex_ref: &str) -> Option<(String, Vec<u8>)> {
+        let clean = tex_ref.trim().replace('\\', "/");
+        if clean.is_empty() || clean.starts_with("_rt_") || clean.starts_with("_alias_") {
+            return None;
+        }
+        let mut candidates = Vec::with_capacity(4);
+        if clean.ends_with(".tex") {
+            candidates.push(clean.clone());
+            if !clean.starts_with("materials/") {
+                candidates.push(format!("materials/{clean}"));
+            }
+        } else {
+            candidates.push(format!("materials/{clean}.tex"));
+            candidates.push(format!("{clean}.tex"));
+            candidates.push(clean);
+        }
+        for c in candidates {
+            if let Some(bytes) = self.read_bytes(&c) {
+                return Some((c, bytes));
+            }
+        }
+        None
+    }
+}
+
+/// Normalizes a virtual scene path to forward slashes and rejects directory traversal (`..`).
+pub(crate) fn normalize_virtual_path(path: &str) -> Option<String> {
+    let replaced = path.trim().replace('\\', "/");
+    let stripped = replaced.trim_start_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frame_pkg::build_synthetic_pkg;
+
+    #[test]
+    fn resolves_pkg_over_scene_dir_and_blocks_traversal() {
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", br#"{"objects":[]}"#),
+                ("materials/bg.tex", b"TEXDATA"),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let src = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        assert_eq!(
+            src.read_text("scene.json").as_deref(),
+            Some(r#"{"objects":[]}"#)
+        );
+        assert_eq!(
+            src.read_text("SCENE.JSON").as_deref(),
+            Some(r#"{"objects":[]}"#)
+        );
+        let (path, bytes) = src.read_texture_bytes("bg").unwrap();
+        assert_eq!(path, "materials/bg.tex");
+        assert_eq!(bytes, b"TEXDATA");
+        assert!(src.read_bytes("../secret.txt").is_none());
+        assert!(src.read_bytes("C:/Windows/win.ini").is_none());
+    }
+}

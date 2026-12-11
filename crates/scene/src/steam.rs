@@ -92,6 +92,75 @@ fn extract_quoted_tokens(line: &str) -> Vec<String> {
     tokens
 }
 
+/// Auto-detects the user's local Steam Wallpaper Engine installation by checking common
+/// Steam roots (and the optional `STEAM_PATH` environment variable) and parsing
+/// `steamapps/libraryfolders.vdf` to locate `<library>/steamapps/common/wallpaper_engine/assets`.
+///
+/// Never bundles or redistributes WE assets; reads strictly from the user's own installation.
+#[must_use]
+pub fn auto_detect_wallpaper_engine_paths() -> Option<WallpaperEnginePaths> {
+    let mut candidate_steam_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(env_root) = std::env::var("STEAM_PATH")
+        && !env_root.trim().is_empty()
+    {
+        candidate_steam_roots.push(PathBuf::from(env_root));
+    }
+    for default_root in [
+        r"C:\Program Files (x86)\Steam",
+        r"C:\Program Files\Steam",
+        r"D:\Steam",
+        r"E:\Steam",
+    ] {
+        candidate_steam_roots.push(PathBuf::from(default_root));
+    }
+
+    let mut library_roots: Vec<PathBuf> = Vec::new();
+    for steam_root in candidate_steam_roots {
+        if !steam_root.is_dir() {
+            continue;
+        }
+        let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(vdf) = std::fs::read_to_string(&vdf_path) {
+            for lib in parse_steam_library_paths(&vdf) {
+                if !library_roots.contains(&lib) {
+                    library_roots.push(lib);
+                }
+            }
+        }
+        if !library_roots.contains(&steam_root) {
+            library_roots.push(steam_root);
+        }
+    }
+
+    for lib in library_roots {
+        let paths = WallpaperEnginePaths::from_library_root(&lib);
+        if paths.assets_dir.is_dir() {
+            return Some(paths);
+        }
+    }
+    None
+}
+
+/// Resolves the Wallpaper Engine `assets/` directory using:
+/// 1. Explicit caller override (`--we-assets`),
+/// 2. `FRAME_WE_ASSETS` environment variable,
+/// 3. Automatic Steam library detection via [`auto_detect_wallpaper_engine_paths`].
+#[must_use]
+pub fn resolve_we_assets_dir(explicit_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit_override
+        && dir.is_dir()
+    {
+        return Some(dir.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("FRAME_WE_ASSETS") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    auto_detect_wallpaper_engine_paths().map(|p| p.assets_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,7 +16,10 @@ pub use scene::{
     SceneDocument, SceneEffect, SceneGeneral, SceneObject, SceneObjectKind, parse_vec2_str,
     parse_vec3_str,
 };
-pub use steam::{WALLPAPER_ENGINE_APP_ID, WallpaperEnginePaths, parse_steam_library_paths};
+pub use steam::{
+    WALLPAPER_ENGINE_APP_ID, WallpaperEnginePaths, auto_detect_wallpaper_engine_paths,
+    parse_steam_library_paths, resolve_we_assets_dir,
+};
 
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]

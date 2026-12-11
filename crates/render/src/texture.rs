@@ -1,0 +1,320 @@
+//! GPU texture upload for Wallpaper Engine `.tex` files with zero-CPU-decompression
+//! hardware BC1/BC2/BC3 VRAM upload when `wgpu::Features::TEXTURE_COMPRESSION_BC` is available.
+
+use frame_pkg::{TEX_FLAG_CLAMP_UVS, TEX_FLAG_NO_INTERPOLATION, TexFile, TexFormat};
+
+use crate::context::GpuContext;
+use crate::error::{RenderError, Result};
+
+/// GPU-resident texture + sampler pair with WE padding UV scaling metadata.
+pub struct GpuTexture {
+    /// Underlying `wgpu::Texture` (kept alive for `view`).
+    pub texture: wgpu::Texture,
+    /// Default 2D texture view.
+    pub view: wgpu::TextureView,
+    /// Sampler configured according to `.tex` flags (nearest/linear, clamp/repeat).
+    pub sampler: wgpu::Sampler,
+    /// Uploaded GPU texture dimensions `(width, height)`.
+    pub texture_size: (u32, u32),
+    /// Visible logical image dimensions `(image_width, image_height)`.
+    pub image_size: (u32, u32),
+    /// UV scale factor `[image_width / texture_width, image_height / texture_height]`
+    /// to crop away WE's power-of-two texture padding in shaders (`g_Texture0Resolution`).
+    pub uv_scale: [f32; 2],
+    /// True if uploaded directly as hardware BC1/BC2/BC3 blocks (zero CPU decompression).
+    pub is_bc_compressed: bool,
+    /// Active `wgpu::TextureFormat`.
+    pub format: wgpu::TextureFormat,
+}
+
+impl GpuTexture {
+    /// Creates a 1×1 solid RGBA8 fallback texture (e.g. white or transparent black).
+    #[must_use]
+    pub fn solid_rgba(gpu: &GpuContext, rgba: [u8; 4], label: &str) -> Self {
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        gpu.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = create_sampler(gpu.device(), 0, label);
+        Self {
+            texture,
+            view,
+            sampler,
+            texture_size: (1, 1),
+            image_size: (1, 1),
+            uv_scale: [1.0, 1.0],
+            is_bc_compressed: false,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+        }
+    }
+
+    /// Uploads a parsed `.tex` file directly into GPU VRAM.
+    ///
+    /// - When `gpu.supports_bc_compression()` is true and the `.tex` holds raw DXT1/DXT3/DXT5
+    ///   blocks (`free_image_format < 0`), uploads BC1/BC2/BC3 blocks directly without CPU
+    ///   decompression (4×–8× lower VRAM and much faster scene startup).
+    /// - Uploads raw `Rgba8888`, `Rg88`, and `R8` directly.
+    /// - Decodes embedded PNG/JPEG/GIF/WebP payloads (or falls back when BC is unavailable)
+    ///   into tightly packed `Rgba8Unorm`.
+    pub fn from_tex_file(gpu: &GpuContext, tex: &TexFile, label: &str) -> Result<Self> {
+        if tex.is_video_mp4 {
+            return Err(RenderError::TextureUpload(format!(
+                "`{label}` is an embedded MP4 video texture (not yet supported as a static GPU texture)"
+            )));
+        }
+        let img = tex
+            .images
+            .first()
+            .ok_or_else(|| RenderError::TextureUpload(format!("`{label}` has no images")))?;
+        let mip = img
+            .mipmaps
+            .first()
+            .ok_or_else(|| RenderError::TextureUpload(format!("`{label}` has no mipmaps")))?;
+
+        let raw_gpu = tex.free_image_format < 0;
+        let bc_ok = gpu.supports_bc_compression();
+        let mip_w = mip.width.max(1);
+        let mip_h = mip.height.max(1);
+        let img_w = tex.header.image_width.clamp(1, mip_w);
+        let img_h = tex.header.image_height.clamp(1, mip_h);
+
+        // Attempt zero-copy direct BC1/BC2/BC3 upload first for maximum VRAM efficiency.
+        if raw_gpu
+            && bc_ok
+            && mip_w.is_multiple_of(4)
+            && mip_h.is_multiple_of(4)
+            && let Some((wgpu_fmt, block_bytes)) = match tex.header.format {
+                TexFormat::Dxt1 => Some((wgpu::TextureFormat::Bc1RgbaUnorm, 8u32)),
+                TexFormat::Dxt3 => Some((wgpu::TextureFormat::Bc2RgbaUnorm, 16u32)),
+                TexFormat::Dxt5 => Some((wgpu::TextureFormat::Bc3RgbaUnorm, 16u32)),
+                _ => None,
+            }
+        {
+            let blocks_x = mip_w / 4;
+            let blocks_y = mip_h / 4;
+            let bytes_per_row = blocks_x * block_bytes;
+            let expected = (bytes_per_row as usize) * (blocks_y as usize);
+            if mip.data.len() >= expected {
+                return Ok(upload_raw_2d(
+                    gpu,
+                    label,
+                    wgpu_fmt,
+                    (mip_w, mip_h),
+                    (img_w, img_h),
+                    &mip.data[..expected],
+                    bytes_per_row,
+                    blocks_y,
+                    tex.header.flags_raw,
+                    true,
+                ));
+            }
+        }
+
+        // Direct uncompressed GPU formats (`Rgba8888`, `Rg88`, `R8`).
+        if raw_gpu
+            && let Some((wgpu_fmt, bpp)) = match tex.header.format {
+                TexFormat::Rgba8888 => Some((wgpu::TextureFormat::Rgba8Unorm, 4u32)),
+                TexFormat::Rg88 => Some((wgpu::TextureFormat::Rg8Unorm, 2u32)),
+                TexFormat::R8 => Some((wgpu::TextureFormat::R8Unorm, 1u32)),
+                _ => None,
+            }
+        {
+            let bytes_per_row = mip_w * bpp;
+            let expected = (bytes_per_row as usize) * (mip_h as usize);
+            if mip.data.len() >= expected {
+                return Ok(upload_raw_2d(
+                    gpu,
+                    label,
+                    wgpu_fmt,
+                    (mip_w, mip_h),
+                    (img_w, img_h),
+                    &mip.data[..expected],
+                    bytes_per_row,
+                    mip_h,
+                    tex.header.flags_raw,
+                    false,
+                ));
+            }
+        }
+
+        // Fallback: decode embedded PNG/JPEG/GIF/WebP or CPU-decompress BC -> RGBA8.
+        let decoded = tex
+            .decode_image_to_rgba(0)
+            .map_err(|e| RenderError::TextureUpload(format!("decode `{label}`: {e}")))?;
+        let w = decoded.width.max(1);
+        let h = decoded.height.max(1);
+        Ok(upload_raw_2d(
+            gpu,
+            label,
+            wgpu::TextureFormat::Rgba8Unorm,
+            (w, h),
+            (w, h),
+            &decoded.pixels,
+            w * 4,
+            h,
+            tex.header.flags_raw,
+            false,
+        ))
+    }
+
+    /// Returns WE's `g_TextureNResolution` vec4:
+    /// `(texture_width, texture_height, image_width, image_height)`.
+    #[must_use]
+    pub const fn we_resolution_vec4(&self) -> [f32; 4] {
+        [
+            self.texture_size.0 as f32,
+            self.texture_size.1 as f32,
+            self.image_size.0 as f32,
+            self.image_size.1 as f32,
+        ]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_raw_2d(
+    gpu: &GpuContext,
+    label: &str,
+    format: wgpu::TextureFormat,
+    texture_size: (u32, u32),
+    image_size: (u32, u32),
+    data: &[u8],
+    bytes_per_row: u32,
+    rows_per_image: u32,
+    tex_flags: u32,
+    is_bc_compressed: bool,
+) -> GpuTexture {
+    let extent = wgpu::Extent3d {
+        width: texture_size.0,
+        height: texture_size.1,
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    gpu.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(rows_per_image),
+        },
+        extent,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = create_sampler(gpu.device(), tex_flags, label);
+    let uv_scale = [
+        image_size.0 as f32 / texture_size.0 as f32,
+        image_size.1 as f32 / texture_size.1 as f32,
+    ];
+    GpuTexture {
+        texture,
+        view,
+        sampler,
+        texture_size,
+        image_size,
+        uv_scale,
+        is_bc_compressed,
+        format,
+    }
+}
+
+fn create_sampler(device: &wgpu::Device, tex_flags: u32, label: &str) -> wgpu::Sampler {
+    let filter = if (tex_flags & TEX_FLAG_NO_INTERPOLATION) != 0 {
+        wgpu::FilterMode::Nearest
+    } else {
+        wgpu::FilterMode::Linear
+    };
+    let address = if (tex_flags & TEX_FLAG_CLAMP_UVS) != 0 {
+        wgpu::AddressMode::ClampToEdge
+    } else {
+        wgpu::AddressMode::Repeat
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(label),
+        address_mode_u: address,
+        address_mode_v: address,
+        address_mode_w: address,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::GpuContextConfig;
+    use frame_pkg::{TEX_FLAG_CLAMP_UVS, TexFile, build_synthetic_tex_v3};
+
+    #[test]
+    fn uploads_dxt5_tex_directly_as_bc3_or_fallback_rgba() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+
+        // 8x8 DXT5 (4 blocks = 64 bytes) with 6x6 visible image size.
+        let dxt5_bytes = [255, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0].repeat(4);
+        let raw_tex =
+            build_synthetic_tex_v3(4, TEX_FLAG_CLAMP_UVS, 8, 8, 6, 6, -1, true, &dxt5_bytes);
+        let parsed = TexFile::from_bytes(&raw_tex).expect("parse synthetic DXT5 .tex");
+        let uploaded =
+            GpuTexture::from_tex_file(&gpu, &parsed, "test-dxt5").expect("upload DXT5 .tex to GPU");
+
+        if gpu.supports_bc_compression() {
+            assert!(uploaded.is_bc_compressed);
+            assert_eq!(uploaded.format, wgpu::TextureFormat::Bc3RgbaUnorm);
+            assert_eq!(uploaded.texture_size, (8, 8));
+            assert_eq!(uploaded.image_size, (6, 6));
+            assert!((uploaded.uv_scale[0] - 0.75).abs() < 1e-6);
+        } else {
+            assert!(!uploaded.is_bc_compressed);
+            assert_eq!(uploaded.format, wgpu::TextureFormat::Rgba8Unorm);
+        }
+    }
+}

@@ -30,6 +30,14 @@ pub enum RenderError {
     SurfaceAcquire(SurfaceAcquireFailure),
     /// A surface handle could not be extracted from the host window.
     InvalidWindowHandle(String),
+    /// A scene asset, model, material, or `.pkg` archive could not be loaded.
+    SceneAsset(String),
+    /// Uploading or decoding a `.tex` GPU texture failed.
+    TextureUpload(String),
+    /// Translating or compiling a WE shader failed.
+    ShaderCompile(String),
+    /// Filesystem or PNG output I/O error.
+    Io(String),
 }
 
 impl fmt::Display for RenderError {
@@ -43,6 +51,10 @@ impl fmt::Display for RenderError {
             }
             Self::SurfaceAcquire(err) => write!(f, "Surface acquire error: {err:?}"),
             Self::InvalidWindowHandle(msg) => write!(f, "Invalid window handle: {msg}"),
+            Self::SceneAsset(msg) => write!(f, "Scene asset error: {msg}"),
+            Self::TextureUpload(msg) => write!(f, "GPU texture upload error: {msg}"),
+            Self::ShaderCompile(msg) => write!(f, "Shader compile error: {msg}"),
+            Self::Io(msg) => write!(f, "Render I/O error: {msg}"),
         }
     }
 }
