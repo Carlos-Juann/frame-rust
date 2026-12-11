@@ -1,0 +1,26 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# IDE / OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local test fixtures and captured frames (NEVER commit proprietary Wallpaper Engine assets)
+/tests/fixtures/*
+!/tests/fixtures/README.md
+/tests/output/
+*.pkg
+*.tex
+*.mp4
+*.webm
+*.mkv
+
+# Local environment / overrides
+.env
+.env.local
