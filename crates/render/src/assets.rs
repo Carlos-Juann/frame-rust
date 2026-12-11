@@ -208,6 +208,24 @@ impl SceneAssetSource {
         None
     }
 
+    /// Resolves a material JSON referenced by an effect pass, checking the scene `.pkg`
+    /// first and then the effect's directory inside Steam WE `assets/` (e.g.
+    /// `effects/shine/materials/effects/shine_cast.json`).
+    #[must_use]
+    pub fn read_effect_material_text(&self, effect_file: &str, mat_path: &str) -> Option<String> {
+        if let Some(txt) = self.read_text(mat_path) {
+            return Some(txt);
+        }
+        let eff_norm = normalize_virtual_path(effect_file)?;
+        if let Some((eff_dir, _)) = eff_norm.rsplit_once('/') {
+            let scoped = format!("{eff_dir}/{mat_path}");
+            if let Some(txt) = self.read_text(&scoped) {
+                return Some(txt);
+            }
+        }
+        None
+    }
+
     /// Resolves a `.tex` texture referenced by a material pass (e.g. `"bg"` -> `"materials/bg.tex"`).
     #[must_use]
     pub fn read_texture_bytes(&self, tex_ref: &str) -> Option<(String, Vec<u8>)> {

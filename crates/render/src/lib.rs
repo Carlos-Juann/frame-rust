@@ -21,8 +21,8 @@ pub use error::{RenderError, Result, SurfaceAcquireFailure};
 pub use scene_renderer::{SceneLoadReport, SceneMonitorSurface, SceneRenderer};
 pub use texture::GpuTexture;
 pub use we_shader::{
-    ReflectedSampler, ReflectedUniform, ShaderTranslateError, TranslatedShader, WeShaderStage,
-    translate_we_shader, translate_we_shader_pair,
+    ReflectedSampler, ReflectedUniform, SamplerAnnotation, ShaderTranslateError, TranslatedShader,
+    WeShaderStage, extract_sampler_annotations, translate_we_shader, translate_we_shader_pair,
 };
 
 /// Returns the crate identifier for smoke testing the workspace layout.

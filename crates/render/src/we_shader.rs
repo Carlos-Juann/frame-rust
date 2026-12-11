@@ -21,7 +21,7 @@ pub enum WeShaderStage {
 }
 
 /// Extracted metadata for a non-sampler uniform hoisted into `layout(std140, binding = 0)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReflectedUniform {
     /// Uniform identifier (e.g. `g_ModelViewProjectionMatrix`, `g_Time`, `g_Brightness`).
     pub name: String,
@@ -33,6 +33,10 @@ pub struct ReflectedUniform {
     pub offset: u32,
     /// Exact byte size of this member (reflected from `naga` IR).
     pub size: u32,
+    /// Optional `"material"` key from trailing WE JSON comment (`// {"material":"raylength",...}`).
+    pub material_key: Option<String>,
+    /// Optional `"default"` value from trailing WE JSON comment (`// {"default":0.4}`).
+    pub default_value: Option<serde_json::Value>,
 }
 
 /// Extracted metadata for a `sampler2D`/`samplerCube` split into `(texture, sampler)` bindings.
@@ -48,6 +52,68 @@ pub struct ReflectedSampler {
     pub sampler_binding: u32,
     /// Whether this binding is a cubemap (`samplerCube`).
     pub is_cube: bool,
+    /// Optional `"default"` texture path from trailing WE JSON comment (e.g. `"util/noise"`).
+    pub default_texture: Option<String>,
+    /// Optional `"combo"` macro activated when this texture slot is bound (e.g. `"MASK"`).
+    pub combo_name: Option<String>,
+}
+
+/// Lightweight sampler annotation discovered before full preprocessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplerAnnotation {
+    /// Sampler slot index (`0` for `g_Texture0`, `1` for `g_Texture1`, ...).
+    pub slot: usize,
+    /// Optional `"combo"` macro name (e.g. `"MASK"`).
+    pub combo_name: Option<String>,
+    /// Optional `"default"` texture path (e.g. `"util/noise"`, `"util/clouds_256"`).
+    pub default_texture: Option<String>,
+}
+
+/// Scans vertex + fragment WE shader sources for `uniform sampler2D g_TextureN; // { ... }`
+/// annotations so callers can resolve default textures and texture-driven combo toggles
+/// (such as `MASK=1` when slot 1 is bound) before translation.
+#[must_use]
+pub fn extract_sampler_annotations(vert_source: &str, frag_source: &str) -> Vec<SamplerAnnotation> {
+    let mut by_slot: BTreeMap<usize, SamplerAnnotation> = BTreeMap::new();
+    for src in [vert_source, frag_source] {
+        for raw_line in src.lines() {
+            let code_only = strip_line_comment(raw_line).trim();
+            if let Some(rest) = code_only.strip_prefix("uniform ")
+                && let Some((ty, name, _)) = parse_simple_decl(rest)
+                && matches!(
+                    ty.as_str(),
+                    "sampler2D" | "samplerCube" | "sampler2DBackBuffer" | "sampler2DComparison"
+                )
+                && let Some(slot) = name
+                    .strip_prefix("g_Texture")
+                    .and_then(|s| s.parse::<usize>().ok())
+            {
+                let meta = parse_inline_json_comment(raw_line);
+                let combo_name = meta
+                    .as_ref()
+                    .and_then(|v| v.get("combo"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let default_texture = meta
+                    .as_ref()
+                    .and_then(|v| v.get("default"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let entry = by_slot.entry(slot).or_insert_with(|| SamplerAnnotation {
+                    slot,
+                    combo_name: None,
+                    default_texture: None,
+                });
+                if entry.combo_name.is_none() {
+                    entry.combo_name = combo_name;
+                }
+                if entry.default_texture.is_none() {
+                    entry.default_texture = default_texture;
+                }
+            }
+        }
+    }
+    by_slot.into_values().collect()
 }
 
 /// Successfully translated and `naga`-validated shader output.
@@ -761,6 +827,7 @@ fn rewrite_to_glsl_450(
 
         if top_level && let Some(rest) = code_only.strip_prefix("uniform ") {
             if let Some((ty, name, arr)) = parse_simple_decl(rest) {
+                let inline_meta = parse_inline_json_comment(raw_line);
                 if matches!(
                     ty.as_str(),
                     "sampler2D" | "samplerCube" | "sampler2DBackBuffer" | "sampler2DComparison"
@@ -774,21 +841,41 @@ fn rewrite_to_glsl_450(
                         "layout(set = {bind_group}, binding = {tb}) uniform {tex_ty} {name};\n\
                          layout(set = {bind_group}, binding = {sb}) uniform sampler {name}_sampler;\n"
                     ));
+                    let default_texture = inline_meta
+                        .as_ref()
+                        .and_then(|v| v.get("default"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    let combo_name = inline_meta
+                        .as_ref()
+                        .and_then(|v| v.get("combo"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
                     samplers.push(ReflectedSampler {
                         name,
                         group: bind_group,
                         texture_binding: tb,
                         sampler_binding: sb,
                         is_cube,
+                        default_texture,
+                        combo_name,
                     });
                     continue;
                 }
+                let material_key = inline_meta
+                    .as_ref()
+                    .and_then(|v| v.get("material"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let default_value = inline_meta.as_ref().and_then(|v| v.get("default")).cloned();
                 uniforms.push(ReflectedUniform {
                     name,
                     glsl_type: ty,
                     array_suffix: arr,
                     offset: 0,
                     size: 0,
+                    material_key,
+                    default_value,
                 });
                 continue;
             }
@@ -1034,6 +1121,15 @@ fn is_ident_byte(b: u8) -> bool {
 
 fn strip_line_comment(line: &str) -> &str {
     line.split("//").next().unwrap_or(line)
+}
+
+/// Parses a trailing WE JSON metadata comment on a uniform line, e.g.:
+/// `uniform float g_Speed; // {"material":"speed","default":5,"range":[0.01,20]}`
+fn parse_inline_json_comment(line: &str) -> Option<serde_json::Value> {
+    let idx = line.find("//")?;
+    let comment = line[idx + 2..].trim();
+    let brace = comment.find('{')?;
+    serde_json::from_str(&comment[brace..]).ok()
 }
 
 /// Parses `<type> <name>[optional_array] [= default];` from a declaration body.

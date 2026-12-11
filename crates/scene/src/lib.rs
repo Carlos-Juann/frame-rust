@@ -6,7 +6,10 @@ pub mod project;
 pub mod scene;
 pub mod steam;
 
-pub use material::{MaterialDefinition, MaterialPass, ModelDefinition};
+pub use material::{
+    EffectDefinition, EffectFboSpec, EffectPassBind, EffectPassSpec, MaterialDefinition,
+    MaterialPass, ModelDefinition,
+};
 pub use project::{
     ComboOption, ProjectError, ProjectGeneral, ProjectProperty, Result, WallpaperProject,
     WallpaperType,
