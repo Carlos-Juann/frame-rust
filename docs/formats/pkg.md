@@ -9,13 +9,15 @@ Wallpaper Engine packs scene assets (`scene.json`, materials, shaders, models, p
 
 ---
 
-## 2. Binary Layout (`PKGV0001`, `PKGV0002`)
+## 2. Binary Layout (`PKGV####`, e.g. `PKGV0001`–`PKGV0020+`)
+
+Empirically verified against real Steam Workshop `.pkg` archives (`PKGV0007`, `PKGV0020`): Wallpaper Engine increments the 4-digit ASCII version suffix across editor updates while keeping the identical length-prefixed header and entry table structure:
 
 ```text
 +-------------------------------------------------------+
 | Magic String (length-prefixed UTF-8)                  |
 |   u32_le  magic_len       (expected: 8)               |
-|   [u8]    magic_bytes     ("PKGV0001" or "PKGV0002")  |
+|   [u8]    magic_bytes     ("PKGV" + 4 ASCII digits)   |
 +-------------------------------------------------------+
 | Entry Table Header                                    |
 |   u32_le  entry_count                                 |

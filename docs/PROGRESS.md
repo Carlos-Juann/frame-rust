@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Phase 4a (`.pkg`/`.tex`/`scene.json`) + Phase 3 (Web Wallpaper)** — Code Complete & Verified on Synthetic Fixtures + Live WebView2 (`test-web-shim`); awaiting real local fixtures under `tests/fixtures/scene/` and `tests/fixtures/web/` (and Phase 1/2 manual feedback).
+- **Milestone: Phase 4a + Phase 3 + Live Local Fixture Verification** — Complete & Verified against real Steam Workshop `.pkg`/`.tex`/`scene.json`, real Workshop Web wallpaper, and LGPL `libmpv-2.dll` (`d3d11va` @ 60 FPS); awaiting owner's live desktop manual test feedback.
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.

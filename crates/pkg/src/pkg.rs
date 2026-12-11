@@ -12,13 +12,23 @@ const MAX_MAGIC_LEN: usize = 32;
 const MAX_PATH_LEN: usize = 4096;
 const MAX_ENTRY_COUNT: u32 = 250_000;
 
-/// Supported `.pkg` archive format versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PkgVersion {
-    /// `PKGV0001`
-    V1,
-    /// `PKGV0002`
-    V2,
+/// Parsed `.pkg` archive format version number (from `"PKGV####"`, e.g. `PKGV0001`, `PKGV0007`, `PKGV0020`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PkgVersion(pub u32);
+
+impl PkgVersion {
+    /// Parses a `"PKGV####"` magic string (4 ASCII digits) into a [`PkgVersion`].
+    #[must_use]
+    pub fn parse_magic(magic: &str) -> Option<Self> {
+        let digits = magic.strip_prefix("PKGV")?;
+        if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let num = digits.parse::<u32>().ok()?;
+            if num >= 1 {
+                return Some(Self(num));
+            }
+        }
+        None
+    }
 }
 
 /// Metadata for a single file packed inside a `.pkg` archive.
@@ -63,11 +73,8 @@ impl PkgArchive {
         let mut reader = BinReader::new(&bytes);
 
         let magic = reader.read_len_prefixed_string(MAX_MAGIC_LEN, "pkg_magic")?;
-        let version = match magic.as_str() {
-            "PKGV0001" => PkgVersion::V1,
-            "PKGV0002" => PkgVersion::V2,
-            other => return Err(PkgError::UnsupportedPkgVersion(other.to_string())),
-        };
+        let version = PkgVersion::parse_magic(&magic)
+            .ok_or_else(|| PkgError::UnsupportedPkgVersion(magic.clone()))?;
 
         let entry_count = reader.read_u32("pkg_entry_count")?;
         if entry_count > MAX_ENTRY_COUNT {
@@ -262,7 +269,7 @@ mod tests {
         );
 
         let archive = PkgArchive::from_bytes(pkg_bytes).expect("valid synthetic pkg");
-        assert_eq!(archive.version(), PkgVersion::V2);
+        assert_eq!(archive.version(), PkgVersion(2));
         assert_eq!(archive.entries().len(), 2);
         assert_eq!(
             archive.get_bytes("scene.json"),
@@ -276,9 +283,14 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_pkg_version_and_path_traversal() {
-        let bad_ver = build_synthetic_pkg("PKGV9999", &[]);
+        let bad_ver = build_synthetic_pkg("NOTAPKG!", &[]);
         assert!(matches!(
             PkgArchive::from_bytes(bad_ver),
+            Err(PkgError::UnsupportedPkgVersion(_))
+        ));
+        let zero_ver = build_synthetic_pkg("PKGV0000", &[]);
+        assert!(matches!(
+            PkgArchive::from_bytes(zero_ver),
             Err(PkgError::UnsupportedPkgVersion(_))
         ));
 

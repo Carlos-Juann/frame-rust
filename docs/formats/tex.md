@@ -49,10 +49,10 @@ All `TEXB` versions start with `image_count: u32` (number of images / frames sto
 For each image `0..image_count`:
 - `mipmap_count: u32`
 - For each mipmap `0..mipmap_count`:
-  - **For `TEXB0004`**:
+  - **Only for `TEXB0004` with `is_video_mp4 == 1`** (empirically verified against real `PKGV0022` / `TEXB0004` Workshop `.tex` files — when `is_video_mp4 == 0`, `TEXB0004` uses the exact same mipmap layout as `TEXB0003`!):
     - `param1: u32`, `param2: u32`
-    - `condition_json`: NUL-terminated UTF-8 string (optional metadata JSON; empty NUL byte if unused)
-    - `param3: u32` (only verify against real `TEXB0004` fixtures — flagged in Section 8!)
+    - `condition_json`: NUL-terminated UTF-8 string
+    - `param3: u32`
   - **Common fields (all versions)**:
     - `width: u32`, `height: u32`
     - **For `TEXB0002`, `TEXB0003`, `TEXB0004`**:

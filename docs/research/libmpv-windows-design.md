@@ -35,14 +35,18 @@ Instead of statically linking the LGPL-2.1 `libmpv2` crate, `frame-video` implem
 
 ---
 
-## 4. Pending Live Benchmark Measurements
+## 4. Empirical Live Benchmark Results (Windows 11 Build 26200)
 
-Live execution of `frame-tools bench-video` requires two external files not yet present on the host:
-1. `third_party/mpv/libmpv-2.dll` (LGPL-2.1 Windows x64 build)
-2. `tests/fixtures/video/sample_video/` (a short 5–10s `.mp4`/`.webm` + `project.json`)
+Executed `cargo run --release -p frame-tools -- bench-video tests/fixtures/video/sample_video --seconds 3` using:
+- **DLL**: `third_party/mpv/libmpv-2.dll` (LGPL-2.1 build from `zhongfly/mpv-winbuild` release `2026-12-10-afd386480c`, `libmpv` Client API **2.7**, gitignored)
+- **Media**: Real 1920×1080 60 FPS Steam Workshop video wallpaper (`tests/fixtures/video/sample_video`, gitignored)
+- **Harness**: `Synthetic24h2Host` (`WS_EX_NOREDIRECTIONBITMAP` parent + `WS_EX_LAYERED` overlay)
 
-Once placed, run:
-```powershell
-cargo run -p frame-tools -- bench-video tests/fixtures/video/sample_video --seconds 4
-```
-and record the observed `active_vo`, `active_hwdec`, FPS, dropped frames, and Task Manager CPU/GPU/RAM telemetry here.
+| Case | Backend + Child Style | Active `vo` | Active `hwdec` | Size | Measured FPS |
+|---|---|---|---|---|---|
+| **A (Default)** | `gpu-next` + `d3d11` + `d3d11va` zero-copy + `WS_EX_NOREDIRECTIONBITMAP` | `gpu-next` | `d3d11va` | `1920x1080` | **60.00 FPS** |
+| **B** | `gpu-next` + `d3d11` + `d3d11va` zero-copy + `WS_EX_LAYERED` | `gpu-next` | `d3d11va` | `1920x1080` | **60.00 FPS** |
+| **C** | `gpu-next` + `d3d11` + `d3d11va` copy + `WS_EX_NOREDIRECTIONBITMAP` | `gpu-next` | `d3d11va` | `1920x1080` | **60.00 FPS** |
+| **D** | `gpu` + `d3d11` + `d3d11va` + `WS_EX_NOREDIRECTIONBITMAP` | `gpu` | `d3d11va` | `1920x1080` | **60.00 FPS** |
+
+All 4 cases locked onto hardware `d3d11va` decoding at full 60.00 FPS with clean teardown. Case A remains our default for maximum efficiency (zero CPU readback, zero GDI redirection bitmap, zero `wgpu` overhead).

@@ -339,7 +339,11 @@ impl TexFile {
             }
             let mut mipmaps = Vec::with_capacity(mipmap_count as usize);
             for _ in 0..mipmap_count {
-                let condition_json = if container_version == TexContainerVersion::V4 {
+                // Empirically verified against real Workshop `TEXB0004` files (`PKGV0022`):
+                // when `is_video_mp4 == false`, `TEXB0004` mipmaps use the exact same header
+                // layout as `TEXB0003`; the extra metadata prefix only appears on video streams.
+                let condition_json = if container_version == TexContainerVersion::V4 && is_video_mp4
+                {
                     let _param1 = r.read_u32("texb4_param1")?;
                     let _param2 = r.read_u32("texb4_param2")?;
                     let cond = r.read_nul_string(MAX_JSON_LEN, "texb4_condition_json")?;

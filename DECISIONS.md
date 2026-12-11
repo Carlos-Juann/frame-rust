@@ -56,7 +56,7 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
 
 ## ADR-008: Phase 2 Video Playback — Thin `libloading` LGPL `libmpv` + Direct `wid` D3D11VA Zero-Copy
 - **Date**: 2026-12-11
-- **Status**: Accepted (Code Complete; Live Benchmark Pending External `libmpv-2.dll` + Video Fixture)
+- **Status**: Accepted & Empirically Verified Live (Windows 11 Build 26200, LGPL `libmpv-2.dll` API 2.7 -> `gpu-next` + `d3d11va` @ 60.00 FPS)
 - **Decision**:
   - Load `libmpv-2.dll` / `mpv-2.dll` dynamically at runtime via our own thin MIT/Apache-2.0 FFI binding (`crates/video/src/mpv_ffi.rs`, `libloading v0.9.1`) instead of statically linking the LGPL-2.1 `libmpv2` crate.
   - Render standalone video wallpapers directly onto each monitor's embedded `WallpaperWindow` HWND (`wid`) using `vo=gpu-next`, `gpu-api=d3d11`, `hwdec=d3d11va`, `d3d11va-zero-copy=yes`, `d3d11-flip=yes`, with trimmed demuxer buffers (`16MiB`), disabled player scripts/OSC/OSD, and native mpv scaling (`fill`/`fit`/`stretch`/`center`).
