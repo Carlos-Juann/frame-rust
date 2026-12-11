@@ -3,6 +3,7 @@
 
 pub mod animated_color;
 pub mod assets;
+pub mod compare;
 pub mod context;
 pub mod error;
 pub mod scene_renderer;
@@ -11,6 +12,7 @@ pub mod we_shader;
 
 pub use animated_color::{AnimatedColorPipeline, MonitorSurface, MonitorUniformBinding};
 pub use assets::SceneAssetSource;
+pub use compare::{ImageCompareReport, compare_png_files, compare_rgba_images};
 pub use context::{
     AdapterSummary, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
     GraphicsBackendPreference,

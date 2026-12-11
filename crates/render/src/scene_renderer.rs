@@ -51,28 +51,43 @@ void main() {
 struct SceneVertex {
     pos: [f32; 3],
     uv: [f32; 2],
+    normal: [f32; 3],
+    color: [f32; 4],
 }
 
 impl SceneVertex {
-    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: size_of::<Self>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[
-            wgpu::VertexAttribute {
+    fn build_attributes(attr_locations: &BTreeMap<String, u32>) -> Vec<wgpu::VertexAttribute> {
+        let mut attrs = Vec::with_capacity(attr_locations.len().max(2));
+        for (name, &loc) in attr_locations {
+            let (format, offset) = match name.as_str() {
+                "a_Position" => (wgpu::VertexFormat::Float32x3, 0),
+                "a_TexCoord" => (wgpu::VertexFormat::Float32x2, 12),
+                "a_Normal" => (wgpu::VertexFormat::Float32x3, 20),
+                _ => (wgpu::VertexFormat::Float32x4, 32),
+            };
+            attrs.push(wgpu::VertexAttribute {
+                format,
+                offset,
+                shader_location: loc,
+            });
+        }
+        if attrs.is_empty() {
+            attrs.push(wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x3,
                 offset: 0,
                 shader_location: 0,
-            },
-            wgpu::VertexAttribute {
+            });
+            attrs.push(wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x2,
                 offset: 12,
                 shader_location: 1,
-            },
-        ],
-    };
+            });
+        }
+        attrs
+    }
 
     fn slice_as_bytes(verts: &[Self]) -> &[u8] {
-        // SAFETY: `SceneVertex` is `#[repr(C)]` containing strictly `[f32; 3]` and `[f32; 2]`
+        // SAFETY: `SceneVertex` is `#[repr(C)]` containing strictly `[f32; N]` fields
         // with no padding bytes or uninitialized memory.
         unsafe {
             std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), std::mem::size_of_val(verts))
@@ -244,6 +259,11 @@ pub struct SceneRenderer {
 }
 
 impl SceneRenderer {
+    /// Convenience constructor for headless off-screen rendering (`Rgba8Unorm`).
+    pub fn load_offscreen(gpu: &GpuContext, assets: &SceneAssetSource) -> Result<Self> {
+        Self::load(gpu, assets, wgpu::TextureFormat::Rgba8Unorm)
+    }
+
     /// Loads `scene.json`, models, materials, textures, and WE shaders from `assets` and
     /// prepares GPU pipelines/buffers for `target_format`.
     pub fn load(
@@ -336,6 +356,27 @@ impl SceneRenderer {
             }
 
             let (model_def, mat_pass) = load_object_model_and_pass(obj, assets);
+            let is_compose_model = obj.image.as_deref().is_some_and(|p| {
+                let low = p.to_ascii_lowercase();
+                low.contains("composelayer") || low.contains("fullscreenlayer")
+            });
+            let uses_rt_primary = mat_pass
+                .textures
+                .first()
+                .and_then(|t| t.as_deref())
+                .is_some_and(|t| t.starts_with("_rt_") || t.starts_with("_alias_"));
+            if is_compose_model
+                || uses_rt_primary
+                || (obj.fullscreen == Some(true)
+                    && obj.solid != Some(true)
+                    && mat_pass.textures.is_empty())
+            {
+                skipped_layers.push(format!(
+                    "[{idx}] {:?} (composition/_rt_ layer; deferred to Stage S3)",
+                    obj.name
+                ));
+                continue;
+            }
             let mut layer_textures: Vec<Arc<GpuTexture>> = Vec::new();
             for tex_slot in &mat_pass.textures {
                 if let Some(tex_ref) = tex_slot {
@@ -446,6 +487,13 @@ impl SceneRenderer {
                 _ => None,
             };
 
+            let vert_attrs = SceneVertex::build_attributes(&vs_meta.attribute_locations);
+            let vert_layout = wgpu::VertexBufferLayout {
+                array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vert_attrs,
+            };
+
             let pipeline = gpu
                 .device()
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -454,7 +502,7 @@ impl SceneRenderer {
                     vertex: wgpu::VertexState {
                         module: &vs_module,
                         entry_point: Some("main"),
-                        buffers: &[Some(SceneVertex::LAYOUT)],
+                        buffers: &[Some(vert_layout)],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
@@ -1193,7 +1241,20 @@ fn compile_pass_shader_pair(
         match translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
             assets.read_shader_include(inc)
         }) {
-            Ok((vs, fs)) => return Ok((vs, fs, true)),
+            Ok((vs, fs)) => {
+                // Guard against inter-stage varying mismatches (e.g. FS expecting a varying not emitted by VS).
+                let all_fs_varyings_provided = fs
+                    .varying_locations
+                    .keys()
+                    .all(|k| vs.varying_locations.contains_key(k));
+                if all_fs_varyings_provided {
+                    return Ok((vs, fs, true));
+                }
+                tracing::warn!(
+                    shader = %shader_name,
+                    "WE shader pair has unmatched FS varying inputs; falling back to built-in sprite shader"
+                );
+            }
             Err(err) => {
                 tracing::warn!(
                     shader = %shader_name,
@@ -1288,21 +1349,31 @@ fn build_aligned_quad(
     let v1 = uv_scale[1];
 
     // Counter-clockwise triangles; top edge (+y) samples v=0, bottom edge (-y) samples v=v1.
+    let normal = [0.0, 0.0, 1.0];
+    let color = [1.0, 1.0, 1.0, 1.0];
     let tl = SceneVertex {
         pos: [x0, y1, 0.0],
         uv: [0.0, 0.0],
+        normal,
+        color,
     };
     let tr = SceneVertex {
         pos: [x1, y1, 0.0],
         uv: [u1, 0.0],
+        normal,
+        color,
     };
     let br = SceneVertex {
         pos: [x1, y0, 0.0],
         uv: [u1, v1],
+        normal,
+        color,
     };
     let bl = SceneVertex {
         pos: [x0, y0, 0.0],
         uv: [0.0, v1],
+        normal,
+        color,
     };
     [tl, bl, br, tl, br, tr]
 }

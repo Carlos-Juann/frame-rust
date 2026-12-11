@@ -1,0 +1,418 @@
+//! Phase 4b CLI subcommands:
+//! - `render-scene`: deterministic off-screen PNG rendering of Wallpaper Engine scenes.
+//! - `compare`: quantitative visual parity diff (PSNR, SSIM, p99 error, amplified diff PNG).
+//! - `run-scene`: live multi-monitor behind-icons scene wallpaper runner.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use frame_desktop_host::{
+    DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
+    enable_per_monitor_dpi_awareness,
+};
+use frame_render::{
+    Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
+    SceneAssetSource, SceneMonitorSurface, SceneRenderer, compare_png_files,
+};
+
+use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
+
+/// `frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size WxH] [--time 0.0] [--we-assets <path>]`
+pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
+    let scene_path = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Usage: frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size 1920x1080] [--time 0.0] [--we-assets <path>]".to_string()
+        })?;
+
+    let out_path = parse_str_flag(args, "--out")
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing required `--out <out.png>` argument".to_string())?;
+    let (width, height) = parse_size_flag(args, "--size").unwrap_or((1920, 1080));
+    let time_sec = parse_str_flag(args, "--time")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
+    let high_perf = has_flag(args, "--high-perf");
+
+    let cfg = GpuContextConfig {
+        backend: GraphicsBackendPreference::Dx12WithVulkanFallback,
+        dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
+        power_profile: if high_perf {
+            GpuPowerProfile::HighPerformance
+        } else {
+            GpuPowerProfile::LowPower
+        },
+        allow_software_fallback: true,
+    };
+    let instance = GpuContext::create_instance(cfg);
+    let gpu = GpuContext::new(instance, None, cfg).map_err(|e| e.to_string())?;
+
+    let assets =
+        SceneAssetSource::open(&scene_path, we_assets.as_deref()).map_err(|e| e.to_string())?;
+    let t0 = Instant::now();
+    let renderer = SceneRenderer::load_offscreen(&gpu, &assets).map_err(|e| e.to_string())?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    renderer
+        .render_to_png(&gpu, width, height, time_sec, None, &out_path)
+        .map_err(|e| e.to_string())?;
+    let render_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let r = renderer.report();
+    println!("=== Scene Render Complete ===");
+    println!("Scene      : {}", scene_path.display());
+    println!(
+        "WE Assets  : {}",
+        assets.we_assets_dir().map_or_else(
+            || "(not found; using fallback shaders)".to_string(),
+            |p| p.display().to_string()
+        )
+    );
+    println!(
+        "GPU        : {} ({:?}, BC={})",
+        gpu.summary().name,
+        gpu.summary().backend,
+        gpu.supports_bc_compression()
+    );
+    println!("Ortho      : {}x{}", r.ortho_size.0, r.ortho_size.1);
+    println!("Output     : {} ({width}x{height})", out_path.display());
+    println!(
+        "Layers     : rendered={}, skipped={}",
+        r.rendered_layers,
+        r.skipped_layers.len()
+    );
+    for skip in &r.skipped_layers {
+        println!("  [skip] {skip}");
+    }
+    println!(
+        "Textures   : bc_direct={}, uncompressed={}",
+        r.bc_textures, r.uncompressed_textures
+    );
+    println!(
+        "Shaders    : we_translated={}, fallback={}",
+        r.we_shaders_compiled, r.fallback_shaders_used
+    );
+    println!("Timing     : load={load_ms:.1} ms, render+save={render_ms:.1} ms");
+    Ok(())
+}
+
+/// `frame-tools compare <ref.png> <cand.png> [--diff-out <diff.png>] [--min-ssim 0.98] [--min-psnr 30.0]`
+pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
+    let positionals: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if positionals.len() < 2 {
+        return Err(
+            "Usage: frame-tools compare <ref.png> <cand.png> [--diff-out <diff.png>] [--min-ssim 0.98] [--min-psnr 30.0]"
+                .to_string(),
+        );
+    }
+    let ref_path = PathBuf::from(positionals[0]);
+    let cand_path = PathBuf::from(positionals[1]);
+    let diff_out = parse_str_flag(args, "--diff-out").map(PathBuf::from);
+    let min_ssim = parse_str_flag(args, "--min-ssim").and_then(|s| s.parse::<f64>().ok());
+    let min_psnr = parse_str_flag(args, "--min-psnr").and_then(|s| s.parse::<f64>().ok());
+
+    let rep =
+        compare_png_files(&ref_path, &cand_path, diff_out.as_deref()).map_err(|e| e.to_string())?;
+
+    println!("=== Visual Parity Compare ===");
+    println!("Reference  : {}", ref_path.display());
+    println!("Candidate  : {}", cand_path.display());
+    println!("Dimensions : {}x{}", rep.width, rep.height);
+    println!("PSNR       : {:.2} dB", rep.psnr_db);
+    println!("SSIM       : {:.6}", rep.ssim);
+    println!("MAE / RMSE : {:.3} / {:.3} (0..255)", rep.mae, rep.rmse);
+    println!(
+        "p99 / Max  : {} / {} (per-channel 0..255)",
+        rep.p99_channel_error, rep.max_channel_error
+    );
+    if let Some(out) = diff_out {
+        println!("Diff PNG   : {}", out.display());
+    }
+
+    if let Some(thresh) = min_ssim
+        && rep.ssim < thresh
+    {
+        return Err(format!("SSIM {:.6} below threshold {thresh:.6}", rep.ssim));
+    }
+    if let Some(thresh) = min_psnr
+        && rep.psnr_db < thresh
+    {
+        return Err(format!(
+            "PSNR {:.2} dB below threshold {thresh:.2} dB",
+            rep.psnr_db
+        ));
+    }
+    Ok(())
+}
+
+struct SceneRenderBundle {
+    // Field declaration order matters: drop surfaces & renderer before gpu!
+    surfaces: HashMap<String, SceneMonitorSurface>,
+    renderer: SceneRenderer,
+    gpu: GpuContext,
+}
+
+impl SceneRenderBundle {
+    fn build(
+        host: &DesktopHost,
+        gpu_cfg: GpuContextConfig,
+        scene_path: &Path,
+        we_assets: Option<&Path>,
+    ) -> Result<Self, String> {
+        let instance = GpuContext::create_instance(gpu_cfg);
+        let first_win = host
+            .windows()
+            .first()
+            .ok_or_else(|| "no monitor windows created by DesktopHost".to_string())?;
+
+        // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+        let first_surface = unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
+            .map_err(|e| e.to_string())?;
+        let gpu =
+            GpuContext::new(instance, Some(&first_surface), gpu_cfg).map_err(|e| e.to_string())?;
+
+        let mut surfaces = HashMap::new();
+        let first_dev = first_win.monitor().device_name.clone();
+        let first_ms = SceneMonitorSurface::new(
+            &gpu,
+            first_surface,
+            first_win.monitor().bounds.width(),
+            first_win.monitor().bounds.height(),
+        )
+        .map_err(|e| e.to_string())?;
+        let target_format = first_ms.format();
+        surfaces.insert(first_dev.clone(), first_ms);
+
+        for win in host.windows().iter().skip(1) {
+            let dev = win.monitor().device_name.clone();
+            // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+            let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
+                .map_err(|e| e.to_string())?;
+            let ms = SceneMonitorSurface::new(
+                &gpu,
+                surf,
+                win.monitor().bounds.width(),
+                win.monitor().bounds.height(),
+            )
+            .map_err(|e| e.to_string())?;
+            surfaces.insert(dev, ms);
+        }
+
+        let assets = SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
+        let renderer =
+            SceneRenderer::load(&gpu, &assets, target_format).map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            surfaces,
+            renderer,
+            gpu,
+        })
+    }
+
+    fn sync_with_host(&mut self, host: &DesktopHost) -> Result<(), String> {
+        let active: HashMap<&str, (u32, u32)> = host
+            .windows()
+            .iter()
+            .map(|w| {
+                (
+                    w.monitor().device_name.as_str(),
+                    (w.monitor().bounds.width(), w.monitor().bounds.height()),
+                )
+            })
+            .collect();
+        self.surfaces
+            .retain(|name, _| active.contains_key(name.as_str()));
+
+        for win in host.windows() {
+            let name = win.monitor().device_name.as_str();
+            let w = win.monitor().bounds.width();
+            let h = win.monitor().bounds.height();
+            if let Some(ms) = self.surfaces.get_mut(name) {
+                ms.resize(&self.gpu, w, h);
+            } else {
+                // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+                let surf =
+                    unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
+                        .map_err(|e| e.to_string())?;
+                let ms =
+                    SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?;
+                self.surfaces.insert(name.to_string(), ms);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf]`
+pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
+    let scene_path = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Usage: frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf]"
+                .to_string()
+        })?;
+
+    let fps = parse_u64_flag(args, "--fps", 30).clamp(1, 240);
+    let max_seconds = parse_opt_u64_flag(args, "--seconds");
+    let synthetic = has_flag(args, "--synthetic");
+    let high_perf = has_flag(args, "--high-perf");
+    let no_pause = has_flag(args, "--no-pause") || synthetic;
+    let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
+
+    let dpi_status = enable_per_monitor_dpi_awareness();
+    let stop_flag = install_ctrlc_flag()?;
+
+    let pause_policy = if no_pause {
+        PausePolicy::disabled()
+    } else {
+        PausePolicy {
+            fullscreen_scope: FullscreenPauseScope::PerMonitor,
+            ..PausePolicy::default()
+        }
+    };
+
+    let host_cfg = DesktopHostConfig {
+        composition_hint: SurfaceCompositionHint::DirectCompositionChild,
+        pause_policy,
+        enable_raw_mouse_input: true,
+        synthetic_host: synthetic,
+    };
+    let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
+
+    let gpu_cfg = GpuContextConfig {
+        backend: GraphicsBackendPreference::Dx12,
+        dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
+        power_profile: if high_perf {
+            GpuPowerProfile::HighPerformance
+        } else {
+            GpuPowerProfile::LowPower
+        },
+        allow_software_fallback: true,
+    };
+    let mut bundle = SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
+    let rep = bundle.renderer.report();
+
+    println!("=== frame-rust Phase 4b Scene Runner ===");
+    println!("Scene        : {}", scene_path.display());
+    println!("DPI          : {dpi_status:?}");
+    println!("Host Mode    : {:?}", host.embed_target().mode);
+    println!(
+        "GPU          : {} ({:?}, format={:?}, BC={})",
+        bundle.gpu.summary().name,
+        bundle.gpu.summary().backend,
+        bundle.renderer.target_format(),
+        bundle.gpu.supports_bc_compression()
+    );
+    println!(
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), bc_tex={}, uncomp_tex={}, we_shaders={}",
+        rep.ortho_size.0,
+        rep.ortho_size.1,
+        rep.rendered_layers,
+        rep.skipped_layers.len(),
+        rep.bc_textures,
+        rep.uncompressed_textures,
+        rep.we_shaders_compiled
+    );
+    println!("Target FPS   : {fps} | Monitors: {}", bundle.surfaces.len());
+    println!("Press Ctrl-C to exit cleanly.");
+
+    let start = Instant::now();
+    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+    let mut rendered_frames = 0u64;
+    let mut paused_ticks = 0u64;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        if let Some(limit) = max_seconds
+            && start.elapsed() >= Duration::from_secs(limit)
+        {
+            break;
+        }
+
+        let frame_start = Instant::now();
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = frame_start;
+        }
+
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+        if !events.topology_diff.is_empty() || events.explorer_reattached {
+            bundle.sync_with_host(&host)?;
+        }
+        if bundle.gpu.is_device_lost() {
+            println!("GPU device lost detected; recreating scene GPU context...");
+            drop(bundle);
+            bundle = SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
+        }
+        if events.all_monitors_paused() {
+            paused_ticks += 1;
+            host.wait_for_events(250);
+            continue;
+        }
+
+        let elapsed = start.elapsed().as_secs_f32();
+        let cursor = host.last_cursor().cloned();
+        let mut any_rendered = false;
+
+        for win in host.windows() {
+            let dev = &win.monitor().device_name;
+            if events.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
+                continue;
+            }
+            let cursor_norm = cursor.as_ref().and_then(|c| {
+                if c.monitor_device == *dev {
+                    Some(c.normalized_xy)
+                } else {
+                    None
+                }
+            });
+            if let Some(surf) = bundle.surfaces.get(dev) {
+                match surf.render_scene_frame(&bundle.gpu, &bundle.renderer, elapsed, cursor_norm) {
+                    Ok(()) => any_rendered = true,
+                    Err(err) => eprintln!("Monitor {dev} render warning: {err}"),
+                }
+            }
+        }
+        if any_rendered {
+            rendered_frames += 1;
+        }
+
+        let spent = frame_start.elapsed();
+        if let Some(remaining) = frame_interval.checked_sub(spent) {
+            let wait_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            }
+        }
+    }
+
+    // Explicit teardown ordering: drop wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
+    drop(bundle);
+    drop(host);
+
+    println!(
+        "Clean shutdown complete: rendered_frames={rendered_frames}, paused_ticks={paused_ticks}, elapsed={:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn parse_size_flag(args: &[String], flag: &str) -> Option<(u32, u32)> {
+    let raw = parse_str_flag(args, flag)?;
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}

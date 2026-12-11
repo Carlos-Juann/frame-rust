@@ -86,6 +86,20 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   - Include `#[serde(flatten)] pub unknown_fields: BTreeMap<String, Value>` on every `scene.json` / material / model / effect struct in `frame-scene` and surface every unrecognized key path in `frame-tools scene-dump`.
 - **Rationale**: Pure-Rust dependencies keep Windows builds zero-C-toolchain and fast; explicit `UnsupportedTexFormat(id)` errors and unknown-field audits prevent silent format incompatibilities from hiding during real Workshop fixture testing.
 
+## ADR-011: Phase 4b WE Shader Translation (`naga v31.0.1` GLSL 450 -> WGSL) & Zero-Copy BC VRAM Upload
+- **Date**: 2026-12-11
+- **Status**: Accepted (Empirically Verified: 440/458 = 96.1% GLSL stock shader pass rate; live multi-layer scene rendering on AMD Radeon 780M)
+- **Decision**:
+  - Translate Wallpaper Engine's GLSL/HLSL hybrid shaders cleanly in Rust (`crates/render/src/we_shader.rs`) into Vulkan GLSL 450 and compile/validate via `naga v31.0.1` (`features = ["glsl-in", "wgsl-out"]`, MIT OR Apache-2.0, matching `wgpu v31.0.1` with zero extra shader compiler binaries).
+  - Separate vertex (`@group(0)`) and fragment (`@group(1)`) bind groups, align inter-stage `varying` `@location` indices + merged `// [COMBO]` defaults across shader pairs, and reflect exact `std140` uniform member offsets and buffer spans directly from `naga::Module` IR.
+  - Enable `wgpu::Features::TEXTURE_COMPRESSION_BC` conditionally on hardware adapters so raw DXT1/DXT3/DXT5 `.tex` mipmaps upload straight into VRAM (`Bc1RgbaUnorm` / `Bc2RgbaUnorm` / `Bc3RgbaUnorm`) with zero CPU decompression, falling back to `frame-pkg::dxt` RGBA8 only on adapters without BC support.
+  - Configure scene swapchains as non-sRGB `Unorm` (`Bgra8Unorm` / `Rgba8Unorm`) via `GpuContext::build_unorm_surface_config` so WE's sRGB-space shaders match Wallpaper Engine colors accurately without double-gamma shifting.
+- **Rationale**:
+  - Pure Rust (`naga` is already in `wgpu`'s dependency graph — zero C++/LLVM/shaderc/SPIRV-Cross build weight!).
+  - Audited against all 464 stock `.vert`/`.frag` files in the user's Steam WE installation: **440/464 (94.8%) overall, 440/458 (96.1%) of GLSL-dialect shaders** translate, validate, and emit WGSL cleanly (see `docs/research/shader-translation-audit.md`).
+  - Zero-copy BC VRAM upload reduces texture VRAM by 4×–8× and drops multi-layer scene load times to ~22–89 ms in release builds.
+- **Alternatives Considered**: `shaderc` / `glslang` C++ FFI (heavy C++ build toolchain, duplicate SPIR-V -> WGSL path); hand-written WGSL replacements for every WE stock shader (cannot run Workshop custom shaders).
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

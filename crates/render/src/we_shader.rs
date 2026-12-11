@@ -211,7 +211,7 @@ where
 }
 
 /// Convenience helper that translates a vertex + fragment shader pair while aligning
-/// inter-stage `varying` `@location` indices between them.
+/// discovered `// [COMBO]` defaults and inter-stage `varying` `@location` indices between them.
 pub fn translate_we_shader_pair<F>(
     vert_source: &str,
     frag_source: &str,
@@ -221,17 +221,26 @@ pub fn translate_we_shader_pair<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    // Merge `// [COMBO]` defaults across both stages so VS and FS never diverge on conditional varyings.
+    let mut shared_combos = extract_combo_defaults(vert_source);
+    for (k, v) in extract_combo_defaults(frag_source) {
+        shared_combos.entry(k).or_insert(v);
+    }
+    for (k, v) in combos {
+        shared_combos.insert(k.clone(), *v);
+    }
+
     let vs = translate_we_shader(
         vert_source,
         WeShaderStage::Vertex,
-        combos,
+        &shared_combos,
         None,
         &include_resolver,
     )?;
     let fs = translate_we_shader(
         frag_source,
         WeShaderStage::Fragment,
-        combos,
+        &shared_combos,
         Some(&vs.varying_locations),
         &include_resolver,
     )?;

@@ -3,6 +3,7 @@
 
 mod phase3;
 mod phase4a;
+mod phase4b;
 
 use std::collections::HashMap;
 use std::env;
@@ -44,6 +45,9 @@ fn main() -> ExitCode {
         "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
         "scene-dump" => phase4a::cmd_scene_dump(&args[1..]),
         "shader-audit" => phase4a::cmd_shader_audit(&args[1..]),
+        "render-scene" => phase4b::cmd_render_scene(&args[1..]),
+        "compare" => phase4b::cmd_compare(&args[1..]),
+        "run-scene" => phase4b::cmd_run_scene(&args[1..]),
         "run-web" => phase3::cmd_run_web(&args[1..]),
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         "help" | "--help" | "-h" => {
@@ -964,6 +968,17 @@ fn print_help() {
            pkg-extract <pkg> <out-dir> Extract all files from a .pkg archive safely\n  \
            tex-to-png <in> <out-dir>   Convert .tex (file, folder, or .pkg) to PNG & audit formats\n  \
            scene-dump <in>             Dump scene.json / materials / effects & unknown-field audit\n  \
+           shader-audit [we-assets]    Translate all local WE stock .vert/.frag shaders via naga\n  \
+           render-scene <in> --out <p> Render a scene wallpaper off-screen to PNG (Stage S2)\n    \
+             --size WxH                Output dimensions (default: 1920x1080)\n    \
+             --time SEC                Scene timestamp in seconds (default: 0.0)\n    \
+             --we-assets <path>        Override Steam WE assets directory\n  \
+           compare <ref> <cand> [opts] Compare two PNGs (PSNR, SSIM, p99 error, --diff-out)\n  \
+           run-scene <in> [options]    Run live multi-monitor scene wallpaper (Stage S2)\n    \
+             --fps N                   Target FPS (default: 30)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --we-assets <path>        Override Steam WE assets directory\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
            run-web <path> [options]    Run Phase 3 WebView2 web wallpaper (WE folder or .html)\n    \
              --fps N                   Target FPS reported via applyGeneralProperties (default: 60)\n    \
              --devtools                Enable WebView2 DevTools\n    \

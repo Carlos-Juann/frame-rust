@@ -126,3 +126,32 @@ cargo run -p frame-tools -- tex-to-png tests/fixtures/scene/<wallpaper_folder>/s
 cargo run -p frame-tools -- scene-dump tests/fixtures/scene/<wallpaper_folder>
 ```
 Verify all PNGs in `tests/output/pngs` open cleanly with correct orientation/transparency, and note any reported unsupported `.tex` format IDs or unknown JSON fields so we can add support next.
+
+---
+
+## Phase 4b: Stage S1/S2 Scene Shader Translation, Off-Screen Render, Compare & Live Runner
+
+### Commands to Run
+```powershell
+# 1. Audit all stock WE shaders from your local Steam installation (target >95% GLSL pass rate)
+cargo run --release -p frame-tools -- shader-audit
+
+# 2. Render scene fixtures off-screen to PNG and visually inspect them
+cargo run --release -p frame-tools -- render-scene tests/fixtures/scene/java_programming --out tests/output/java_render.png --size 1920x1080
+cargo run --release -p frame-tools -- render-scene tests/fixtures/scene/minimalist_clock --out tests/output/minimalist_render.png --size 1920x1080
+
+# 3. Run a scene wallpaper LIVE behind your Windows desktop icons (Ctrl-C to exit)
+cargo run --release -p frame-tools -- run-scene tests/fixtures/scene/java_programming --fps 30
+# Or run any Steam Workshop scene directly (e.g. multi-layer Lofi Cabin or Stray Feline):
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30
+
+# 4. Visual parity comparison against a Wallpaper Engine reference screenshot
+cargo run --release -p frame-tools -- compare <we_reference.png> tests/output/java_render.png --diff-out tests/output/java_diff.png
+```
+
+### Checklist
+- [ ] **Z-order behind icons**: `run-scene` renders the scene wallpaper cleanly **behind** clickable Windows desktop icons on Windows 11 24H2 (all monitors).
+- [ ] **Colors & orientation**: Colors, aspect-ratio cover scaling, and vertical orientation match Wallpaper Engine (no upside-down textures, no washed-out double-gamma shift).
+- [ ] **Efficiency (Task Manager)**: Verify `frame-tools.exe` stays on the **iGPU** (e.g., AMD Radeon 780M — dGPU at `0%`), low CPU (`< 1–2%`), and drops near `0%` GPU when a fullscreen app/game is active.
+- [ ] **Mouse parallax & clean exit**: If testing a parallax-enabled scene, moving the mouse subtly shifts depth layers while desktop icons remain clickable; `Ctrl-C` restores the desktop cleanly with no leftover black window.
+- [ ] **(Optional) Visual Parity Baseline**: Capture a clean static desktop screenshot from real Wallpaper Engine (with desktop icons temporarily hidden) of a static scene and run `frame-tools compare` to record baseline SSIM / PSNR.
