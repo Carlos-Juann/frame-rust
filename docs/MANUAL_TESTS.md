@@ -129,29 +129,28 @@ Verify all PNGs in `tests/output/pngs` open cleanly with correct orientation/tra
 
 ---
 
-## Phase 4b: Stage S1/S2 Scene Shader Translation, Off-Screen Render, Compare & Live Runner
+## Phase 4b / 4c: Animated Scene Effects, Maximize-Pause & Visual Parity Verification
 
-### Commands to Run
+### Commands to Run (PowerShell — no angle brackets)
 ```powershell
-# 1. Audit all stock WE shaders from your local Steam installation (target >95% GLSL pass rate)
-cargo run --release -p frame-tools -- shader-audit
-
-# 2. Render scene fixtures off-screen to PNG and visually inspect them
-cargo run --release -p frame-tools -- render-scene tests/fixtures/scene/java_programming --out tests/output/java_render.png --size 1920x1080
-cargo run --release -p frame-tools -- render-scene tests/fixtures/scene/minimalist_clock --out tests/output/minimalist_render.png --size 1920x1080
-
-# 3. Run a scene wallpaper LIVE behind your Windows desktop icons (Ctrl-C to exit)
+# 1. Run animated scene wallpapers LIVE behind your desktop icons (Ctrl-C to exit)
+#    (java_programming: 5-pass animated shine light rays)
 cargo run --release -p frame-tools -- run-scene tests/fixtures/scene/java_programming --fps 30
-# Or run any Steam Workshop scene directly (e.g. multi-layer Lofi Cabin or Stray Feline):
+
+#    (minimalist_clock: undulating topographic waves via foliagesway)
+cargo run --release -p frame-tools -- run-scene tests/fixtures/scene/minimalist_clock --fps 30
+
+#    (Lofi Rainy Cabin: 5 layers + 27/27 live effects — swaying plants, fire, smoke, pulsing lamps)
 cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30
 
-# 4. Visual parity comparison against a Wallpaper Engine reference screenshot
-cargo run --release -p frame-tools -- compare <we_reference.png> tests/output/java_render.png --diff-out tests/output/java_diff.png
+#    (Enchanted Forest: masked animated waterripple on the lake)
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\3020594952" --fps 30
+
+# 2. (Optional) Compare two real PNG files (replace ref.png with your Wallpaper Engine screenshot path)
+cargo run --release -p frame-tools -- compare ref.png tests/output/s3_java_t0.png --diff-out tests/output/java_diff.png
 ```
 
 ### Checklist
-- [ ] **Z-order behind icons**: `run-scene` renders the scene wallpaper cleanly **behind** clickable Windows desktop icons on Windows 11 24H2 (all monitors).
-- [ ] **Colors & orientation**: Colors, aspect-ratio cover scaling, and vertical orientation match Wallpaper Engine (no upside-down textures, no washed-out double-gamma shift).
-- [ ] **Efficiency (Task Manager)**: Verify `frame-tools.exe` stays on the **iGPU** (e.g., AMD Radeon 780M — dGPU at `0%`), low CPU (`< 1–2%`), and drops near `0%` GPU when a fullscreen app/game is active.
-- [ ] **Mouse parallax & clean exit**: If testing a parallax-enabled scene, moving the mouse subtly shifts depth layers while desktop icons remain clickable; `Ctrl-C` restores the desktop cleanly with no leftover black window.
-- [ ] **(Optional) Visual Parity Baseline**: Capture a clean static desktop screenshot from real Wallpaper Engine (with desktop icons temporarily hidden) of a static scene and run `frame-tools compare` to record baseline SSIM / PSNR.
+- [ ] **Live animation**: `java_programming` shows shimmering shine rays, `minimalist_clock` shows moving topographic waves, `2447397404` shows swaying plants / flickering fire / moving smoke, and `3020594952` shows rippling lake water (trees stay still).
+- [ ] **Maximize pause -> 0% GPU**: While `run-scene` is running, open **Task Manager** and click **Maximize** ("ekrana sığdır"). Within ~0.5s, `frame-tools.exe` GPU usage should drop to **`0%`** (and resume smoothly as soon as Task Manager is un-maximized / minimized).
+- [ ] **Z-order & efficiency**: Renders behind clickable desktop icons on **iGPU** (dGPU stays `0%`), low CPU, and exits cleanly on `Ctrl-C`.

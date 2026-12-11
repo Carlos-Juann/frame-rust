@@ -100,6 +100,17 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   - Zero-copy BC VRAM upload reduces texture VRAM by 4×–8× and drops multi-layer scene load times to ~22–89 ms in release builds.
 - **Alternatives Considered**: `shaderc` / `glslang` C++ FFI (heavy C++ build toolchain, duplicate SPIR-V -> WGSL path); hand-written WGSL replacements for every WE stock shader (cannot run Workshop custom shaders).
 
+## ADR-012: Phase 4c Multi-Pass Effect Graph Execution, Pre-Allocated Ping-Pong RTs & Maximized Window Pause
+- **Date**: 2026-12-11
+- **Status**: Accepted (Verified Live on AMD Radeon 780M: 27/27 effects on Lofi Cabin, 5-pass `effects/shine`, `effects/foliagesway`, `effects/waterripple`)
+- **Decision**:
+  - Pre-allocate all layer ping-pong render targets (`ping_a`, `ping_b`, capped at `2048px` max side preserving aspect ratio), named effect FBOs (`fbos[]` scaled by WE's divisor `scale`), bind groups, and UBOs once at `SceneRenderer::load` time so steady-state frame rendering performs **zero per-frame GPU resource allocations**.
+  - Allocate a scene-level `_rt_FullFrameBuffer` (`scene_rt`) and final blit pass **only** when a scene actually contains visible composition layers with active effects; otherwise render each layer's final effect pass directly into the monitor swapchain view.
+  - Extract inline WE uniform/sampler JSON metadata comments (`// {"material":"...","default":...,"combo":"..."}`) during shader translation so pass `constantshadervalues` map automatically by `"material"` key, defaults (`g_Speed`, `g_Strength`, `util/noise`, `util/clouds_256`) populate automatically, and texture-driven combos (`MASK=1`, `NOISE=1`) activate automatically without hardcoding effect names.
+  - Guard all `wgpu::Device::create_shader_module` / `create_render_pipeline` calls with `push_error_scope(ErrorFilter::Validation)` so malformed third-party Workshop shaders never panic the host and are logged cleanly into `effects_skipped`.
+  - Enable `PausePolicy::pause_on_maximized = true` by default in `frame-desktop-host` (scanning visible, uncloaked, non-shell windows via `EnumWindows` + `IsZoomed` / `work_area` coverage) so maximizing Task Manager or any desktop window drops wallpaper GPU usage to `0%` on that monitor, matching Wallpaper Engine's default behavior.
+- **Rationale**: Zero-allocation pre-built bind groups and selective `scene_rt` allocation keep VRAM and per-frame CPU overhead minimal while running complex 27-effect Workshop scenes smoothly on integrated GPUs.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

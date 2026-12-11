@@ -188,6 +188,50 @@ impl GpuTexture {
         ))
     }
 
+    /// Allocates an off-screen 2D GPU render target usable both as a color attachment
+    /// and as a sampled texture in subsequent effect passes (`ClampToEdge` + `Linear`).
+    #[must_use]
+    pub fn render_target(
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = create_sampler(gpu.device(), TEX_FLAG_CLAMP_UVS, label);
+        Self {
+            texture,
+            view,
+            sampler,
+            texture_size: (w, h),
+            image_size: (w, h),
+            uv_scale: [1.0, 1.0],
+            is_bc_compressed: false,
+            format,
+        }
+    }
+
     /// Returns WE's `g_TextureNResolution` vec4:
     /// `(texture_width, texture_height, image_width, image_height)`.
     #[must_use]
@@ -198,6 +242,15 @@ impl GpuTexture {
             self.image_size.0 as f32,
             self.image_size.1 as f32,
         ]
+    }
+
+    /// Returns WE's `g_TextureNTexel` vec4:
+    /// `(1.0 / texture_width, 1.0 / texture_height, texture_width, texture_height)`.
+    #[must_use]
+    pub fn we_texel_vec4(&self) -> [f32; 4] {
+        let w = self.texture_size.0.max(1) as f32;
+        let h = self.texture_size.1.max(1) as f32;
+        [1.0 / w, 1.0 / h, w, h]
     }
 }
 

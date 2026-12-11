@@ -98,6 +98,15 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         "Shaders    : we_translated={}, fallback={}",
         r.we_shaders_compiled, r.fallback_shaders_used
     );
+    println!(
+        "Effects    : loaded={}, passes={}, skipped={}",
+        r.effects_loaded,
+        r.effect_passes_compiled,
+        r.effects_skipped.len()
+    );
+    for skip in &r.effects_skipped {
+        println!("  [effect-skip] {skip}");
+    }
     println!("Timing     : load={load_ms:.1} ms, render+save={render_ms:.1} ms");
     Ok(())
 }
@@ -312,11 +321,13 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         bundle.gpu.supports_bc_compression()
     );
     println!(
-        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), bc_tex={}, uncomp_tex={}, we_shaders={}",
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), bc_tex={}, uncomp_tex={}, we_shaders={}",
         rep.ortho_size.0,
         rep.ortho_size.1,
         rep.rendered_layers,
         rep.skipped_layers.len(),
+        rep.effects_loaded,
+        rep.effect_passes_compiled,
         rep.bc_textures,
         rep.uncompressed_textures,
         rep.we_shaders_compiled

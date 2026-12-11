@@ -787,6 +787,14 @@ mat2 mul(mat2 a, mat2 b) { return b * a; }
 vec2 pow(vec2 a, float b) { return pow(a, vec2(b)); }
 vec3 pow(vec3 a, float b) { return pow(a, vec3(b)); }
 vec4 pow(vec4 a, float b) { return pow(a, vec4(b)); }
+float max(float a, int b) { return max(a, float(b)); }
+float max(int a, float b) { return max(float(a), b); }
+vec3 max(int a, vec3 b) { return max(vec3(float(a)), b); }
+vec3 max(vec3 a, int b) { return max(a, vec3(float(b))); }
+float min(float a, int b) { return min(a, float(b)); }
+float min(int a, float b) { return min(float(a), b); }
+vec3 min(int a, vec3 b) { return min(vec3(float(a)), b); }
+vec3 min(vec3 a, int b) { return min(a, vec3(float(b))); }
 "#;
 
 struct RewrittenGlsl {
@@ -904,6 +912,18 @@ fn rewrite_to_glsl_450(
             && let Some(rest) = code_only.strip_prefix("varying ")
             && let Some((ty, name, arr)) = parse_simple_decl(rest)
         {
+            // If this is a fragment shader linked against a vertex shader, and the FS declares
+            // an unused/unmatched `varying` that the VS did not output (e.g. `v_Scroll` in
+            // stock `waterripple.frag`), emit a zero-initialized global instead of an unmatched
+            // stage input so `wgpu` pipeline linking never fails.
+            if stage == WeShaderStage::Fragment
+                && let Some(vs_map) = varying_locations
+                && !vs_map.contains_key(&name)
+            {
+                let suffix = arr.unwrap_or_default();
+                body_lines.push(format!("{ty} {name}{suffix};"));
+                continue;
+            }
             let slots = arr
                 .as_deref()
                 .and_then(|a| {

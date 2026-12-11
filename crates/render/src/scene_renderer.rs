@@ -1,8 +1,14 @@
-//! Stage S2 static layered Wallpaper Engine scene renderer backed by `wgpu` and
+//! Stage S2 + S3 layered Wallpaper Engine scene renderer backed by `wgpu` and
 //! `we_shader` (clean-room WE shader -> GLSL 450 -> `naga` -> WGSL translation).
 //!
-//! Supports both deterministic off-screen PNG rendering (`render_to_png`) for visual
-//! parity verification and live multi-monitor swapchain presentation (`SceneMonitorSurface`).
+//! Supports:
+//! - Multi-layer orthographic compositing with transforms, parent chains, parallax, and blending.
+//! - Multi-pass `effects[]` shader graphs (`effects/shine`, `effects/foliagesway`,
+//!   `effects/waterwaves`, `effects/blur`, Workshop effects, etc.) with pre-allocated ping-pong
+//!   and scaled FBO render targets (`_rt_HalfCompoBuffer*`, `previous`, `_rt_FullFrameBuffer`).
+//! - Fullscreen composition/post-processing layers with scene framebuffer capture.
+//! - Deterministic off-screen PNG export (`render_to_png`) and live multi-monitor
+//!   DX12 DirectComposition swapchains (`SceneMonitorSurface`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
@@ -11,8 +17,8 @@ use std::sync::Arc;
 
 use frame_pkg::TexFile;
 use frame_scene::{
-    DynamicValue, MaterialDefinition, MaterialPass, ModelDefinition, SceneDocument, SceneObject,
-    SceneObjectKind, parse_vec2_str, parse_vec3_str,
+    DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass, ModelDefinition,
+    SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
 };
 use serde_json::Value;
 
@@ -20,9 +26,16 @@ use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
 use crate::error::{RenderError, Result, SurfaceAcquireFailure};
 use crate::texture::GpuTexture;
-use crate::we_shader::{ReflectedUniform, TranslatedShader, translate_we_shader_pair};
+use crate::we_shader::{
+    ReflectedUniform, TranslatedShader, extract_sampler_annotations, translate_we_shader_pair,
+};
 
-/// Built-in fallback clean-room WGSL sprite shader used when a scene references a shader
+/// Internal off-screen render target format for ping-pong and FBO passes.
+const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Maximum offscreen render target dimension (preserves aspect ratio while capping VRAM).
+const MAX_RT_DIM: u32 = 2048;
+
+/// Built-in fallback clean-room WE sprite shader used when a scene references a shader
 /// unavailable on disk (e.g., synthetic tests without a local Steam WE installation).
 const FALLBACK_SPRITE_VERT_WE: &str = r#"
 uniform mat4 g_ModelViewProjectionMatrix;
@@ -43,6 +56,36 @@ varying vec2 v_TexCoord;
 
 void main() {
     gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+}
+"#;
+
+/// Fullscreen blit shader used only when composition layers require a `scene_rt` -> `target_view` copy.
+const SCENE_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0),
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_smp, in.uv);
 }
 "#;
 
@@ -215,8 +258,46 @@ pub struct SceneLoadReport {
     pub uncompressed_textures: usize,
     /// Number of shaders compiled from real WE shader sources vs fallback sprite shader.
     pub we_shaders_compiled: usize,
-    /// Number of layers that fell back to the built-in sprite shader (e.g., WE assets missing).
+    /// Number of passes that fell back to the built-in sprite shader.
     pub fallback_shaders_used: usize,
+    /// Number of layer/composition effects loaded and compiled into multi-pass pipelines.
+    pub effects_loaded: usize,
+    /// Total compiled effect shader passes across all layers.
+    pub effect_passes_compiled: usize,
+    /// Any effects that could not be loaded/compiled (reported explicitly, never silent).
+    pub effects_skipped: Vec<String>,
+}
+
+#[derive(Clone)]
+enum PassTarget {
+    /// Draw into a named or ping-pong off-screen render target (clears to transparent first).
+    Offscreen(Arc<GpuTexture>),
+    /// Draw into the active scene framebuffer (`scene_rt` or direct swapchain view).
+    SceneOutput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassGeometry {
+    /// Layer's aligned quad (with `local_ortho` for offscreen or world `vp * model` for SceneOutput).
+    LayerQuad,
+    /// Fullscreen clip-space NDC quad (`[-1..+1, -1..+1, 0]`).
+    NdcQuad,
+}
+
+struct CompiledPass {
+    pipeline: wgpu::RenderPipeline,
+    vs_meta: TranslatedShader,
+    fs_meta: TranslatedShader,
+    vs_ubo: Option<wgpu::Buffer>,
+    fs_ubo: Option<wgpu::Buffer>,
+    vs_bind_group: wgpu::BindGroup,
+    fs_bind_group: wgpu::BindGroup,
+    textures: Vec<Arc<GpuTexture>>,
+    constants: BTreeMap<String, Value>,
+    geometry: PassGeometry,
+    target: PassTarget,
+    /// Optional GPU texture copy executed immediately before this pass (for `command: "copy"`).
+    pre_copy: Option<(Arc<GpuTexture>, Arc<GpuTexture>)>,
 }
 
 struct PreparedLayer {
@@ -226,24 +307,24 @@ struct PreparedLayer {
     scale: [f32; 3],
     angles: [f32; 3],
     parent_transform: Mat4,
+    local_ortho: Mat4,
     parallax_depth: [f32; 2],
     color: [f32; 3],
     brightness: f32,
     alpha: f32,
     fullscreen: bool,
+    /// If `Some(rt)`, copy the current `scene_rt` into `rt` before executing this layer's passes.
+    capture_scene_into: Option<Arc<GpuTexture>>,
     vertex_buffer: wgpu::Buffer,
-    pipeline: Arc<wgpu::RenderPipeline>,
-    vs_meta: TranslatedShader,
-    fs_meta: TranslatedShader,
-    vs_ubo: Option<wgpu::Buffer>,
-    fs_ubo: Option<wgpu::Buffer>,
-    vs_bind_group: wgpu::BindGroup,
-    fs_bind_group: wgpu::BindGroup,
-    textures: Vec<Arc<GpuTexture>>,
-    constant_values: BTreeMap<String, Value>,
+    passes: Vec<CompiledPass>,
 }
 
-/// Multi-layer static scene renderer targeting a fixed `wgpu::TextureFormat`.
+struct SceneBlitPass {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Multi-layer & multi-pass Wallpaper Engine scene renderer targeting a fixed `wgpu::TextureFormat`.
 pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
@@ -254,6 +335,9 @@ pub struct SceneRenderer {
     parallax_amount: f32,
     parallax_mouse_influence: f32,
     target_format: wgpu::TextureFormat,
+    ndc_quad_vb: wgpu::Buffer,
+    scene_rt: Option<Arc<GpuTexture>>,
+    scene_blit: Option<SceneBlitPass>,
     layers: Vec<PreparedLayer>,
     report: SceneLoadReport,
 }
@@ -264,8 +348,8 @@ impl SceneRenderer {
         Self::load(gpu, assets, wgpu::TextureFormat::Rgba8Unorm)
     }
 
-    /// Loads `scene.json`, models, materials, textures, and WE shaders from `assets` and
-    /// prepares GPU pipelines/buffers for `target_format`.
+    /// Loads `scene.json`, models, materials, textures, effects, and WE shaders from `assets`
+    /// and prepares all GPU pipelines, render targets, and bind groups for `target_format`.
     pub fn load(
         gpu: &GpuContext,
         assets: &SceneAssetSource,
@@ -321,6 +405,51 @@ impl SceneRenderer {
             .and_then(|d| dynamic_to_f32(d, &user_props))
             .unwrap_or(0.5);
 
+        let ndc_verts = build_ndc_quad();
+        let ndc_quad_vb = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene-ndc-quad-vb"),
+            size: (ndc_verts.len() * size_of::<SceneVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue()
+            .write_buffer(&ndc_quad_vb, 0, SceneVertex::slice_as_bytes(&ndc_verts));
+
+        // Determine if any visible layer requires capturing `_rt_FullFrameBuffer` (composition layer).
+        let needs_scene_rt = doc.objects.iter().any(|obj| {
+            let visible = obj
+                .visible
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, &user_props))
+                .unwrap_or(true);
+            if !visible || obj.kind() != SceneObjectKind::ImageOrModel {
+                return false;
+            }
+            let has_visible_effects = obj.effects.iter().any(|e| {
+                e.visible
+                    .as_ref()
+                    .and_then(|d| dynamic_to_bool(d, &user_props))
+                    .unwrap_or(true)
+            });
+            let is_compose = is_compose_object(obj);
+            is_compose && has_visible_effects
+        });
+
+        let (scene_rt, scene_blit, scene_draw_format) = if needs_scene_rt {
+            let (rt_w, rt_h) = cap_rt_dimensions(ortho_w, ortho_h);
+            let rt = Arc::new(GpuTexture::render_target(
+                gpu,
+                rt_w,
+                rt_h,
+                OFFSCREEN_FORMAT,
+                "scene-full-framebuffer",
+            ));
+            let blit = create_scene_blit_pass(gpu.device(), &rt, target_format);
+            (Some(rt), Some(blit), OFFSCREEN_FORMAT)
+        } else {
+            (None, None, target_format)
+        };
+
         // Index objects by ID so parent-child transform chains can be resolved cleanly.
         let obj_by_id: HashMap<u64, &SceneObject> = doc
             .objects
@@ -334,10 +463,7 @@ impl SceneRenderer {
             "we-fallback-white",
         ));
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
-        let mut bc_textures = 0usize;
-        let mut uncompressed_textures = 0usize;
-        let mut we_shaders_compiled = 0usize;
-        let mut fallback_shaders_used = 0usize;
+        let mut stats = LoadStats::default();
         let mut skipped_layers = Vec::new();
         let mut layers = Vec::new();
 
@@ -357,78 +483,65 @@ impl SceneRenderer {
             }
 
             let (model_def, mat_pass) = load_object_model_and_pass(obj, assets);
-            let is_compose_model = obj.image.as_deref().is_some_and(|p| {
-                let low = p.to_ascii_lowercase();
-                low.contains("composelayer") || low.contains("fullscreenlayer")
-            });
-            let uses_rt_primary = mat_pass
-                .textures
-                .first()
-                .and_then(|t| t.as_deref())
-                .is_some_and(|t| t.starts_with("_rt_") || t.starts_with("_alias_"));
-            if is_compose_model
-                || uses_rt_primary
-                || (obj.fullscreen == Some(true)
-                    && obj.solid != Some(true)
-                    && mat_pass.textures.is_empty())
-            {
+            let is_compose = is_compose_object(obj)
+                || mat_pass
+                    .textures
+                    .first()
+                    .and_then(|t| t.as_deref())
+                    .is_some_and(|t| t.starts_with("_rt_") || t.starts_with("_alias_"));
+
+            // Collect visible effects on this layer.
+            let visible_effects: Vec<&frame_scene::SceneEffect> = obj
+                .effects
+                .iter()
+                .filter(|eff| {
+                    !eff.file.is_empty()
+                        && eff
+                            .visible
+                            .as_ref()
+                            .and_then(|d| dynamic_to_bool(d, &user_props))
+                            .unwrap_or(true)
+                })
+                .collect();
+
+            if is_compose && visible_effects.is_empty() {
                 skipped_layers.push(format!(
-                    "[{idx}] {:?} (composition/_rt_ layer; deferred to Stage S3)",
+                    "[{idx}] {:?} (empty composition layer with no active effects)",
                     obj.name
                 ));
                 continue;
             }
-            let mut layer_textures: Vec<Arc<GpuTexture>> = Vec::new();
+
+            // Load base material textures.
+            let mut base_textures: Vec<Arc<GpuTexture>> = Vec::new();
             for tex_slot in &mat_pass.textures {
                 if let Some(tex_ref) = tex_slot {
-                    if let Some(cached) = tex_cache.get(tex_ref) {
-                        layer_textures.push(Arc::clone(cached));
-                    } else if let Some((resolved_path, bytes)) = assets.read_texture_bytes(tex_ref)
-                    {
-                        match TexFile::from_bytes(&bytes)
-                            .map_err(|e| RenderError::TextureUpload(e.to_string()))
-                            .and_then(|tf| GpuTexture::from_tex_file(gpu, &tf, &resolved_path))
-                        {
-                            Ok(gpu_tex) => {
-                                if gpu_tex.is_bc_compressed {
-                                    bc_textures += 1;
-                                } else {
-                                    uncompressed_textures += 1;
-                                }
-                                let arc = Arc::new(gpu_tex);
-                                tex_cache.insert(tex_ref.clone(), Arc::clone(&arc));
-                                layer_textures.push(arc);
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    layer = %obj.name,
-                                    texture = %tex_ref,
-                                    error = %err,
-                                    "failed to upload texture; substituting white fallback"
-                                );
-                                layer_textures.push(Arc::clone(&fallback_white));
-                            }
-                        }
-                    } else {
-                        layer_textures.push(Arc::clone(&fallback_white));
-                    }
+                    base_textures.push(load_or_cache_texture(
+                        gpu,
+                        assets,
+                        tex_ref,
+                        &mut tex_cache,
+                        &fallback_white,
+                        &mut stats,
+                    ));
                 } else {
-                    layer_textures.push(Arc::clone(&fallback_white));
+                    base_textures.push(Arc::clone(&fallback_white));
                 }
             }
-            if layer_textures.is_empty() {
-                layer_textures.push(Arc::clone(&fallback_white));
+            if base_textures.is_empty() {
+                base_textures.push(Arc::clone(&fallback_white));
             }
 
-            let primary_tex = &layer_textures[0];
-            let quad_size =
-                resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h);
-            let quad_verts = build_aligned_quad(
-                quad_size[0],
-                quad_size[1],
-                obj.alignment.as_deref(),
-                primary_tex.uv_scale,
-            );
+            let primary_tex = &base_textures[0];
+            let quad_size = if is_compose {
+                [ortho_w as f32, ortho_h as f32]
+            } else {
+                resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h)
+            };
+            let (x0, x1, y0, y1) =
+                aligned_bounds(quad_size[0], quad_size[1], obj.alignment.as_deref());
+            let local_ortho = Mat4::ortho_wgpu(x0, x1, y0, y1, -1000.0, 1000.0);
+            let quad_verts = build_quad_from_bounds(x0, x1, y0, y1, primary_tex.uv_scale);
             let vertex_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("layer-vb-{}", obj.name)),
                 size: (quad_verts.len() * size_of::<SceneVertex>()) as u64,
@@ -438,98 +551,107 @@ impl SceneRenderer {
             gpu.queue()
                 .write_buffer(&vertex_buffer, 0, SceneVertex::slice_as_bytes(&quad_verts));
 
-            // Translate WE shader (or fall back cleanly to built-in sprite shader).
-            let (vs_meta, fs_meta, used_we_shader) = compile_pass_shader_pair(&mat_pass, assets)?;
-            if used_we_shader {
-                we_shaders_compiled += 1;
+            // Attempt to build multi-pass effect graph if the layer has visible effects.
+            let (rt_w, rt_h) = if is_compose {
+                scene_rt
+                    .as_ref()
+                    .map_or_else(|| cap_rt_dimensions(ortho_w, ortho_h), |rt| rt.texture_size)
             } else {
-                fallback_shaders_used += 1;
+                cap_rt_dimensions(
+                    quad_size[0].round().max(1.0) as u32,
+                    quad_size[1].round().max(1.0) as u32,
+                )
+            };
+
+            let mut prepared_passes: Vec<CompiledPass> = Vec::new();
+            let mut capture_scene_into: Option<Arc<GpuTexture>> = None;
+
+            if !visible_effects.is_empty() {
+                let ping_a = Arc::new(GpuTexture::render_target(
+                    gpu,
+                    rt_w,
+                    rt_h,
+                    OFFSCREEN_FORMAT,
+                    &format!("layer-{}-ping-a", obj.name),
+                ));
+                let ping_b = Arc::new(GpuTexture::render_target(
+                    gpu,
+                    rt_w,
+                    rt_h,
+                    OFFSCREEN_FORMAT,
+                    &format!("layer-{}-ping-b", obj.name),
+                ));
+
+                // Compile all valid effects into passes targeting ping-pong RTs -> final SceneOutput.
+                let mut eff_passes = build_layer_effect_passes(
+                    gpu,
+                    assets,
+                    &obj.name,
+                    &visible_effects,
+                    &ping_a,
+                    &ping_b,
+                    scene_rt.as_ref(),
+                    (rt_w, rt_h),
+                    scene_draw_format,
+                    mat_pass.blending.as_deref(),
+                    is_compose,
+                    &user_props,
+                    &mut tex_cache,
+                    &fallback_white,
+                    &mut stats,
+                );
+
+                if !eff_passes.is_empty() {
+                    if is_compose {
+                        // Capture `scene_rt` -> `ping_a` via GPU texture copy before running effects.
+                        capture_scene_into = Some(Arc::clone(&ping_a));
+                    } else {
+                        // Draw base layer into `ping_a` first.
+                        let base_pass = compile_material_pass(
+                            gpu,
+                            assets,
+                            &format!("base-{}", obj.name),
+                            &mat_pass,
+                            base_textures.clone(),
+                            &user_props,
+                            OFFSCREEN_FORMAT,
+                            wgpu::BlendState::REPLACE,
+                            PassTarget::Offscreen(Arc::clone(&ping_a)),
+                            &mut tex_cache,
+                            &fallback_white,
+                            &mut stats,
+                        )?;
+                        prepared_passes.push(base_pass);
+                    }
+                    prepared_passes.append(&mut eff_passes);
+                } else if is_compose {
+                    skipped_layers.push(format!(
+                        "[{idx}] {:?} (composition layer had no compilable effect passes)",
+                        obj.name
+                    ));
+                    continue;
+                }
             }
 
-            let (vs_layout, vs_ubo, vs_bind_group) = create_stage_bindings(
-                gpu.device(),
-                &vs_meta,
-                wgpu::ShaderStages::VERTEX,
-                &layer_textures,
-                &fallback_white,
-            );
-            let (fs_layout, fs_ubo, fs_bind_group) = create_stage_bindings(
-                gpu.device(),
-                &fs_meta,
-                wgpu::ShaderStages::FRAGMENT,
-                &layer_textures,
-                &fallback_white,
-            );
-
-            let vs_module = gpu
-                .device()
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&format!("we-vs-{}", obj.name)),
-                    source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.clone().into()),
-                });
-            let fs_module = gpu
-                .device()
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&format!("we-fs-{}", obj.name)),
-                    source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.clone().into()),
-                });
-
-            let pipeline_layout =
-                gpu.device()
-                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some(&format!("we-pl-{}", obj.name)),
-                        bind_group_layouts: &[Some(&vs_layout), Some(&fs_layout)],
-                        immediate_size: 0,
-                    });
-
-            let blend = blend_state_from_we(mat_pass.blending.as_deref());
-            let cull_mode = match mat_pass.cullmode.as_deref() {
-                Some("normal") => Some(wgpu::Face::Back),
-                _ => None,
-            };
-
-            let vert_attrs = SceneVertex::build_attributes(&vs_meta.attribute_locations);
-            let vert_layout = wgpu::VertexBufferLayout {
-                array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &vert_attrs,
-            };
-
-            let pipeline = gpu
-                .device()
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(&format!("we-rp-{}", obj.name)),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &vs_module,
-                        entry_point: Some("main"),
-                        buffers: &[Some(vert_layout)],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &fs_module,
-                        entry_point: Some("main"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target_format,
-                            blend: Some(blend),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        unclipped_depth: false,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        conservative: false,
-                    },
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
+            // If no effect passes were compiled (or layer has 0 effects), draw base pass straight to SceneOutput.
+            if prepared_passes.is_empty() {
+                let blend = blend_state_from_we(mat_pass.blending.as_deref());
+                let base_pass = compile_material_pass(
+                    gpu,
+                    assets,
+                    &format!("base-{}", obj.name),
+                    &mat_pass,
+                    base_textures,
+                    &user_props,
+                    scene_draw_format,
+                    blend,
+                    PassTarget::SceneOutput,
+                    &mut tex_cache,
+                    &fallback_white,
+                    &mut stats,
+                )?;
+                prepared_passes.push(base_pass);
+            }
 
             let origin = obj
                 .origin
@@ -568,7 +690,7 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|d| dynamic_to_f32(d, &user_props))
                 .unwrap_or(1.0);
-            let fullscreen = obj.fullscreen.unwrap_or(false);
+            let fullscreen = obj.fullscreen.unwrap_or(false) || is_compose;
 
             layers.push(PreparedLayer {
                 name: obj.name.clone(),
@@ -576,21 +698,15 @@ impl SceneRenderer {
                 scale,
                 angles,
                 parent_transform,
+                local_ortho,
                 parallax_depth,
                 color,
                 brightness,
                 alpha,
                 fullscreen,
+                capture_scene_into,
                 vertex_buffer,
-                pipeline: Arc::new(pipeline),
-                vs_meta,
-                fs_meta,
-                vs_ubo,
-                fs_ubo,
-                vs_bind_group,
-                fs_bind_group,
-                textures: layer_textures,
-                constant_values: mat_pass.constantshadervalues.clone(),
+                passes: prepared_passes,
             });
         }
 
@@ -598,10 +714,13 @@ impl SceneRenderer {
             ortho_size: (ortho_w, ortho_h),
             rendered_layers: layers.len(),
             skipped_layers,
-            bc_textures,
-            uncompressed_textures,
-            we_shaders_compiled,
-            fallback_shaders_used,
+            bc_textures: stats.bc_textures,
+            uncompressed_textures: stats.uncompressed_textures,
+            we_shaders_compiled: stats.we_shaders_compiled,
+            fallback_shaders_used: stats.fallback_shaders_used,
+            effects_loaded: stats.effects_loaded,
+            effect_passes_compiled: stats.effect_passes_compiled,
+            effects_skipped: stats.effects_skipped,
         };
 
         Ok(Self {
@@ -614,24 +733,27 @@ impl SceneRenderer {
             parallax_amount,
             parallax_mouse_influence,
             target_format,
+            ndc_quad_vb,
+            scene_rt,
+            scene_blit,
             layers,
             report,
         })
     }
 
-    /// Returns the load summary report (rendered vs skipped layers, BC upload counts, etc.).
+    /// Returns the load summary report (layers, textures, compiled effects, skipped items).
     #[must_use]
     pub const fn report(&self) -> &SceneLoadReport {
         &self.report
     }
 
-    /// Returns the `wgpu::TextureFormat` this renderer's pipelines were built for.
+    /// Returns the `wgpu::TextureFormat` this renderer targets.
     #[must_use]
     pub const fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
     }
 
-    /// Encodes and submits one full scene frame into `target_view`.
+    /// Encodes and submits one full scene frame (including all multi-pass effect graphs) into `target_view`.
     pub fn render_to_view(
         &self,
         gpu: &GpuContext,
@@ -641,11 +763,16 @@ impl SceneRenderer {
         time_sec: f32,
         cursor_norm: Option<(f32, f32)>,
     ) {
-        let vw = viewport_width.max(1) as f32;
-        let vh = viewport_height.max(1) as f32;
+        let (scene_view, scene_w, scene_h) = if let Some(rt) = &self.scene_rt {
+            (&rt.view, rt.texture_size.0, rt.texture_size.1)
+        } else {
+            (target_view, viewport_width.max(1), viewport_height.max(1))
+        };
 
-        // Compute cover-scaled orthographic projection matching Wallpaper Engine's default
-        // aspect-preserving fill behavior.
+        let vw = scene_w as f32;
+        let vh = scene_h as f32;
+
+        // Compute cover-scaled orthographic projection matching Wallpaper Engine's default fill behavior.
         let scene_aspect = self.ortho_width / self.ortho_height;
         let view_aspect = vw / vh;
         let (mut vis_w, mut vis_h) = if view_aspect > scene_aspect {
@@ -693,7 +820,27 @@ impl SceneRenderer {
                 label: Some("scene-render-encoder"),
             });
 
-        // Update layer UBOs before recording the render pass.
+        // Clear the active scene color target once at frame start.
+        if self.clear_enabled {
+            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(self.clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+        }
+
+        // Update all pass UBOs and record passes in strict scene & effect order.
         for layer in &self.layers {
             let model = if layer.fullscreen {
                 Mat4::translate(cx, cy, 0.0)
@@ -709,53 +856,150 @@ impl SceneRenderer {
                 );
                 Mat4::mul(layer.parent_transform, local)
             };
-            let mvp = Mat4::mul(vp, model);
-            let ctx = UniformEvalContext {
-                mvp,
-                model,
-                vp,
-                color: layer.color,
-                brightness: layer.brightness,
-                alpha: layer.alpha,
-                time_sec,
-                viewport: [vw, vh],
-                pointer: [mouse_x, 1.0 - mouse_y],
-                textures: &layer.textures,
-                constants: &layer.constant_values,
-            };
+            let world_mvp = Mat4::mul(vp, model);
 
-            if let Some(ubo) = &layer.vs_ubo {
-                let bytes = pack_uniform_buffer(
-                    &layer.vs_meta.uniforms,
-                    layer.vs_meta.uniform_buffer_size,
-                    &ctx,
+            // Composition layer snapshot: GPU-to-GPU copy of `scene_rt` into `ping_a`.
+            if let (Some(src_rt), Some(dst_rt)) = (&self.scene_rt, &layer.capture_scene_into)
+                && src_rt.texture_size == dst_rt.texture_size
+            {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &src_rt.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &dst_rt.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: src_rt.texture_size.0,
+                        height: src_rt.texture_size.1,
+                        depth_or_array_layers: 1,
+                    },
                 );
-                gpu.queue().write_buffer(ubo, 0, &bytes);
             }
-            if let Some(ubo) = &layer.fs_ubo {
-                let bytes = pack_uniform_buffer(
-                    &layer.fs_meta.uniforms,
-                    layer.fs_meta.uniform_buffer_size,
-                    &ctx,
-                );
-                gpu.queue().write_buffer(ubo, 0, &bytes);
+
+            for cpass in &layer.passes {
+                if let Some((src, dst)) = &cpass.pre_copy
+                    && src.texture_size == dst.texture_size
+                {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &src.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dst.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: src.texture_size.0,
+                            height: src.texture_size.1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+
+                let (pass_mvp, pass_viewport) = match (&cpass.target, cpass.geometry) {
+                    (PassTarget::Offscreen(rt), PassGeometry::LayerQuad) => (
+                        layer.local_ortho,
+                        [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
+                    ),
+                    (PassTarget::Offscreen(rt), PassGeometry::NdcQuad) => (
+                        Mat4::identity(),
+                        [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
+                    ),
+                    (PassTarget::SceneOutput, PassGeometry::LayerQuad) => (world_mvp, [vw, vh]),
+                    (PassTarget::SceneOutput, PassGeometry::NdcQuad) => {
+                        (Mat4::identity(), [vw, vh])
+                    }
+                };
+
+                let ctx = UniformEvalContext {
+                    mvp: pass_mvp,
+                    effect_mvp: world_mvp,
+                    model,
+                    vp,
+                    color: layer.color,
+                    brightness: layer.brightness,
+                    alpha: layer.alpha,
+                    time_sec,
+                    viewport: pass_viewport,
+                    pointer: [mouse_x, 1.0 - mouse_y],
+                    textures: &cpass.textures,
+                    constants: &cpass.constants,
+                };
+
+                if let Some(ubo) = &cpass.vs_ubo {
+                    let bytes = pack_uniform_buffer(
+                        &cpass.vs_meta.uniforms,
+                        cpass.vs_meta.uniform_buffer_size,
+                        &ctx,
+                    );
+                    gpu.queue().write_buffer(ubo, 0, &bytes);
+                }
+                if let Some(ubo) = &cpass.fs_ubo {
+                    let bytes = pack_uniform_buffer(
+                        &cpass.fs_meta.uniforms,
+                        cpass.fs_meta.uniform_buffer_size,
+                        &ctx,
+                    );
+                    gpu.queue().write_buffer(ubo, 0, &bytes);
+                }
+
+                let (attach_view, load_op) = match &cpass.target {
+                    PassTarget::Offscreen(rt) => {
+                        (&rt.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+                    }
+                    PassTarget::SceneOutput => (scene_view, wgpu::LoadOp::Load),
+                };
+                let vb = match cpass.geometry {
+                    PassGeometry::LayerQuad => &layer.vertex_buffer,
+                    PassGeometry::NdcQuad => &self.ndc_quad_vb,
+                };
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-layer-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: attach_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: load_op,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&cpass.pipeline);
+                rpass.set_bind_group(0, &cpass.vs_bind_group, &[]);
+                rpass.set_bind_group(1, &cpass.fs_bind_group, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.draw(0..6, 0..1);
             }
         }
 
-        {
-            let load_op = if self.clear_enabled {
-                wgpu::LoadOp::Clear(self.clear_color)
-            } else {
-                wgpu::LoadOp::Load
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene-main-pass"),
+        // If the scene rendered into `scene_rt` for composition layers, blit to `target_view`.
+        if let Some(blit) = &self.scene_blit {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-final-blit-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: load_op,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -764,14 +1008,9 @@ impl SceneRenderer {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-
-            for layer in &self.layers {
-                pass.set_pipeline(&layer.pipeline);
-                pass.set_bind_group(0, &layer.vs_bind_group, &[]);
-                pass.set_bind_group(1, &layer.fs_bind_group, &[]);
-                pass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
-                pass.draw(0..6, 0..1);
-            }
+            rpass.set_pipeline(&blit.pipeline);
+            rpass.set_bind_group(0, &blit.bind_group, &[]);
+            rpass.draw(0..3, 0..1);
         }
 
         gpu.queue().submit(Some(encoder.finish()));
@@ -1002,8 +1241,762 @@ impl SceneMonitorSurface {
     }
 }
 
+#[derive(Default)]
+struct LoadStats {
+    bc_textures: usize,
+    uncompressed_textures: usize,
+    we_shaders_compiled: usize,
+    fallback_shaders_used: usize,
+    effects_loaded: usize,
+    effect_passes_compiled: usize,
+    effects_skipped: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_layer_effect_passes(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    layer_name: &str,
+    visible_effects: &[&frame_scene::SceneEffect],
+    ping_a: &Arc<GpuTexture>,
+    ping_b: &Arc<GpuTexture>,
+    scene_rt: Option<&Arc<GpuTexture>>,
+    layer_rt_size: (u32, u32),
+    scene_draw_format: wgpu::TextureFormat,
+    layer_blending: Option<&str>,
+    is_compose: bool,
+    user_props: &BTreeMap<String, Value>,
+    tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    fallback_white: &Arc<GpuTexture>,
+    stats: &mut LoadStats,
+) -> Vec<CompiledPass> {
+    // Parse all effect definitions upfront so we know which effect is truly the final one.
+    let mut parsed_effects: Vec<(&frame_scene::SceneEffect, EffectDefinition)> = Vec::new();
+    for &eff in visible_effects {
+        let Some(text) = assets.read_text(&eff.file) else {
+            stats.effects_skipped.push(format!(
+                "{layer_name}: `{}` (effect.json not found)",
+                eff.file
+            ));
+            continue;
+        };
+        match EffectDefinition::parse_str(&text) {
+            Ok(def) if !def.passes.is_empty() => parsed_effects.push((eff, def)),
+            Ok(_) => stats
+                .effects_skipped
+                .push(format!("{layer_name}: `{}` (0 passes)", eff.file)),
+            Err(err) => stats
+                .effects_skipped
+                .push(format!("{layer_name}: `{}` (parse error: {err})", eff.file)),
+        }
+    }
+
+    if parsed_effects.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_passes: Vec<CompiledPass> = Vec::new();
+    let mut prev_rt = Arc::clone(ping_a);
+    let mut next_rt = Arc::clone(ping_b);
+    let total_effects = parsed_effects.len();
+
+    for (eff_idx, (scene_eff, eff_def)) in parsed_effects.into_iter().enumerate() {
+        let is_last_effect = eff_idx + 1 == total_effects;
+
+        // Allocate named FBOs declared by this effect (`scale` is a divisor: 2 -> half res).
+        let mut fbo_map: HashMap<String, Arc<GpuTexture>> = HashMap::new();
+        for fbo in &eff_def.fbos {
+            if fbo.name.is_empty() {
+                continue;
+            }
+            let div = fbo.scale.unwrap_or(1.0).max(0.25);
+            let fw = ((layer_rt_size.0 as f32 / div).round() as u32).clamp(1, MAX_RT_DIM);
+            let fh = ((layer_rt_size.1 as f32 / div).round() as u32).clamp(1, MAX_RT_DIM);
+            let rt = Arc::new(GpuTexture::render_target(
+                gpu,
+                fw,
+                fh,
+                OFFSCREEN_FORMAT,
+                &format!("fbo-{}-{}", layer_name, fbo.name),
+            ));
+            fbo_map.insert(fbo.name.clone(), rt);
+        }
+
+        let mut effect_compiled_passes: Vec<CompiledPass> = Vec::new();
+        let mut effect_failed_reason: Option<String> = None;
+        let mut effect_wrote_ping_pong = false;
+        let mut pending_copy: Option<(Arc<GpuTexture>, Arc<GpuTexture>)> = None;
+        let pass_count = eff_def.passes.len();
+
+        for (pass_idx, pass_spec) in eff_def.passes.iter().enumerate() {
+            // Handle `command: "copy"` pass between named FBOs / previous.
+            if pass_spec
+                .command
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("copy"))
+            {
+                if let (Some(src_name), Some(dst_name)) =
+                    (pass_spec.source.as_deref(), pass_spec.target.as_deref())
+                {
+                    let src = resolve_rt_ref(src_name, &prev_rt, scene_rt, &fbo_map);
+                    let dst = resolve_rt_ref(dst_name, &next_rt, scene_rt, &fbo_map);
+                    if let (Some(s), Some(d)) = (src, dst) {
+                        pending_copy = Some((s, d));
+                    }
+                }
+                continue;
+            }
+
+            let Some(mat_path) = pass_spec.material.as_deref() else {
+                continue;
+            };
+            let Some(mat_text) = assets.read_effect_material_text(&scene_eff.file, mat_path) else {
+                effect_failed_reason = Some(format!("missing material `{mat_path}`"));
+                break;
+            };
+            let Ok(mat_def) = MaterialDefinition::parse_str(&mat_text) else {
+                effect_failed_reason = Some(format!("invalid material JSON `{mat_path}`"));
+                break;
+            };
+            let Some(mat_pass) = mat_def.passes.into_iter().next() else {
+                effect_failed_reason = Some(format!("material `{mat_path}` has no passes"));
+                break;
+            };
+            let Some(shader_name) = mat_pass.shader.as_deref() else {
+                effect_failed_reason = Some(format!("material `{mat_path}` has no shader"));
+                break;
+            };
+            let Some((vert_src, frag_src)) = assets.read_shader_pair(shader_name) else {
+                effect_failed_reason = Some(format!("missing shader `{shader_name}`"));
+                break;
+            };
+
+            let scene_override = scene_eff.passes.get(pass_idx);
+
+            // Merge texture string references: material -> effect pass_spec -> scene_eff override.
+            let max_tex_slots = mat_pass
+                .textures
+                .len()
+                .max(pass_spec.textures.len())
+                .max(scene_override.map_or(0, |o| o.textures.len()))
+                .max(
+                    pass_spec
+                        .bind
+                        .iter()
+                        .map(|b| b.index + 1)
+                        .max()
+                        .unwrap_or(0),
+                )
+                .max(1);
+            let mut tex_refs: Vec<Option<String>> = vec![None; max_tex_slots];
+            for (i, t) in mat_pass.textures.iter().enumerate() {
+                if t.is_some() {
+                    tex_refs[i].clone_from(t);
+                }
+            }
+            for (i, t) in pass_spec.textures.iter().enumerate() {
+                if t.is_some() {
+                    tex_refs[i].clone_from(t);
+                }
+            }
+            if let Some(ov) = scene_override {
+                for (i, t) in ov.textures.iter().enumerate() {
+                    if t.is_some() {
+                        tex_refs[i].clone_from(t);
+                    }
+                }
+            }
+
+            // Inspect shader sampler annotations (`combo`, `default`) before compiling.
+            let sampler_annots = extract_sampler_annotations(&vert_src, &frag_src);
+            let needed_slots = sampler_annots
+                .iter()
+                .map(|a| a.slot + 1)
+                .max()
+                .unwrap_or(0)
+                .max(tex_refs.len());
+            if tex_refs.len() < needed_slots {
+                tex_refs.resize(needed_slots, None);
+            }
+
+            // Build merged combos.
+            let mut combos: BTreeMap<String, i64> = BTreeMap::new();
+            for (k, v) in &mat_pass.combos {
+                combos.insert(k.clone(), json_to_combo_i64(v, user_props));
+            }
+            for (k, v) in &pass_spec.combos {
+                combos.insert(k.clone(), json_to_combo_i64(v, user_props));
+            }
+            if let Some(ov) = scene_override {
+                for (k, v) in &ov.combos {
+                    combos.insert(k.clone(), json_to_combo_i64(v, user_props));
+                }
+            }
+
+            // Resolve every texture slot into a concrete `Arc<GpuTexture>` (RT or static `.tex`).
+            let mut resolved_textures: Vec<Arc<GpuTexture>> =
+                vec![Arc::clone(fallback_white); tex_refs.len()];
+            let mut slot_is_bound: Vec<bool> = vec![false; tex_refs.len()];
+
+            // First, bind static texture refs / `_rt_*` refs from `tex_refs`.
+            for (slot, opt_ref) in tex_refs.iter().enumerate() {
+                if let Some(tref) = opt_ref {
+                    if let Some(rt) = resolve_rt_ref(tref, &prev_rt, scene_rt, &fbo_map) {
+                        resolved_textures[slot] = rt;
+                        slot_is_bound[slot] = true;
+                    } else if let Some(gpu_tex) =
+                        try_load_or_cache_texture(gpu, assets, tref, tex_cache, stats)
+                    {
+                        resolved_textures[slot] = gpu_tex;
+                        slot_is_bound[slot] = true;
+                    }
+                }
+            }
+
+            // Next, apply explicit `pass_spec.bind` entries (e.g. `previous` -> slot 0/1, `_rt_*`).
+            for b in &pass_spec.bind {
+                if b.index >= resolved_textures.len() {
+                    resolved_textures.resize(b.index + 1, Arc::clone(fallback_white));
+                    slot_is_bound.resize(b.index + 1, false);
+                }
+                if let Some(rt) = resolve_rt_ref(&b.name, &prev_rt, scene_rt, &fbo_map) {
+                    resolved_textures[b.index] = rt;
+                    slot_is_bound[b.index] = true;
+                }
+            }
+
+            // Default slot 0 to `prev_rt` if nothing was bound to slot 0 yet (standard WE single-pass effects).
+            if !slot_is_bound.is_empty() && !slot_is_bound[0] {
+                resolved_textures[0] = Arc::clone(&prev_rt);
+                slot_is_bound[0] = true;
+            }
+
+            // Fill remaining unbound slots from inline shader `"default"` texture annotations
+            // (e.g. `util/noise`, `util/clouds_256`, `_rt_FullFrameBuffer`) and activate `"combo"` flags.
+            for annot in &sampler_annots {
+                let slot = annot.slot;
+                if slot < slot_is_bound.len()
+                    && !slot_is_bound[slot]
+                    && let Some(def_tex) = annot.default_texture.as_deref()
+                {
+                    if let Some(rt) = resolve_rt_ref(def_tex, &prev_rt, scene_rt, &fbo_map) {
+                        resolved_textures[slot] = rt;
+                        slot_is_bound[slot] = true;
+                    } else if let Some(gpu_tex) =
+                        try_load_or_cache_texture(gpu, assets, def_tex, tex_cache, stats)
+                    {
+                        resolved_textures[slot] = gpu_tex;
+                        slot_is_bound[slot] = true;
+                    }
+                }
+                if let Some(combo_key) = &annot.combo_name {
+                    let is_bound = slot < slot_is_bound.len() && slot_is_bound[slot];
+                    combos
+                        .entry(combo_key.clone())
+                        .or_insert(i64::from(is_bound));
+                }
+            }
+
+            // Disable `COPYBG` unless `scene_rt` is available.
+            if scene_rt.is_none() {
+                combos.insert("COPYBG".to_string(), 0);
+            }
+
+            // Merge `constantshadervalues` (resolving DynamicValue objects against `user_props`).
+            let mut constants: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in &mat_pass.constantshadervalues {
+                constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
+            }
+            for (k, v) in &pass_spec.constantshadervalues {
+                constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
+            }
+            if let Some(ov) = scene_override {
+                for (k, v) in &ov.constantshadervalues {
+                    constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
+                }
+            }
+
+            // Translate the effect shader pair via `naga`.
+            let (vs_meta, fs_meta) =
+                match translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
+                    assets.read_shader_include(inc)
+                }) {
+                    Ok((vs, fs)) => {
+                        let varyings_ok = fs
+                            .varying_locations
+                            .keys()
+                            .all(|k| vs.varying_locations.contains_key(k));
+                        if !varyings_ok {
+                            effect_failed_reason =
+                                Some(format!("unmatched FS varyings in `{shader_name}`"));
+                            break;
+                        }
+                        (vs, fs)
+                    }
+                    Err(err) => {
+                        effect_failed_reason = Some(format!("shader `{shader_name}`: {err}"));
+                        break;
+                    }
+                };
+
+            // Decide output target, format, blend state, and geometry.
+            let is_last_pass_of_effect = pass_idx + 1 == pass_count;
+            let (pass_target, pass_format, pass_blend) = if let Some(target_name) =
+                pass_spec.target.as_deref()
+            {
+                let Some(fbo_rt) = resolve_rt_ref(target_name, &next_rt, scene_rt, &fbo_map) else {
+                    effect_failed_reason = Some(format!("unknown FBO target `{target_name}`"));
+                    break;
+                };
+                (
+                    PassTarget::Offscreen(fbo_rt),
+                    OFFSCREEN_FORMAT,
+                    wgpu::BlendState::REPLACE,
+                )
+            } else if is_last_effect && is_last_pass_of_effect {
+                let blend = if is_compose {
+                    wgpu::BlendState::REPLACE
+                } else {
+                    blend_state_from_we(layer_blending)
+                };
+                (PassTarget::SceneOutput, scene_draw_format, blend)
+            } else {
+                effect_wrote_ping_pong = true;
+                (
+                    PassTarget::Offscreen(Arc::clone(&next_rt)),
+                    OFFSCREEN_FORMAT,
+                    wgpu::BlendState::REPLACE,
+                )
+            };
+
+            let geometry = if pass_spec.target.is_some() || !vert_uses_mvp_in_main(&vert_src) {
+                PassGeometry::NdcQuad
+            } else {
+                PassGeometry::LayerQuad
+            };
+
+            let compiled = match build_compiled_pass(
+                gpu.device(),
+                &format!("eff-{layer_name}-{shader_name}"),
+                vs_meta,
+                fs_meta,
+                resolved_textures,
+                constants,
+                pass_format,
+                pass_blend,
+                mat_pass.cullmode.as_deref(),
+                geometry,
+                pass_target,
+                pending_copy.take(),
+                fallback_white,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    effect_failed_reason = Some(format!("wgpu pipeline `{shader_name}`: {err}"));
+                    break;
+                }
+            };
+            effect_compiled_passes.push(compiled);
+        }
+
+        if let Some(reason) = effect_failed_reason {
+            stats
+                .effects_skipped
+                .push(format!("{layer_name}: `{}` ({reason})", scene_eff.file));
+            continue;
+        }
+
+        if !effect_compiled_passes.is_empty() {
+            stats.effects_loaded += 1;
+            stats.effect_passes_compiled += effect_compiled_passes.len();
+            stats.we_shaders_compiled += effect_compiled_passes.len();
+            all_passes.append(&mut effect_compiled_passes);
+            if effect_wrote_ping_pong {
+                std::mem::swap(&mut prev_rt, &mut next_rt);
+            }
+        }
+    }
+
+    // Safety guarantee: if a later effect failed after an earlier effect wrote to `prev_rt`
+    // (ping-pong), ensure the last pass actually writes to `SceneOutput`!
+    if let Some(last) = all_passes.last()
+        && matches!(last.target, PassTarget::Offscreen(_))
+    {
+        // Append a lightweight passthrough sprite draw from `prev_rt` -> `SceneOutput`.
+        if let Ok((vs_meta, fs_meta)) = translate_we_shader_pair(
+            FALLBACK_SPRITE_VERT_WE,
+            FALLBACK_SPRITE_FRAG_WE,
+            &BTreeMap::new(),
+            |_| None,
+        ) {
+            let blend = if is_compose {
+                wgpu::BlendState::REPLACE
+            } else {
+                blend_state_from_we(layer_blending)
+            };
+            if let Ok(passthrough) = build_compiled_pass(
+                gpu.device(),
+                &format!("eff-final-{layer_name}"),
+                vs_meta,
+                fs_meta,
+                vec![prev_rt],
+                BTreeMap::new(),
+                scene_draw_format,
+                blend,
+                None,
+                PassGeometry::LayerQuad,
+                PassTarget::SceneOutput,
+                None,
+                fallback_white,
+            ) {
+                all_passes.push(passthrough);
+            }
+        }
+    }
+
+    all_passes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_material_pass(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    label: &str,
+    mat_pass: &MaterialPass,
+    layer_textures: Vec<Arc<GpuTexture>>,
+    user_props: &BTreeMap<String, Value>,
+    target_format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+    pass_target: PassTarget,
+    _tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    fallback_white: &Arc<GpuTexture>,
+    stats: &mut LoadStats,
+) -> Result<CompiledPass> {
+    let (vs_meta, fs_meta, used_we_shader, uses_mvp) =
+        compile_pass_shader_pair(mat_pass, assets, user_props)?;
+    if used_we_shader {
+        stats.we_shaders_compiled += 1;
+    } else {
+        stats.fallback_shaders_used += 1;
+    }
+
+    let mut constants = BTreeMap::new();
+    for (k, v) in &mat_pass.constantshadervalues {
+        constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
+    }
+
+    let geometry = if uses_mvp {
+        PassGeometry::LayerQuad
+    } else {
+        PassGeometry::NdcQuad
+    };
+
+    build_compiled_pass(
+        gpu.device(),
+        label,
+        vs_meta,
+        fs_meta,
+        layer_textures,
+        constants,
+        target_format,
+        blend,
+        mat_pass.cullmode.as_deref(),
+        geometry,
+        pass_target,
+        None,
+        fallback_white,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compiled_pass(
+    device: &wgpu::Device,
+    label: &str,
+    vs_meta: TranslatedShader,
+    fs_meta: TranslatedShader,
+    textures: Vec<Arc<GpuTexture>>,
+    constants: BTreeMap<String, Value>,
+    target_format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+    cullmode: Option<&str>,
+    geometry: PassGeometry,
+    target: PassTarget,
+    pre_copy: Option<(Arc<GpuTexture>, Arc<GpuTexture>)>,
+    fallback_white: &Arc<GpuTexture>,
+) -> Result<CompiledPass> {
+    let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (vs_layout, vs_ubo, vs_bind_group) = create_stage_bindings(
+        device,
+        &vs_meta,
+        wgpu::ShaderStages::VERTEX,
+        &textures,
+        fallback_white,
+    );
+    let (fs_layout, fs_ubo, fs_bind_group) = create_stage_bindings(
+        device,
+        &fs_meta,
+        wgpu::ShaderStages::FRAGMENT,
+        &textures,
+        fallback_white,
+    );
+
+    let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(&format!("vs-{label}")),
+        source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.clone().into()),
+    });
+    let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(&format!("fs-{label}")),
+        source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.clone().into()),
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("pl-{label}")),
+        bind_group_layouts: &[Some(&vs_layout), Some(&fs_layout)],
+        immediate_size: 0,
+    });
+
+    let cull_mode = match cullmode {
+        Some("normal") => Some(wgpu::Face::Back),
+        _ => None,
+    };
+
+    let vert_attrs = SceneVertex::build_attributes(&vs_meta.attribute_locations);
+    let vert_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &vert_attrs,
+    };
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("rp-{label}")),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &vs_module,
+            entry_point: Some("main"),
+            buffers: &[Some(vert_layout)],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fs_module,
+            entry_point: Some("main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    if let Some(err) = pollster::block_on(error_scope.pop()) {
+        return Err(RenderError::ShaderCompile(err.to_string()));
+    }
+
+    Ok(CompiledPass {
+        pipeline,
+        vs_meta,
+        fs_meta,
+        vs_ubo,
+        fs_ubo,
+        vs_bind_group,
+        fs_bind_group,
+        textures,
+        constants,
+        geometry,
+        target,
+        pre_copy,
+    })
+}
+
+fn create_scene_blit_pass(
+    device: &wgpu::Device,
+    scene_rt: &GpuTexture,
+    target_format: wgpu::TextureFormat,
+) -> SceneBlitPass {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene-blit-shader"),
+        source: wgpu::ShaderSource::Wgsl(SCENE_BLIT_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene-blit-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene-blit-bg"),
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&scene_rt.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&scene_rt.sampler),
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene-blit-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene-blit-rp"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    SceneBlitPass {
+        pipeline,
+        bind_group,
+    }
+}
+
+fn resolve_rt_ref(
+    name: &str,
+    prev_or_next_rt: &Arc<GpuTexture>,
+    scene_rt: Option<&Arc<GpuTexture>>,
+    fbo_map: &HashMap<String, Arc<GpuTexture>>,
+) -> Option<Arc<GpuTexture>> {
+    if name.eq_ignore_ascii_case("previous") || name.starts_with("_rt_imageLayerComposite") {
+        return Some(Arc::clone(prev_or_next_rt));
+    }
+    if name == "_rt_FullFrameBuffer" || name == "_rt_MipMappedFrameBuffer" {
+        return scene_rt
+            .map(Arc::clone)
+            .or_else(|| Some(Arc::clone(prev_or_next_rt)));
+    }
+    fbo_map.get(name).map(Arc::clone)
+}
+
+fn try_load_or_cache_texture(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    tex_ref: &str,
+    tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    stats: &mut LoadStats,
+) -> Option<Arc<GpuTexture>> {
+    if let Some(cached) = tex_cache.get(tex_ref) {
+        return Some(Arc::clone(cached));
+    }
+    let (resolved_path, bytes) = assets.read_texture_bytes(tex_ref)?;
+    match TexFile::from_bytes(&bytes)
+        .map_err(|e| RenderError::TextureUpload(e.to_string()))
+        .and_then(|tf| GpuTexture::from_tex_file(gpu, &tf, &resolved_path))
+    {
+        Ok(gpu_tex) => {
+            if gpu_tex.is_bc_compressed {
+                stats.bc_textures += 1;
+            } else {
+                stats.uncompressed_textures += 1;
+            }
+            let arc = Arc::new(gpu_tex);
+            tex_cache.insert(tex_ref.to_string(), Arc::clone(&arc));
+            Some(arc)
+        }
+        Err(err) => {
+            tracing::warn!(texture = %tex_ref, error = %err, "failed to upload texture");
+            None
+        }
+    }
+}
+
+fn load_or_cache_texture(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    tex_ref: &str,
+    tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    fallback_white: &Arc<GpuTexture>,
+    stats: &mut LoadStats,
+) -> Arc<GpuTexture> {
+    try_load_or_cache_texture(gpu, assets, tex_ref, tex_cache, stats)
+        .unwrap_or_else(|| Arc::clone(fallback_white))
+}
+
+/// Checks whether a WE vertex shader's `main()` body actually transforms vertices by
+/// `g_ModelViewProjectionMatrix` / `M_MVP` (vs writing `gl_Position = vec4(a_Position, 1.0)`
+/// directly in clip space).
+fn vert_uses_mvp_in_main(vert_src: &str) -> bool {
+    let Some(main_idx) = vert_src.find("void main") else {
+        return true;
+    };
+    let body = &vert_src[main_idx..];
+    body.contains("g_ModelViewProjectionMatrix") || body.contains("M_MVP")
+}
+
+fn is_compose_object(obj: &SceneObject) -> bool {
+    obj.image.as_deref().is_some_and(|p| {
+        let low = p.to_ascii_lowercase();
+        low.contains("composelayer") || low.contains("fullscreenlayer")
+    })
+}
+
+fn cap_rt_dimensions(w: u32, h: u32) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let max_side = w.max(h);
+    if max_side <= MAX_RT_DIM {
+        return (w, h);
+    }
+    let scale = MAX_RT_DIM as f32 / max_side as f32;
+    (
+        ((w as f32 * scale).round() as u32).max(1),
+        ((h as f32 * scale).round() as u32).max(1),
+    )
+}
+
 struct UniformEvalContext<'a> {
     mvp: Mat4,
+    effect_mvp: Mat4,
     model: Mat4,
     vp: Mat4,
     color: [f32; 3],
@@ -1031,6 +2024,9 @@ fn pack_uniform_buffer(
         }
         match u.name.as_str() {
             "g_ModelViewProjectionMatrix" => write_bytes(&mut buf, off, ctx.mvp.as_bytes()),
+            "g_EffectModelViewProjectionMatrix" => {
+                write_bytes(&mut buf, off, ctx.effect_mvp.as_bytes())
+            }
             "g_ModelMatrix" | "g_AltModelMatrix" => {
                 write_bytes(&mut buf, off, ctx.model.as_bytes())
             }
@@ -1052,6 +2048,8 @@ fn pack_uniform_buffer(
             "g_Brightness" => write_f32s(&mut buf, off, &[ctx.brightness]),
             "g_UserAlpha" => write_f32s(&mut buf, off, &[ctx.alpha]),
             "g_Time" => write_f32s(&mut buf, off, &[ctx.time_sec]),
+            "g_Daytime" => write_f32s(&mut buf, off, &[0.5]),
+            "g_Frametime" => write_f32s(&mut buf, off, &[1.0 / 60.0]),
             "g_Screen" => write_f32s(
                 &mut buf,
                 off,
@@ -1061,7 +2059,9 @@ fn pack_uniform_buffer(
                     ctx.viewport[0] / ctx.viewport[1].max(1.0),
                 ],
             ),
-            "g_PointerPosition" => write_f32s(&mut buf, off, &ctx.pointer),
+            "g_PointerPosition" | "g_PointerPositionLast" => {
+                write_f32s(&mut buf, off, &ctx.pointer)
+            }
             name if name.starts_with("g_Texture") && name.ends_with("Resolution") => {
                 let slot = name
                     .trim_start_matches("g_Texture")
@@ -1070,16 +2070,46 @@ fn pack_uniform_buffer(
                     .unwrap_or(0);
                 if let Some(tex) = ctx.textures.get(slot) {
                     write_f32s(&mut buf, off, &tex.we_resolution_vec4());
+                } else {
+                    write_f32s(&mut buf, off, &[1.0, 1.0, 1.0, 1.0]);
+                }
+            }
+            name if name.starts_with("g_Texture") && name.ends_with("Texel") => {
+                let slot = name
+                    .trim_start_matches("g_Texture")
+                    .trim_end_matches("Texel")
+                    .parse::<usize>()
+                    .unwrap_or(0);
+                if let Some(tex) = ctx.textures.get(slot) {
+                    write_f32s(&mut buf, off, &tex.we_texel_vec4());
+                } else {
+                    write_f32s(&mut buf, off, &[1.0, 1.0, 1.0, 1.0]);
                 }
             }
             other => {
-                // Check pass `constantshadervalues` (matching either exact name or suffix after `u_`/`g_`).
-                let val = ctx.constants.get(other).or_else(|| {
-                    other
-                        .strip_prefix("u_")
-                        .or_else(|| other.strip_prefix("g_"))
-                        .and_then(|s| ctx.constants.get(s))
-                });
+                // Priority:
+                // 1. `constantshadervalues` by inline `"material"` key (e.g. `"raylength"` -> `g_Length`)
+                // 2. `constantshadervalues` by exact uniform name or stripped `u_`/`g_` suffix
+                // 3. Inline shader `// {"default": ...}` metadata value!
+                let val = u
+                    .material_key
+                    .as_deref()
+                    .and_then(|mk| ctx.constants.get(mk))
+                    .or_else(|| ctx.constants.get(other))
+                    .or_else(|| {
+                        other
+                            .strip_prefix("u_")
+                            .or_else(|| other.strip_prefix("g_"))
+                            .and_then(|s| ctx.constants.get(s))
+                    })
+                    .or_else(|| {
+                        other
+                            .strip_prefix("u_")
+                            .or_else(|| other.strip_prefix("g_"))
+                            .map(str::to_ascii_lowercase)
+                            .and_then(|low| ctx.constants.get(&low))
+                    })
+                    .or(u.default_value.as_ref());
                 if let Some(v) = val {
                     write_json_uniform(&mut buf, off, &u.glsl_type, v);
                 }
@@ -1107,8 +2137,18 @@ fn write_json_uniform(dst: &mut [u8], offset: usize, glsl_type: &str, val: &Valu
     match val {
         Value::Number(n) => {
             if let Some(f) = n.as_f64() {
-                write_f32s(dst, offset, &[f as f32]);
+                let f32_v = f as f32;
+                let count = match glsl_type {
+                    "vec2" => 2,
+                    "vec3" => 3,
+                    "vec4" => 4,
+                    _ => 1,
+                };
+                write_f32s(dst, offset, &vec![f32_v; count]);
             }
+        }
+        Value::Bool(b) => {
+            write_f32s(dst, offset, &[if *b { 1.0 } else { 0.0 }]);
         }
         Value::String(s) => {
             let nums: Vec<f32> = s
@@ -1224,18 +2264,13 @@ fn create_stage_bindings(
 fn compile_pass_shader_pair(
     pass: &MaterialPass,
     assets: &SceneAssetSource,
-) -> Result<(TranslatedShader, TranslatedShader, bool)> {
+    user_props: &BTreeMap<String, Value>,
+) -> Result<(TranslatedShader, TranslatedShader, bool, bool)> {
     let mut combos: BTreeMap<String, i64> = BTreeMap::new();
     for (k, v) in &pass.combos {
-        let iv = match v {
-            Value::Number(n) => n.as_i64().unwrap_or(0),
-            Value::Bool(b) => i64::from(*b),
-            _ => 0,
-        };
-        combos.insert(k.clone(), iv);
+        combos.insert(k.clone(), json_to_combo_i64(v, user_props));
     }
-    // Stage S2 renders unlit static layers; ensure Stage S3/S6 combos that require
-    // offscreen shadow/reflection/backbuffer render targets stay off for now.
+    // Base layer pass keeps unlit defaults until Stage S6 lighting.
     combos.entry("LIGHTING".to_string()).or_insert(0);
     combos.entry("REFLECTION".to_string()).or_insert(0);
     combos.insert("BLENDMODE".to_string(), 0);
@@ -1247,13 +2282,12 @@ fn compile_pass_shader_pair(
             assets.read_shader_include(inc)
         }) {
             Ok((vs, fs)) => {
-                // Guard against inter-stage varying mismatches (e.g. FS expecting a varying not emitted by VS).
                 let all_fs_varyings_provided = fs
                     .varying_locations
                     .keys()
                     .all(|k| vs.varying_locations.contains_key(k));
                 if all_fs_varyings_provided {
-                    return Ok((vs, fs, true));
+                    return Ok((vs, fs, true, vert_uses_mvp_in_main(&vert_src)));
                 }
                 tracing::warn!(
                     shader = %shader_name,
@@ -1277,7 +2311,7 @@ fn compile_pass_shader_pair(
         |_| None,
     )
     .map_err(|e| RenderError::ShaderCompile(format!("fallback sprite shader failed: {e}")))?;
-    Ok((vs, fs, false))
+    Ok((vs, fs, false, true))
 }
 
 fn load_object_model_and_pass(
@@ -1328,12 +2362,7 @@ fn resolve_layer_size(
     ]
 }
 
-fn build_aligned_quad(
-    w: f32,
-    h: f32,
-    alignment: Option<&str>,
-    uv_scale: [f32; 2],
-) -> [SceneVertex; 6] {
+fn aligned_bounds(w: f32, h: f32, alignment: Option<&str>) -> (f32, f32, f32, f32) {
     let align = alignment.unwrap_or("center").to_ascii_lowercase();
     let (x0, x1) = if align.contains("left") {
         (0.0, w)
@@ -1349,11 +2378,18 @@ fn build_aligned_quad(
     } else {
         (-h * 0.5, h * 0.5)
     };
+    (x0, x1, y0, y1)
+}
 
+fn build_quad_from_bounds(
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    uv_scale: [f32; 2],
+) -> [SceneVertex; 6] {
     let u1 = uv_scale[0];
     let v1 = uv_scale[1];
-
-    // Counter-clockwise triangles; top edge (+y) samples v=0, bottom edge (-y) samples v=v1.
     let normal = [0.0, 0.0, 1.0];
     let color = [1.0, 1.0, 1.0, 1.0];
     let tl = SceneVertex {
@@ -1381,6 +2417,10 @@ fn build_aligned_quad(
         color,
     };
     [tl, bl, br, tl, br, tr]
+}
+
+fn build_ndc_quad() -> [SceneVertex; 6] {
+    build_quad_from_bounds(-1.0, 1.0, -1.0, 1.0, [1.0, 1.0])
 }
 
 fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
@@ -1468,6 +2508,26 @@ fn compute_parent_transform(
     acc
 }
 
+fn resolve_maybe_dynamic(val: &Value, user_props: &BTreeMap<String, Value>) -> Value {
+    if val.is_object()
+        && let Ok(dv) = serde_json::from_value::<DynamicValue>(val.clone())
+        && let Some(resolved) = dv.resolve_value(user_props)
+    {
+        return resolved;
+    }
+    val.clone()
+}
+
+fn json_to_combo_i64(val: &Value, user_props: &BTreeMap<String, Value>) -> i64 {
+    let resolved = resolve_maybe_dynamic(val, user_props);
+    match resolved {
+        Value::Number(n) => n.as_i64().unwrap_or(0),
+        Value::Bool(b) => i64::from(b),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn dynamic_to_bool(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> Option<bool> {
     match dv.resolve_value(user_props)? {
         Value::Bool(b) => Some(b),
@@ -1500,6 +2560,7 @@ fn dynamic_to_vec3(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compare::compare_rgba_images;
     use crate::context::GpuContextConfig;
     use frame_pkg::{PkgArchive, build_synthetic_pkg, build_synthetic_tex_v3};
 
@@ -1571,16 +2632,150 @@ mod tests {
             .expect("render offscreen RGBA");
         assert_eq!(rgba.len(), 64 * 64 * 4);
 
-        // Corner pixel (2, 2) should be pure green background (0, ~200, 0).
         let corner_idx = (2 * 64 + 2) * 4;
         assert!(rgba[corner_idx] < 5);
         assert!((rgba[corner_idx + 1] as i32 - 200).abs() <= 2);
         assert!(rgba[corner_idx + 2] < 5);
 
-        // Center pixel (32, 32) should be 50% red blended over green (~100, ~100, 0).
         let center_idx = (32 * 64 + 32) * 4;
         assert!((rgba[center_idx] as i32 - 100).abs() <= 3);
         assert!((rgba[center_idx + 1] as i32 - 100).abs() <= 3);
         assert!(rgba[center_idx + 2] < 5);
+    }
+
+    #[test]
+    fn multi_pass_effect_graph_animates_over_time_with_fbo_ping_pong() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+
+        let gray_tex = build_synthetic_tex_v3(
+            0,
+            0,
+            4,
+            4,
+            4,
+            4,
+            -1,
+            false,
+            &[100, 100, 100, 255].repeat(16),
+        );
+
+        let scene_json = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [{
+                "id": 1,
+                "name": "AnimatedLayer",
+                "image": "models/bg.json",
+                "origin": "32 32 0",
+                "size": "64 64",
+                "effects": [{
+                    "file": "effects/pulse_test/effect.json",
+                    "visible": true,
+                    "passes": [{ "constantshadervalues": { "boost": 0.5 } }, {}]
+                }]
+            }]
+        }"#;
+        let effect_json = br#"{
+            "passes": [
+                {
+                    "material": "materials/effects/p0.json",
+                    "target": "_rt_Half",
+                    "bind": [{ "name": "previous", "index": 0 }]
+                },
+                {
+                    "material": "materials/effects/p1.json",
+                    "bind": [
+                        { "name": "_rt_Half", "index": 0 },
+                        { "name": "previous", "index": 1 }
+                    ]
+                }
+            ],
+            "fbos": [{ "name": "_rt_Half", "scale": 2 }]
+        }"#;
+        let p0_mat = br#"{"passes":[{"shader":"effects/p0"}]}"#;
+        let p1_mat = br#"{"passes":[{"shader":"effects/p1"}]}"#;
+        let p0_vert = br#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let p0_frag = br#"
+uniform sampler2D g_Texture0;
+uniform float g_Time;
+uniform float g_Boost; // {"material":"boost","default":0.2}
+varying vec2 v_TexCoord;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+    c.r = saturate(c.r + g_Boost * abs(sin(g_Time)));
+    gl_FragColor = c;
+}
+"#;
+        let p1_vert = br#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let p1_frag = br#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 fx = texSample2D(g_Texture0, v_TexCoord);
+    vec4 orig = texSample2D(g_Texture1, v_TexCoord);
+    gl_FragColor = mix(orig, fx, 1.0);
+}
+"#;
+
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+                (
+                    "materials/bg.json",
+                    br#"{"passes":[{"shader":"fallback_test","textures":["bg"]}]}"#,
+                ),
+                ("materials/bg.tex", &gray_tex),
+                ("effects/pulse_test/effect.json", effect_json),
+                ("materials/effects/p0.json", p0_mat),
+                ("materials/effects/p1.json", p1_mat),
+                ("shaders/effects/p0.vert", p0_vert),
+                ("shaders/effects/p0.frag", p0_frag),
+                ("shaders/effects/p1.vert", p1_vert),
+                ("shaders/effects/p1.frag", p1_frag),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load animated scene");
+        assert_eq!(renderer.report().effects_loaded, 1);
+        assert_eq!(renderer.report().effect_passes_compiled, 2);
+
+        let frame_t0 = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let frame_t1 = renderer
+            .render_to_rgba(&gpu, 64, 64, std::f32::consts::FRAC_PI_2, None)
+            .unwrap();
+
+        // At t=0: sin(0)=0 -> red ~100. At t=pi/2: sin(pi/2)=1 -> red ~100 + 127 = ~227!
+        let center = (32 * 64 + 32) * 4;
+        assert!((frame_t0[center] as i32 - 100).abs() <= 3);
+        assert!(frame_t1[center] > 215);
+
+        let diff = compare_rgba_images(64, 64, &frame_t0, &frame_t1, None).unwrap();
+        assert!(diff.mae > 30.0);
     }
 }
