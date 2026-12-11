@@ -55,6 +55,20 @@ pub enum PkgError {
     UnsafeEntryPath(String),
     /// Requested image or mipmap index does not exist in `.tex`.
     MissingImageData(&'static str),
+    /// Unsupported `.mdl` section magic (`MDLV*`, `MDLS*`, `MDLA*`).
+    UnsupportedMdlMagic {
+        /// Expected section prefix (e.g. `"MDLV"`, `"MDLS"`, `"MDLA"`).
+        expected: &'static str,
+        /// Actual magic string found.
+        found: String,
+    },
+    /// `.mdl` submesh declares unrecognized vertex attribute bitmask flags.
+    UnsupportedMdlVertexFlags {
+        /// Full vertex declaration bitmask.
+        flags: u32,
+        /// Unknown bits not in the documented attribute set.
+        unknown_bits: u32,
+    },
 }
 
 impl fmt::Display for PkgError {
@@ -89,6 +103,18 @@ impl fmt::Display for PkgError {
             Self::ImageCodec(msg) => write!(f, "Image decode/encode error: {msg}"),
             Self::UnsafeEntryPath(p) => write!(f, "Unsafe archive entry path rejected: `{p}`"),
             Self::MissingImageData(msg) => write!(f, "Missing texture image data: {msg}"),
+            Self::UnsupportedMdlMagic { expected, found } => {
+                write!(f, "Unsupported .mdl {expected} magic: `{found}`")
+            }
+            Self::UnsupportedMdlVertexFlags {
+                flags,
+                unknown_bits,
+            } => {
+                write!(
+                    f,
+                    "Unsupported .mdl vertex_flags {flags:#010x} (unknown bits {unknown_bits:#010x})"
+                )
+            }
         }
     }
 }

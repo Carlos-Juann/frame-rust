@@ -3,11 +3,18 @@
 
 pub mod dxt;
 pub mod error;
+pub mod mdl;
 pub mod pkg;
 mod reader;
 pub mod tex;
 
 pub use error::{PkgError, Result};
+pub use mdl::{
+    MDL_VFLAG_BLEND_INDICES, MDL_VFLAG_BLEND_WEIGHTS, MDL_VFLAG_NORMAL, MDL_VFLAG_POSITION,
+    MDL_VFLAG_TANGENT4, MDL_VFLAG_TEXCOORD, MDL_VFLAG_TEXCOORD_VEC4, MdlAnimation,
+    MdlAnimationMode, MdlBone, MdlBoneKeyframe, MdlFile, MdlSkeleton, MdlSubmesh, MdlVertex,
+    SyntheticMdlAnimation, build_synthetic_puppet_mdl,
+};
 pub use pkg::{PkgArchive, PkgEntry, PkgVersion, build_synthetic_pkg, normalize_virtual_path};
 pub use tex::{
     DecodedRgbaImage, TEX_FLAG_CLAMP_UVS, TEX_FLAG_IS_3D, TEX_FLAG_IS_GIF,

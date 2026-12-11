@@ -24,6 +24,22 @@ impl<'a> BinReader<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    pub fn seek(&mut self, offset: usize, context: &'static str) -> Result<()> {
+        if offset > self.data.len() {
+            return Err(PkgError::UnexpectedEof {
+                context,
+                offset: self.pos,
+            });
+        }
+        self.pos = offset;
+        Ok(())
+    }
+
+    pub fn read_u8(&mut self, context: &'static str) -> Result<u8> {
+        let b = self.read_exact(1, context)?;
+        Ok(b[0])
+    }
+
     #[must_use]
     pub fn peek_slice(&self, len: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(len)?;
