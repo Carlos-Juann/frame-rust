@@ -1,15 +1,19 @@
 //! Developer CLI utilities (desktop embedding probes, GPU swapchain
-//! benchmarks, animated color runner, video runner, and future format tools).
+//! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
+use std::collections::HashMap;
 use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use frame_desktop_host::{
-    MonitorInfo, PixelRect, SurfaceCompositionHint, Synthetic24h2Host, WallpaperWindow,
-    enable_per_monitor_dpi_awareness, enumerate_monitors, inspect_desktop_hierarchy,
-    list_top_level_shell_windows, probe_and_prepare_desktop, refresh_desktop_surface,
+    DesktopHost, DesktopHostConfig, FullscreenPauseScope, MonitorInfo, PausePolicy, PixelRect,
+    SurfaceCompositionHint, Synthetic24h2Host, WallpaperWindow, enable_per_monitor_dpi_awareness,
+    enumerate_monitors, inspect_desktop_hierarchy, list_top_level_shell_windows,
+    probe_and_prepare_desktop, refresh_desktop_surface,
 };
 use frame_render::{
     AnimatedColorPipeline, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
@@ -23,10 +27,11 @@ fn main() -> ExitCode {
     let result = match cmd {
         "probe-desktop" => cmd_probe_desktop(),
         "test-gdi-embed" => {
-            let secs = parse_seconds_arg(&args[1..], 2);
+            let secs = parse_u64_flag(&args[1..], "--seconds", 2);
             cmd_test_gdi_embed(secs)
         }
         "bench-wgpu-24h2" => cmd_bench_wgpu_24h2(),
+        "run-color" => cmd_run_color(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -47,17 +52,56 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_seconds_arg(args: &[String], default_secs: u64) -> u64 {
+fn parse_u64_flag(args: &[String], flag: &str, default_val: u64) -> u64 {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--seconds"
+        if arg == flag
             && let Some(val) = iter.next()
             && let Ok(parsed) = val.parse::<u64>()
         {
             return parsed;
         }
     }
-    default_secs
+    default_val
+}
+
+fn parse_opt_u64_flag(args: &[String], flag: &str) -> Option<u64> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag
+            && let Some(val) = iter.next()
+            && let Ok(parsed) = val.parse::<u64>()
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag
+            && let Some(val) = iter.next()
+        {
+            return Some(val.as_str());
+        }
+    }
+    None
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_handler = Arc::clone(&stop);
+    ctrlc::set_handler(move || {
+        stop_handler.store(true, Ordering::Release);
+    })
+    .map_err(|e| format!("failed to install Ctrl-C handler: {e}"))?;
+    Ok(stop)
 }
 
 fn cmd_probe_desktop() -> Result<(), String> {
@@ -228,7 +272,7 @@ fn cmd_bench_wgpu_24h2() -> Result<(), String> {
             allow_software_fallback: true,
         };
         let instance = GpuContext::create_instance(cfg);
-        // SAFETY: `mon_surface` is explicitly dropped before `win` at the end of this loop iteration.
+        // SAFETY: `mon_surface` is explicitly dropped before `win` at the end of this iteration.
         let raw_surface = match unsafe { GpuContext::create_surface_for_window(&instance, &win) } {
             Ok(s) => s,
             Err(err) => {
@@ -285,7 +329,6 @@ fn cmd_bench_wgpu_24h2() -> Result<(), String> {
         }
         let elapsed = t0.elapsed();
 
-        // Test live resize to 1920x1080 + 2 more frames.
         mon_surface.resize(&gpu, 1920, 1080);
         let resize_ok = mon_surface
             .render_animated_frame(&gpu, &pipeline, 1.0, Some((0.25, 0.75)))
@@ -298,7 +341,6 @@ fn cmd_bench_wgpu_24h2() -> Result<(), String> {
             mon_surface.format()
         );
 
-        // Drop surface strictly before `win` so HWND outlives swapchain.
         drop(mon_surface);
         drop(pipeline);
         drop(gpu);
@@ -308,12 +350,272 @@ fn cmd_bench_wgpu_24h2() -> Result<(), String> {
     Ok(())
 }
 
+struct RenderBundle {
+    gpu: GpuContext,
+    pipeline: AnimatedColorPipeline,
+    surfaces: HashMap<String, MonitorSurface>,
+}
+
+impl RenderBundle {
+    fn build(host: &DesktopHost, gpu_cfg: GpuContextConfig) -> Result<Self, String> {
+        let windows = host.windows();
+        let first_win = windows
+            .first()
+            .ok_or_else(|| "DesktopHost has no monitor windows".to_string())?;
+
+        let instance = GpuContext::create_instance(gpu_cfg);
+        // SAFETY: `RenderBundle` is always dropped before `DesktopHost` (and cleared on hotplug
+        // before removed windows are dropped).
+        let first_surface = unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
+            .map_err(|e| e.to_string())?;
+        let gpu =
+            GpuContext::new(instance, Some(&first_surface), gpu_cfg).map_err(|e| e.to_string())?;
+        let first_cfg = gpu
+            .build_surface_config(
+                &first_surface,
+                first_win.monitor().bounds.width(),
+                first_win.monitor().bounds.height(),
+            )
+            .map_err(|e| e.to_string())?;
+        let pipeline = AnimatedColorPipeline::new(gpu.device(), first_cfg.format);
+
+        let mut surfaces = HashMap::with_capacity(windows.len());
+        let first_ms = MonitorSurface::new(
+            &gpu,
+            &pipeline,
+            first_surface,
+            first_win.monitor().bounds.width(),
+            first_win.monitor().bounds.height(),
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        surfaces.insert(first_win.monitor().device_name.clone(), first_ms);
+
+        for (idx, win) in windows.iter().enumerate().skip(1) {
+            // SAFETY: `surfaces` is strictly dropped before `host` drops its windows.
+            let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
+                .map_err(|e| e.to_string())?;
+            let ms = MonitorSurface::new(
+                &gpu,
+                &pipeline,
+                surf,
+                win.monitor().bounds.width(),
+                win.monitor().bounds.height(),
+                idx,
+            )
+            .map_err(|e| e.to_string())?;
+            surfaces.insert(win.monitor().device_name.clone(), ms);
+        }
+
+        Ok(Self {
+            gpu,
+            pipeline,
+            surfaces,
+        })
+    }
+
+    fn sync_with_host(&mut self, host: &DesktopHost) -> Result<(), String> {
+        let active_names: HashMap<&str, (usize, &WallpaperWindow)> = host
+            .windows()
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.monitor().device_name.as_str(), (i, w)))
+            .collect();
+
+        self.surfaces
+            .retain(|name, _| active_names.contains_key(name.as_str()));
+
+        for (name, (idx, win)) in active_names {
+            let w = win.monitor().bounds.width();
+            let h = win.monitor().bounds.height();
+            if let Some(ms) = self.surfaces.get_mut(name) {
+                ms.resize(&self.gpu, w, h);
+            } else {
+                // SAFETY: `self.surfaces` is cleared before `host` drops windows.
+                let surf =
+                    unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
+                        .map_err(|e| e.to_string())?;
+                let ms = MonitorSurface::new(&self.gpu, &self.pipeline, surf, w, h, idx)
+                    .map_err(|e| e.to_string())?;
+                self.surfaces.insert(name.to_string(), ms);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cmd_run_color(args: &[String]) -> Result<(), String> {
+    let fps = parse_u64_flag(args, "--fps", 30).clamp(1, 240);
+    let max_seconds = parse_opt_u64_flag(args, "--seconds");
+    let synthetic = has_flag(args, "--synthetic");
+
+    let dx12_presentation = match parse_str_flag(args, "--presentation").unwrap_or("visual") {
+        "visual" => Dx12PresentationMode::DirectCompositionVisual,
+        "hwnd" => Dx12PresentationMode::HwndSwapchain,
+        other => {
+            return Err(format!(
+                "invalid --presentation `{other}` (use visual|hwnd)"
+            ));
+        }
+    };
+    let composition_hint = match parse_str_flag(args, "--child-style").unwrap_or("dcomp") {
+        "dcomp" => SurfaceCompositionHint::DirectCompositionChild,
+        "layered" => SurfaceCompositionHint::LayeredChild,
+        other => {
+            return Err(format!(
+                "invalid --child-style `{other}` (use dcomp|layered)"
+            ));
+        }
+    };
+    let fullscreen_scope = match parse_str_flag(args, "--pause-mode").unwrap_or("per-monitor") {
+        "per-monitor" => FullscreenPauseScope::PerMonitor,
+        "all" => FullscreenPauseScope::AllMonitors,
+        other => {
+            return Err(format!(
+                "invalid --pause-mode `{other}` (use per-monitor|all)"
+            ));
+        }
+    };
+
+    let pause_policy = if has_flag(args, "--no-pause") || synthetic {
+        PausePolicy::disabled()
+    } else {
+        PausePolicy {
+            fullscreen_scope,
+            ..PausePolicy::default()
+        }
+    };
+
+    let stop = install_ctrlc_flag()?;
+
+    let host_cfg = DesktopHostConfig {
+        composition_hint,
+        pause_policy,
+        enable_raw_mouse_input: true,
+        synthetic_host: synthetic,
+    };
+    let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
+
+    let gpu_cfg = GpuContextConfig {
+        backend: GraphicsBackendPreference::Dx12,
+        dx12_presentation,
+        power_profile: GpuPowerProfile::LowPower,
+        allow_software_fallback: true,
+    };
+    let mut bundle = RenderBundle::build(&host, gpu_cfg)?;
+
+    println!(
+        "frame-rust Phase 1 animated wallpaper running ({} monitor(s), mode={:?}, adapter={} [{:?}], target={} FPS, initial_pause={:?}). Press Ctrl-C to stop.",
+        host.windows().len(),
+        host.embed_target().mode,
+        bundle.gpu.summary().name,
+        bundle.gpu.summary().device_type,
+        fps,
+        host.pause_states(),
+    );
+
+    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let pause_poll_interval = Duration::from_millis(500);
+    let start = Instant::now();
+    let mut last_pause_check = Instant::now();
+    let mut rendered_frames: u64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(secs) = max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break;
+        }
+
+        let frame_start = Instant::now();
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = frame_start;
+        }
+
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+
+        if !events.topology_diff.is_empty() || events.explorer_reattached {
+            bundle.sync_with_host(&host)?;
+        }
+
+        if bundle.gpu.is_device_lost() {
+            println!("GPU device lost detected; recreating GPU context and swapchains...");
+            drop(bundle);
+            bundle = RenderBundle::build(&host, gpu_cfg)?;
+        }
+
+        if events.all_monitors_paused() {
+            // Zero GPU submission and kernel-level sleep when every monitor is paused.
+            host.wait_for_events(250);
+            continue;
+        }
+
+        let elapsed_sec = start.elapsed().as_secs_f32();
+        let cursor = host.last_cursor().cloned();
+
+        for win in host.windows() {
+            let name = &win.monitor().device_name;
+            let paused = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            if paused {
+                continue;
+            }
+            let cursor_norm = cursor.as_ref().and_then(|c| {
+                if c.monitor_device == *name {
+                    Some(c.normalized_xy)
+                } else {
+                    None
+                }
+            });
+            if let Some(surface) = bundle.surfaces.get(name)
+                && let Err(err) = surface.render_animated_frame(
+                    &bundle.gpu,
+                    &bundle.pipeline,
+                    elapsed_sec,
+                    cursor_norm,
+                )
+            {
+                eprintln!("Render warning on {name}: {err}");
+            }
+        }
+        rendered_frames += 1;
+
+        let spent = frame_start.elapsed();
+        if let Some(remaining) = frame_interval.checked_sub(spent) {
+            let wait_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            }
+        }
+    }
+
+    // Strict drop ordering: GPU surfaces MUST drop before DesktopHost destroys HWNDs!
+    drop(bundle);
+    drop(host);
+    println!(
+        "Stopped cleanly after {:.2}s ({rendered_frames} frame ticks). Desktop surface restored.",
+        start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
 fn print_help() {
     eprintln!(
-        "Usage: frame-tools <command>\n\n\
+        "Usage: frame-tools <command> [options]\n\n\
          Commands:\n  \
            probe-desktop               Inspect monitors & Progman/WorkerW hierarchy\n  \
-           test-gdi-embed [--seconds N] Embed solid GDI window(s) behind icons for N seconds"
+           test-gdi-embed [--seconds N] Embed solid GDI window(s) behind icons for N seconds\n  \
+           bench-wgpu-24h2             Benchmark DX12/DirectComposition/Vulkan swapchains on 24H2 harness\n  \
+           run-color [options]         Run Phase 1 multi-monitor animated color wallpaper\n    \
+             --fps N                   Target frame rate (default: 30)\n    \
+             --seconds N               Auto-exit after N seconds (default: run until Ctrl-C)\n    \
+             --presentation visual|hwnd DX12 swapchain mode (default: visual)\n    \
+             --child-style dcomp|layered 24H2 child style (default: dcomp)\n    \
+             --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
+             --synthetic               Use synthetic 24H2 host window (for sandboxed testing)"
     );
 }
 
@@ -322,9 +624,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placeholder_smoke_test() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "frame-tools");
-        assert_eq!(parse_seconds_arg(&["--seconds".into(), "5".into()], 2), 5);
-        assert_eq!(parse_seconds_arg(&[], 2), 2);
+    fn cli_flag_parsing_works() {
+        let args = vec![
+            "--seconds".to_string(),
+            "5".to_string(),
+            "--presentation".to_string(),
+            "hwnd".to_string(),
+            "--synthetic".to_string(),
+        ];
+        assert_eq!(parse_u64_flag(&args, "--seconds", 2), 5);
+        assert_eq!(parse_opt_u64_flag(&args, "--seconds"), Some(5));
+        assert_eq!(parse_opt_u64_flag(&args, "--fps"), None);
+        assert_eq!(parse_str_flag(&args, "--presentation"), Some("hwnd"));
+        assert!(has_flag(&args, "--synthetic"));
+        assert!(!has_flag(&args, "--missing"));
     }
 }

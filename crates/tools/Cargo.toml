@@ -9,5 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ctrlc = "3.5.4"
 frame-desktop-host = { path = "../desktop-host" }
 frame-render = { path = "../render" }
