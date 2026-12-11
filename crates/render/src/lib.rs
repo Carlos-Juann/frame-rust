@@ -6,6 +6,7 @@ pub mod assets;
 pub mod compare;
 pub mod context;
 pub mod error;
+pub mod particles;
 pub mod scene_renderer;
 pub mod texture;
 pub mod we_shader;
@@ -18,6 +19,7 @@ pub use context::{
     GraphicsBackendPreference,
 };
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
+pub use particles::ParticleLayer;
 pub use scene_renderer::{SceneLoadReport, SceneMonitorSurface, SceneRenderer};
 pub use texture::GpuTexture;
 pub use we_shader::{

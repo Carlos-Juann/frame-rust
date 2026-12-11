@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
 use crate::error::{RenderError, Result, SurfaceAcquireFailure};
+use crate::particles::ParticleLayer;
 use crate::texture::GpuTexture;
 use crate::we_shader::{
     ReflectedUniform, TranslatedShader, extract_sampler_annotations, translate_we_shader_pair,
@@ -264,6 +265,8 @@ pub struct SceneLoadReport {
     pub effects_loaded: usize,
     /// Total compiled effect shader passes across all layers.
     pub effect_passes_compiled: usize,
+    /// Number of active particle emitter layers loaded.
+    pub particles_loaded: usize,
     /// Any effects that could not be loaded/compiled (reported explicitly, never silent).
     pub effects_skipped: Vec<String>,
 }
@@ -324,7 +327,12 @@ struct SceneBlitPass {
     bind_group: wgpu::BindGroup,
 }
 
-/// Multi-layer & multi-pass Wallpaper Engine scene renderer targeting a fixed `wgpu::TextureFormat`.
+enum SceneNode {
+    Image(Box<PreparedLayer>),
+    Particle(Box<ParticleLayer>),
+}
+
+/// Multi-layer, multi-pass & particle Wallpaper Engine scene renderer targeting a fixed `wgpu::TextureFormat`.
 pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
@@ -338,7 +346,7 @@ pub struct SceneRenderer {
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
-    layers: Vec<PreparedLayer>,
+    nodes: Vec<SceneNode>,
     report: SceneLoadReport,
 }
 
@@ -465,7 +473,7 @@ impl SceneRenderer {
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         let mut stats = LoadStats::default();
         let mut skipped_layers = Vec::new();
-        let mut layers = Vec::new();
+        let mut nodes: Vec<SceneNode> = Vec::new();
 
         for (idx, obj) in doc.objects.iter().enumerate() {
             let visible = obj
@@ -475,6 +483,84 @@ impl SceneRenderer {
                 .unwrap_or(true);
             if !visible {
                 skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
+                continue;
+            }
+            if obj.kind() == SceneObjectKind::Particle {
+                let Some(particle_path) = obj.particle.as_deref() else {
+                    skipped_layers.push(format!("[{idx}] {:?} (missing particle path)", obj.name));
+                    continue;
+                };
+                let origin = obj
+                    .origin
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([ortho_w as f32 * 0.5, ortho_h as f32 * 0.5, 0.0]);
+                let scale = obj
+                    .scale
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let angles = obj
+                    .angles
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let parent_transform =
+                    compute_parent_transform(obj.parent, &obj_by_id, &user_props);
+                let parallax_depth = obj
+                    .parallax_depth_camel
+                    .as_deref()
+                    .or(obj.parallax_depth.as_deref())
+                    .and_then(parse_vec2_str)
+                    .unwrap_or([0.0, 0.0]);
+                let color = obj
+                    .color
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let brightness = obj
+                    .brightness
+                    .as_ref()
+                    .and_then(|d| dynamic_to_f32(d, &user_props))
+                    .unwrap_or(1.0);
+                let alpha = obj
+                    .alpha
+                    .as_ref()
+                    .and_then(|d| dynamic_to_f32(d, &user_props))
+                    .unwrap_or(1.0);
+                let seed = obj.id.unwrap_or(idx as u64 + 1);
+                if let Some((pl, used_bc)) = ParticleLayer::load(
+                    gpu,
+                    assets,
+                    obj.name.clone(),
+                    particle_path,
+                    origin,
+                    scale,
+                    angles,
+                    parent_transform.0,
+                    parallax_depth,
+                    color,
+                    brightness,
+                    alpha,
+                    obj.instanceoverride.as_ref(),
+                    &user_props,
+                    scene_draw_format,
+                    &fallback_white,
+                    seed,
+                ) {
+                    stats.particles_loaded += 1;
+                    if used_bc {
+                        stats.bc_textures += 1;
+                    } else {
+                        stats.uncompressed_textures += 1;
+                    }
+                    nodes.push(SceneNode::Particle(Box::new(pl)));
+                } else {
+                    skipped_layers.push(format!(
+                        "[{idx}] {:?} (particle preset `{particle_path}` unavailable or empty)",
+                        obj.name
+                    ));
+                }
                 continue;
             }
             if obj.kind() != SceneObjectKind::ImageOrModel {
@@ -692,7 +778,7 @@ impl SceneRenderer {
                 .unwrap_or(1.0);
             let fullscreen = obj.fullscreen.unwrap_or(false) || is_compose;
 
-            layers.push(PreparedLayer {
+            nodes.push(SceneNode::Image(Box::new(PreparedLayer {
                 name: obj.name.clone(),
                 origin,
                 scale,
@@ -707,12 +793,12 @@ impl SceneRenderer {
                 capture_scene_into,
                 vertex_buffer,
                 passes: prepared_passes,
-            });
+            })));
         }
 
         let report = SceneLoadReport {
             ortho_size: (ortho_w, ortho_h),
-            rendered_layers: layers.len(),
+            rendered_layers: nodes.len(),
             skipped_layers,
             bc_textures: stats.bc_textures,
             uncompressed_textures: stats.uncompressed_textures,
@@ -720,6 +806,7 @@ impl SceneRenderer {
             fallback_shaders_used: stats.fallback_shaders_used,
             effects_loaded: stats.effects_loaded,
             effect_passes_compiled: stats.effect_passes_compiled,
+            particles_loaded: stats.particles_loaded,
             effects_skipped: stats.effects_skipped,
         };
 
@@ -736,7 +823,7 @@ impl SceneRenderer {
             ndc_quad_vb,
             scene_rt,
             scene_blit,
-            layers,
+            nodes,
             report,
         })
     }
@@ -840,8 +927,45 @@ impl SceneRenderer {
             });
         }
 
-        // Update all pass UBOs and record passes in strict scene & effect order.
-        for layer in &self.layers {
+        // Update all pass UBOs and record passes/particles in strict scene z-order.
+        for node in &self.nodes {
+            let layer = match node {
+                SceneNode::Particle(pl) => {
+                    let px = pl.origin[0] + parallax_dx * pl.parallax_depth[0];
+                    let py = pl.origin[1] + parallax_dy * pl.parallax_depth[1];
+                    let local = Mat4::mul(
+                        Mat4::translate(px, py, pl.origin[2]),
+                        Mat4::mul(
+                            Mat4::rotate_euler_xyz(pl.angles[0], pl.angles[1], pl.angles[2]),
+                            Mat4::scale(pl.scale[0], pl.scale[1], pl.scale[2]),
+                        ),
+                    );
+                    let model = Mat4::mul(Mat4(pl.parent_transform), local);
+                    let world_mvp = Mat4::mul(vp, model);
+                    let inst_count = pl.update_and_upload(gpu, world_mvp.0, time_sec);
+                    if inst_count > 0 {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("scene-particle-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: scene_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        });
+                        pl.record_draw(&mut rpass, inst_count);
+                    }
+                    continue;
+                }
+                SceneNode::Image(layer) => layer,
+            };
             let model = if layer.fullscreen {
                 Mat4::translate(cx, cy, 0.0)
             } else {
@@ -1249,6 +1373,7 @@ struct LoadStats {
     fallback_shaders_used: usize,
     effects_loaded: usize,
     effect_passes_compiled: usize,
+    particles_loaded: usize,
     effects_skipped: Vec<String>,
 }
 
@@ -2777,5 +2902,101 @@ void main() {
 
         let diff = compare_rgba_images(64, 64, &frame_t0, &frame_t1, None).unwrap();
         assert!(diff.mae > 30.0);
+    }
+
+    #[test]
+    fn particle_system_emits_and_moves_over_time_with_r8_swizzle() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+
+        // R8 single-channel solid white alpha mask (format_id = 9).
+        let r8_tex = build_synthetic_tex_v3(9, 0, 4, 4, 4, 4, -1, false, &[255u8; 16]);
+
+        let scene_json = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [{
+                "id": 10,
+                "name": "SnowTest",
+                "particle": "particles/snow.json",
+                "origin": "32 32 0",
+                "scale": "1 1 1",
+                "visible": true
+            }]
+        }"#;
+        let particle_json = br#"{
+            "material": "materials/particle/snow.json",
+            "maxcount": 32,
+            "starttime": 0,
+            "emitter": [{
+                "name": "boxrandom",
+                "origin": "0 0 0",
+                "distancemin": "0 0 0",
+                "distancemax": "12 12 0",
+                "rate": 0,
+                "instantaneous": 16
+            }],
+            "initializer": [
+                { "name": "lifetimerandom", "min": 5.0, "max": 6.0 },
+                { "name": "sizerandom", "min": 8.0, "max": 8.0 },
+                { "name": "velocityrandom", "min": "12 -10 0", "max": "16 -12 0" }
+            ],
+            "operator": [
+                { "name": "movement", "drag": 0.0, "gravity": "0 0 0" }
+            ],
+            "renderer": [{ "name": "sprite" }]
+        }"#;
+        let particle_mat = br#"{
+            "passes": [{
+                "blending": "additive",
+                "textures": ["particle/snow"]
+            }]
+        }"#;
+
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("particles/snow.json", particle_json),
+                ("materials/particle/snow.json", particle_mat),
+                ("materials/particle/snow.tex", &r8_tex),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load particle scene");
+        assert_eq!(renderer.report().particles_loaded, 1);
+
+        let frame_t0 = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let frame_t1 = renderer.render_to_rgba(&gpu, 64, 64, 1.0, None).unwrap();
+
+        // Confirm R8 swizzle rendered neutral white particles (R == G == B > 100), never solid red!
+        let mut bright_white_pixels = 0usize;
+        for px in frame_t0.as_chunks::<4>().0 {
+            if px[0] > 100 {
+                assert!(
+                    (px[0] as i32 - px[1] as i32).abs() <= 2
+                        && (px[0] as i32 - px[2] as i32).abs() <= 2,
+                    "expected neutral white from R8 particle swizzle, got RGBA={px:?}"
+                );
+                bright_white_pixels += 1;
+            }
+        }
+        assert!(
+            bright_white_pixels >= 16,
+            "expected visible emitted particles at t=0, got {bright_white_pixels} lit pixels"
+        );
+
+        // Confirm particles moved across the frame between t=0.0 and t=1.0.
+        let diff = compare_rgba_images(64, 64, &frame_t0, &frame_t1, None).unwrap();
+        assert!(
+            diff.mae > 1.0,
+            "expected particle motion between t=0 and t=1, got mae={}",
+            diff.mae
+        );
     }
 }

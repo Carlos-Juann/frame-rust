@@ -104,6 +104,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         r.effect_passes_compiled,
         r.effects_skipped.len()
     );
+    println!("Particles  : loaded={}", r.particles_loaded);
     for skip in &r.effects_skipped {
         println!("  [effect-skip] {skip}");
     }
@@ -321,13 +322,14 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         bundle.gpu.supports_bc_compression()
     );
     println!(
-        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), bc_tex={}, uncomp_tex={}, we_shaders={}",
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
         rep.ortho_size.0,
         rep.ortho_size.1,
         rep.rendered_layers,
         rep.skipped_layers.len(),
         rep.effects_loaded,
         rep.effect_passes_compiled,
+        rep.particles_loaded,
         rep.bc_textures,
         rep.uncompressed_textures,
         rep.we_shaders_compiled
