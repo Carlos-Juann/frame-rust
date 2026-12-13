@@ -44,6 +44,9 @@ pub struct WorkshopQuery {
     /// Additional Steam Workshop required tags (e.g. resolution, genre, `Audio Responsive`, `Approved`).
     #[serde(default)]
     pub required_tags: Vec<String>,
+    /// When `true`, excludes items tagged `Anime` via Steam's `excludedtags[]` query parameter.
+    #[serde(default)]
+    pub hide_anime: bool,
     /// 1-based page number.
     #[serde(default = "default_page")]
     pub page: u32,
@@ -156,10 +159,13 @@ pub fn build_workshop_request_path(query: &WorkshopQuery) -> String {
     }
     for tag in &query.required_tags {
         let t = tag.trim();
-        if !t.is_empty() {
+        if !t.is_empty() && !(query.hide_anime && t.eq_ignore_ascii_case("anime")) {
             path.push_str("&requiredtags%5B%5D=");
             path.push_str(&percent_encode(t));
         }
+    }
+    if query.hide_anime {
+        path.push_str("&excludedtags%5B%5D=Anime");
     }
     path
 }
@@ -441,6 +447,10 @@ pub fn parse_workshop_html(
             }
         }
 
+        if query.hide_anime && tags.iter().any(|t| t.eq_ignore_ascii_case("anime")) {
+            continue;
+        }
+
         items.push(WorkshopItem {
             id: id.to_string(),
             title,
@@ -628,6 +638,7 @@ mod tests {
             wallpaper_type: "Scene".into(),
             age_rating: "Everyone".into(),
             required_tags: vec!["3840 x 2160".into(), "Anime".into()],
+            hide_anime: false,
             page: 2,
         };
         let url = build_workshop_request_path(&q);
@@ -637,17 +648,27 @@ mod tests {
         assert!(url.contains("requiredtags%5B%5D=Scene"));
         assert!(url.contains("requiredtags%5B%5D=Everyone"));
         assert!(url.contains("requiredtags%5B%5D=Anime"));
+        assert!(!url.contains("excludedtags"));
+
+        let q_no_anime = WorkshopQuery {
+            hide_anime: true,
+            ..q
+        };
+        let url_no_anime = build_workshop_request_path(&q_no_anime);
+        assert!(url_no_anime.contains("excludedtags%5B%5D=Anime"));
+        assert!(!url_no_anime.contains("requiredtags%5B%5D=Anime"));
     }
 
     #[test]
     fn parses_escaped_steam_ssr_workshop_json() {
-        let sample = r#"window.__SSR = "{\"eresult\":1,\"current_page\":1,\"total_pages\":50,\"total_count\":1500,\"results\":[{\"publishedfileid\":\"3085606089\",\"title\":\"Stray Feline\",\"short_description\":\"Cat in rain\",\"preview_url\":\"https://images.steamusercontent.com/ugc/1/2/\",\"file_size\":\"41943040\",\"subscriptions\":9500,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"2560 x 1440\",\"display_name\":\"2560 x 1440\"},{\"tag\":\"Everyone\",\"display_name\":\"Everyone\"}]}]}";"#;
+        let sample = r#"window.__SSR = "{\"eresult\":1,\"current_page\":1,\"total_pages\":50,\"total_count\":1500,\"results\":[{\"publishedfileid\":\"3085606089\",\"title\":\"Stray Feline\",\"short_description\":\"Cat in rain\",\"preview_url\":\"https://images.steamusercontent.com/ugc/1/2/\",\"file_size\":\"41943040\",\"subscriptions\":9500,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"2560 x 1440\",\"display_name\":\"2560 x 1440\"},{\"tag\":\"Everyone\",\"display_name\":\"Everyone\"}]},{\"publishedfileid\":\"9999999999\",\"title\":\"Anime Test\",\"short_description\":\"Test\",\"preview_url\":\"\",\"file_size\":\"1000\",\"subscriptions\":10,\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"Anime\",\"display_name\":\"Anime\"}]}]}";"#;
         let q = WorkshopQuery {
             sort: "trend".into(),
             search: String::new(),
             wallpaper_type: String::new(),
             age_rating: "Everyone".into(),
             required_tags: Vec::new(),
+            hide_anime: true,
             page: 1,
         };
         let mut installed = BTreeSet::new();

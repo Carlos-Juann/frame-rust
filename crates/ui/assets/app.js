@@ -66,6 +66,7 @@
       audioOnly: false,
       mediaOnly: false,
       customizableOnly: false,
+      hideAnime: false,
       types: new Set(WE_TYPES),
       ratings: new Set(WE_RATINGS),
       tags: new Set(), // empty = all tags allowed
@@ -85,6 +86,7 @@
         approved: false,
         audio: false,
         customizable: false,
+        hideAnime: false,
         types: new Set(),
         rating: "Everyone",
         resolution: "",
@@ -332,6 +334,7 @@
       f.audioOnly ||
       f.mediaOnly ||
       f.customizableOnly ||
+      f.hideAnime ||
       f.types.size < WE_TYPES.length ||
       f.ratings.size < WE_RATINGS.length ||
       f.tags.size > 0
@@ -344,6 +347,7 @@
       f.approved ||
       f.audio ||
       f.customizable ||
+      f.hideAnime ||
       f.types.size > 0 ||
       f.rating !== "Everyone" ||
       Boolean(f.resolution) ||
@@ -376,7 +380,9 @@
     if (f.audio) extraTags.push("Audio Responsive");
     if (f.customizable) extraTags.push("Customizable");
     if (f.resolution) extraTags.push(f.resolution);
-    for (const g of f.genres) extraTags.push(g);
+    for (const g of f.genres) {
+      if (!(f.hideAnime && g.toLowerCase() === "anime")) extraTags.push(g);
+    }
 
     const typeArr = [...f.types];
     const primaryType = typeArr.length === 1 ? typeArr[0] : "";
@@ -392,6 +398,7 @@
         wallpaperType: primaryType,
         ageRating: f.rating || "Everyone",
         requiredTags: extraTags,
+        hideAnime: Boolean(f.hideAnime),
         page: Math.max(1, pageNum || 1),
       },
     });
@@ -472,6 +479,7 @@
       if (f.audioOnly && !w.audioReactive) return false;
       if (f.mediaOnly && !w.mediaIntegration) return false;
       if (f.customizableOnly && (!w.properties || w.properties.length === 0)) return false;
+      if (f.hideAnime && (w.tags || []).some((t) => String(t).toLowerCase() === "anime")) return false;
       if (f.types.size > 0 && !f.types.has(w.wallpaperType)) return false;
       if (f.ratings.size < WE_RATINGS.length) {
         const rating = w.contentRating || "Everyone";
@@ -1196,6 +1204,7 @@
         audioOnly: false,
         mediaOnly: false,
         customizableOnly: false,
+        hideAnime: false,
         types: new Set(WE_TYPES),
         ratings: new Set(WE_RATINGS),
         tags: new Set(),
@@ -1203,6 +1212,7 @@
       document.getElementById("lib-f-audio").checked = false;
       document.getElementById("lib-f-media").checked = false;
       document.getElementById("lib-f-custom").checked = false;
+      document.getElementById("lib-f-hide-anime").checked = false;
       buildFilterDrawers();
       updateFilterBadges();
       renderGrid();
@@ -1219,6 +1229,11 @@
     });
     document.getElementById("lib-f-custom").addEventListener("change", (e) => {
       state.libFilters.customizableOnly = e.target.checked;
+      updateFilterBadges();
+      renderGrid();
+    });
+    document.getElementById("lib-f-hide-anime").addEventListener("change", (e) => {
+      state.libFilters.hideAnime = e.target.checked;
       updateFilterBadges();
       renderGrid();
     });
@@ -1247,6 +1262,7 @@
         approved: false,
         audio: false,
         customizable: false,
+        hideAnime: false,
         types: new Set(),
         rating: "Everyone",
         resolution: "",
@@ -1255,6 +1271,7 @@
       document.getElementById("ws-f-approved").checked = false;
       document.getElementById("ws-f-audio").checked = false;
       document.getElementById("ws-f-custom").checked = false;
+      document.getElementById("ws-f-hide-anime").checked = false;
       document.getElementById("ws-search-input").value = "";
       document.getElementById("ws-search-clear").hidden = true;
       buildFilterDrawers();
@@ -1273,6 +1290,15 @@
     });
     document.getElementById("ws-f-custom").addEventListener("change", (e) => {
       state.workshop.filters.customizable = e.target.checked;
+      updateFilterBadges();
+      fetchWorkshop(1);
+    });
+    document.getElementById("ws-f-hide-anime").addEventListener("change", (e) => {
+      state.workshop.filters.hideAnime = e.target.checked;
+      if (e.target.checked && state.workshop.filters.genres.has("Anime")) {
+        state.workshop.filters.genres.delete("Anime");
+        buildFilterDrawers();
+      }
       updateFilterBadges();
       fetchWorkshop(1);
     });

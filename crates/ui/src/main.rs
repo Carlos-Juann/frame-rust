@@ -21,6 +21,7 @@ fn main() {
             wallpaper_type: String::new(),
             age_rating: "Everyone".to_string(),
             required_tags: Vec::new(),
+            hide_anime: false,
             page: 1,
         };
         let res = frame_ui::workshop::fetch_workshop_page(&q, &std::collections::BTreeSet::new());

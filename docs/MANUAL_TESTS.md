@@ -323,3 +323,16 @@ cargo build --release -p frame-tools -p frame-ui
   - `Shimmering Particles`: warm golden round bokeh orbs (not B&W, not vertically stretched!).
   - `Demon Core`: fiery red/orange spiky 3D core & diamond nebula (not grayscale!).
   - `Dino Run`: crisp animated pixel dinosaur running smoothly on grass with moon & mountains!
+
+---
+
+## Phase 8b — Universal 3D Camera Rotation, Interactive Desktop Clicks (`Dino Run`) & Hide Anime Filter
+
+```powershell
+.\target\release\frame-ui.exe
+```
+
+### Checklist
+- [ ] **Universal 3D Camera Angle (`3477054430` — *Cat with headphones on the roof*)**: Open `3477054430` and confirm the framing matches real Wallpaper Engine 1:1 (cat + glowing Moon positioned on the right third at `X ≈ 80%`, glowing apartment blocks and diagonal red roof on the left).
+- [ ] **Interactive `Dino Run` Jump + Properties**: Open `Dino Run`, **left-click anywhere on your empty desktop** -> verify the pixel dinosaur immediately switches to its jump pose and leaps cleanly into the air (and lands back smoothly), follows your cursor horizontally, and switching **Dino** (`Vita / Doux / Mort / Tard`) or **Level** (`Mountains / Glacier / Country / Industrial / Mario`) in **Properties** switches the live character and background!
+- [ ] **Hide Anime Filter (`Installed` & `Discover`)**: Open **Filter Results** on **Installed** -> tick **Hide Anime** -> anime-tagged wallpapers disappear immediately; open **Discover** -> tick **Hide Anime** -> Steam Workshop refreshes with `&excludedtags[]=Anime` so zero anime wallpapers appear in search/trending results.

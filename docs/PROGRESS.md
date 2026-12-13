@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Release-Ready Parity, Per-Wallpaper Audio, Dark Tray Menu, Safe Perf Pass & GitHub Launch Prep** — Complete (`93/93` CI tests, `0` warnings)! Ready for owner final verification & GitHub push.
+- **Milestone: Universal 3D Camera Fix, Interactive SceneScript (`cursorDown` / Cross-Layer Mutations) & Hide Anime Filter** — Complete (`94/94` CI tests, `0` warnings)! Ready for owner live verification.
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -67,6 +67,10 @@
   - **Safe CPU/RAM Optimizations (`fb03f9d`)**: Added thin-LTO/stripped `[profile.release]`, byte-exact `CompiledPass` UBO dirty-skip (`upload_ubo_if_changed`), and post-close-to-tray working-set trimming (`trim_process_working_set`).
   - **GitHub Launch Prep**: Audited `git ls-files` & `.gitignore` (zero WE assets/binaries tracked), added `LICENSE-MIT` and `LICENSE-APACHE`, authored benchmark-driven `README.md` with custom RAM & GPU SVG charts (`docs/assets/benchmark-{memory,gpu}.svg`).
   - **6 Additional Wallpaper Parity Fixes (`8ce5beb`)**: Active 3D `Camera` objects (`"camera": "default"`) & animated `camera.paths` (`3477054430`, `fantasticcar`, `demon_core`), on-demand planar floor reflection (`_rt_Reflection`, `fantasticcar`), `g_LightsColorRadius[4]` + pre-baked `.tex` mipmaps (`demon_core`), fixed `TEX_FLAG_NO_MIP = 0x10` (`razer_bedroom` restored from white screen), inferred legacy `project.json` type from `file` extension (`techno`), `for (int i = u_Float; ...)` moon aura shader fix (`3477054430` `effects=2/2, skipped=0`), and Web `project.json` bool/slider string coercion (`corsair_o_tron` rings & bottom height).
+  - **Universal 3D Camera Rotation, Interactive Desktop Clicks (`dino_run`) & Hide Anime Filter**:
+    - Replaced custom camera Euler math with universal right-handed `Mat4::rotate_euler_xyz(angles[0], angles[1], angles[2])` (`forward = -col2`, `up = col1`) matching WE's exact 3D transform convention across all 3D wallpapers (visually verified 1:1 against real WE on `3477054430`).
+    - Added full interactive SceneScript support: `cursorDown`/`cursorClick`/`cursorUp` desktop click forwarding (`poll_left_mouse_button`), `thisScene.getLayer(name)` property getters/setters with zero-overhead dirty mutation syncback (`__weTakeLayerMutations`), `localStorage`, `engine.registerAsset`, `applyUserProperties` on init, and loading initially hidden layers for scenes with dynamic layer scripts (visually verified `dino_run` jumping cleanly into mid-air with `vita_jump` via `--demo-click`).
+    - Added **Hide Anime** filter checkbox to both **Installed** (local tag exclusion) and **Discover** (Steam Workshop `&excludedtags[]=Anime` + client-side filter).
 
 ## Next Up
 1. Owner live desktop verification of all 6 fixed wallpapers, per-wallpaper Properties audio mute/volume, cropped `F` tray icon + left-click matte-dark menu, and GitHub push.
@@ -75,5 +79,5 @@
 ## Known Bugs & Open Risks
 - **Still deferred (explicitly reported, never silent)**:
   - **Real-time 3D shadow atlas (`LIGHTS_SHADOW_MAPPING`) & SSAO (`SCENESSAO`)**: 3D `.mdl` scenes render with full `Depth32Float` occlusion, direct PBR 4-light shading (`PerformLighting_V1`), normal maps, emissive maps, and distance fog; shadow-map projection (`g_Texture6`) and screen-space AO remain disabled (`0`).
-  - **Workshop `2342779250/effects/test_shader`** (moon aura effect on `3477054430`): skipped cleanly because its author wrote `for (int i = u_MinFreqRange; ...)` with a `float` uniform (`naga` strict type check); base moon layer remains valid.
   - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred (eye blinking on `3085606089` already animates via `Blink Puppet` skeletal rig).
+  - **Dynamic runtime `thisScene.createLayer(asset)` spawning**: scripted coins/particles spawned dynamically at runtime (e.g., `dino_run` coins) currently run in JS state without spawning new GPU draw nodes yet; jump physics, sprite switching (`walk` <-> `jump`), cursor following, dinosaur/level switching, and score text all run live.
