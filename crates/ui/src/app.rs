@@ -445,9 +445,19 @@ impl UiApp {
                 self.push_state_to_ui(Some(toast));
             }
 
-            // 5. Watch Steam Workshop download & content folders for automatic live import.
+            // 5. Watch Steam Workshop subscription, download, and content folders for automatic live import.
             if last_workshop_watch.elapsed() >= Duration::from_secs(3) {
                 last_workshop_watch = Instant::now();
+                let newly_sub = self.watcher.poll_newly_subscribed();
+                if !newly_sub.is_empty() && self.session.is_some() {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: format!(
+                            "Steam subscription {} detected — if Steam paused the download, start it in Steam Downloads",
+                            newly_sub[0]
+                        ),
+                    }));
+                }
                 let started_dl = self.watcher.poll_downloading();
                 if !started_dl.is_empty() && self.session.is_some() {
                     self.push_state_to_ui(Some(UiToast {

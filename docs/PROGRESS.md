@@ -1,9 +1,16 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: `v1.0.0` Stable Release (GUI Subsystem, Windows `.msi` Installer, Auto-Updater, Free Open Catalog, Upgraded Workshop, File Diagnostics & GitHub Actions CI/Release)** — Complete!
+- **Milestone: `v1.0.1` Hotfix Release (Refractive Raindrop Particles, Portrait Aspect-Ratio Fix, `padding` Vec2 Parsing, Stable Preview Keys, Smooth Web Wallpapers & Steam Subscription Detection)** — Complete!
 
 ## Completed
+- **`v1.0.1` Real-World Bug Fixes**:
+  - **Refractive Glass Particles (`REFRACT: 1`) & `cloudmotion` Narrowing**: Added native `PARTICLE_REFRACT_WGSL` background refraction sampling (`refract_bg_rt` snapshot + WE normal-map `.ag`/`.rg` + `.r` mask decoding + `refract_amount`/`overbright`) in `crates/render/src/{particles,scene_renderer}.rs`, and HLSL `vec2 = vec4` narrowing varying rewrite in `crates/render/src/we_shader.rs`. Fixes matte white raindrop balls on refractive glass scenes (`3540781237`: `13/13` shaders, `fallback=0`, `5/13` effects, `0` skipped).
+  - **Portrait & Mixed-Monitor `scene_rt` Aspect Fix**: Computed `view_aspect` from the final output viewport (`viewport_width / viewport_height`) rather than `scene_rt`'s internal pixel dimensions, and passed target viewport dimensions in `load_offscreen_for_viewport` so portrait scenes (`1080x1920`) render with zero horizontal stretch on landscape monitors (`1920x1080`).
+  - **Text `padding` Vec2 Support**: Changed `SceneObject::padding` to `Option<Value>` with `padding_px()` accepting both numeric scalars and WE `"X Y"` 2D vector strings (`3846170330`: loads cleanly with `31/31` layers, `23/23` shaders, `12/17` effect passes, `0` skipped).
+  - **Stable Preview Keys (Zero Thumbnail Mixing)**: Replaced array-index `wp_{idx}` preview keys in `crates/ui/src/ipc.rs` with deterministic FNV-1a path hashes (`wp_<16-hex>`) and set `Cache-Control: no-store` on `/preview/` responses so live library additions never scramble cached thumbnails.
+  - **Smooth Web Wallpapers (`corsair_collection`)**: Gated `dispatchMouseMove` in `crates/web/src/shim.rs` behind tracked `mousemove`/`pointermove` listeners (removing per-move `document.elementFromPoint` reflows & idle Angular Zone.js wakeups), added Chromium anti-background-throttling flags in `crates/web/src/host.rs`, and enabled HTTP caching (`max-age=3600`) for static web wallpaper bundles in `crates/web/src/protocol.rs`.
+  - **Steam Subscription Live Detection**: Extended `WorkshopFolderWatcher` (`crates/ui/src/workshop.rs`) to monitor `steamapps/workshop/appworkshop_431960.acf` (`WorkshopItemDetails` / `WorkshopItemsInstalled`) so `frame-ui` immediately detects new Steam subscriptions and informs the user if Steam queued/paused the download before auto-importing from `content/431960`.
 - **`v1.0.0` Production Polish**:
   - Windows GUI subsystem (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`) with `AttachConsole` fallback for CLI flags (`--help`, `--probe-workshop`) — zero background CMD window on launch.
   - Native WinHTTP GitHub Releases auto-updater (`crates/ui/src/updater.rs`) with SemVer comparison, non-intrusive update banner, and verified `.msi` download + `msiexec` upgrade launch.

@@ -248,35 +248,108 @@ pub fn open_in_browser(workshop_id: &str) -> Result<(), String> {
     ))
 }
 
-/// Lightweight snapshot watcher for `steamapps/workshop/content/431960` and
-/// `steamapps/workshop/downloads/431960` so newly subscribed Steam Workshop downloads
-/// report live download activity and automatically appear in `Installed` without manual Refresh.
+/// Lightweight snapshot watcher for `steamapps/workshop/content/431960`,
+/// `steamapps/workshop/downloads/431960`, and `steamapps/workshop/appworkshop_431960.acf` so
+/// newly subscribed Steam Workshop items report subscription/download state and automatically
+/// appear in `Installed` without manual Refresh.
 #[derive(Debug, Default)]
 pub struct WorkshopFolderWatcher {
     root: Option<PathBuf>,
     downloads_root: Option<PathBuf>,
+    acf_path: Option<PathBuf>,
     known_ready_ids: BTreeSet<String>,
     known_downloading_ids: BTreeSet<String>,
+    known_subscribed_ids: BTreeSet<String>,
 }
 
 impl WorkshopFolderWatcher {
     /// Initializes the watcher from the detected Steam Workshop `431960` directory, if present.
     #[must_use]
     pub fn new(root: Option<PathBuf>) -> Self {
-        let downloads_root = root
+        let workshop_base = root
             .as_ref()
             .and_then(|r| r.parent()) // content
             .and_then(|p| p.parent()) // workshop
+            .map(Path::to_path_buf);
+        let downloads_root = workshop_base
+            .as_ref()
             .map(|ws| ws.join("downloads").join("431960"));
+        let acf_path = workshop_base
+            .as_ref()
+            .map(|ws| ws.join("appworkshop_431960.acf"));
         let mut w = Self {
             root,
             downloads_root,
+            acf_path,
             known_ready_ids: BTreeSet::new(),
             known_downloading_ids: BTreeSet::new(),
+            known_subscribed_ids: BTreeSet::new(),
         };
         w.known_ready_ids = w.scan_ready_ids();
         w.known_downloading_ids = w.scan_downloading_ids();
+        w.known_subscribed_ids = w.scan_subscribed_ids();
         w
+    }
+
+    /// Detects newly subscribed Steam Workshop IDs written to `appworkshop_431960.acf` even
+    /// before Steam finishes downloading their payload into `content/431960`.
+    pub fn poll_newly_subscribed(&mut self) -> Vec<String> {
+        let current = self.scan_subscribed_ids();
+        if current == self.known_subscribed_ids {
+            return Vec::new();
+        }
+        let added: Vec<String> = current
+            .difference(&self.known_subscribed_ids)
+            .filter(|id| !self.known_ready_ids.contains(*id))
+            .cloned()
+            .collect();
+        self.known_subscribed_ids = current;
+        added
+    }
+
+    fn scan_subscribed_ids(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let Some(ref acf) = self.acf_path else {
+            return out;
+        };
+        let Ok(text) = fs::read_to_string(acf) else {
+            return out;
+        };
+        // Parse Valve VDF section `"WorkshopItemDetails"` / `"WorkshopItemsInstalled"` keys
+        // (each entry line starts with a quoted numeric Workshop ID like `"\t\t\"3540781237\""`).
+        let mut in_section = false;
+        let mut depth: i32 = 0;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if !in_section {
+                if line.eq_ignore_ascii_case("\"WorkshopItemDetails\"")
+                    || line.eq_ignore_ascii_case("\"WorkshopItemsInstalled\"")
+                {
+                    in_section = true;
+                    depth = 0;
+                }
+                continue;
+            }
+            if line == "{" {
+                depth += 1;
+                continue;
+            }
+            if line == "}" {
+                depth -= 1;
+                if depth <= 0 {
+                    in_section = false;
+                }
+                continue;
+            }
+            if depth == 1
+                && let Some(id) = line.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                && !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_digit())
+            {
+                out.insert(id.to_string());
+            }
+        }
+        out
     }
 
     /// Detects newly started Steam Workshop downloads in `steamapps/workshop/downloads/431960`.
@@ -763,5 +836,34 @@ mod tests {
         assert_eq!(parsed.items[0].wallpaper_type, "Scene");
         assert_eq!(parsed.items[0].resolution.as_deref(), Some("2560 x 1440"));
         assert!(parsed.items[0].installed);
+    }
+
+    #[test]
+    fn watcher_detects_newly_subscribed_ids_in_appworkshop_acf() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("frame_rust_ws_acf_{unique}"));
+        let content_dir = base.join("content").join("431960");
+        let acf_path = base.join("appworkshop_431960.acf");
+        fs::create_dir_all(&content_dir).unwrap();
+        fs::write(
+            &acf_path,
+            "\"AppWorkshop\"\n{\n\t\"WorkshopItemDetails\"\n\t{\n\t\t\"1001\"\n\t\t{\n\t\t\t\"manifest\"\t\"1\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+
+        let mut watcher = WorkshopFolderWatcher::new(Some(content_dir));
+        assert!(watcher.poll_newly_subscribed().is_empty());
+
+        fs::write(
+            &acf_path,
+            "\"AppWorkshop\"\n{\n\t\"WorkshopItemDetails\"\n\t{\n\t\t\"1001\"\n\t\t{\n\t\t\t\"manifest\"\t\"1\"\n\t\t}\n\t\t\"2002\"\n\t\t{\n\t\t\t\"manifest\"\t\"2\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        assert_eq!(watcher.poll_newly_subscribed(), vec!["2002".to_string()]);
+        assert!(watcher.poll_newly_subscribed().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

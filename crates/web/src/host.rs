@@ -125,9 +125,15 @@ impl WebWallpaperView {
             .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
                 serve_local_asset(&root_for_protocol, &req)
             });
+        // Prevent Chromium from throttling or stalling animation frames when the WebView2
+        // child sits behind desktop icons (`Progman`/`SHELLDLL_DefView`).
+        let mut browser_args = String::from(
+            "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+        );
         if config.muted {
-            builder = builder.with_additional_browser_args("--mute-audio");
+            browser_args.push_str(" --mute-audio");
         }
+        builder = builder.with_additional_browser_args(&browser_args);
         let webview = builder
             .with_ipc_handler(move |req| {
                 if let Ok(val) = serde_json::from_str::<Value>(req.body()) {

@@ -1131,6 +1131,7 @@ pub struct SceneRenderer {
     video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
+    refract_bg_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
     scene_bloom: Option<SceneBloomPass>,
     nodes: Vec<SceneNode>,
@@ -1153,8 +1154,18 @@ pub struct SceneRenderer {
 impl SceneRenderer {
     /// Convenience constructor for headless off-screen rendering (`Rgba8Unorm`).
     pub fn load_offscreen(gpu: &GpuContext, assets: &SceneAssetSource) -> Result<Self> {
+        Self::load_offscreen_for_viewport(gpu, assets, None)
+    }
+
+    /// Headless off-screen loader (`Rgba8Unorm`) sized to a known target viewport so `scene_rt`
+    /// matches the final output resolution and aspect ratio cleanly.
+    pub fn load_offscreen_for_viewport(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        max_viewport: Option<(u32, u32)>,
+    ) -> Result<Self> {
         let mut renderer =
-            Self::load_for_viewport(gpu, assets, wgpu::TextureFormat::Rgba8Unorm, None)?;
+            Self::load_for_viewport(gpu, assets, wgpu::TextureFormat::Rgba8Unorm, max_viewport)?;
         // Headless PNG export never plays ambient audio; release encoded track bytes immediately.
         renderer.sound_specs.clear();
         renderer.sound_specs.shrink_to_fit();
@@ -1387,9 +1398,40 @@ impl SceneRenderer {
             .iter()
             .any(|o| o.kind() == SceneObjectKind::Model3D && o.reflected == Some(true));
 
-        // Determine if any visible fullscreen composition layer (or scene bloom / planar reflection) requires `scene_rt`.
+        let needs_refract_particles = doc.objects.iter().any(|obj| {
+            let visible = obj
+                .visible
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, &user_props))
+                .unwrap_or(true);
+            if !visible || obj.kind() != SceneObjectKind::Particle {
+                return false;
+            }
+            obj.particle
+                .as_deref()
+                .and_then(|p| assets.read_text(p))
+                .and_then(|txt| frame_scene::ParticleDefinition::parse_str(&txt).ok())
+                .and_then(|def| def.material)
+                .and_then(|m| assets.read_text(&m))
+                .and_then(|txt| MaterialDefinition::parse_str(&txt).ok())
+                .and_then(|mat| mat.passes.into_iter().next())
+                .is_some_and(|pass| {
+                    pass.combos.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("REFRACT")
+                            && match v {
+                                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                                Value::Bool(b) => *b,
+                                Value::String(s) => s.trim().parse::<i64>().unwrap_or(0) != 0,
+                                _ => false,
+                            }
+                    })
+                })
+        });
+
+        // Determine if any visible fullscreen composition layer (or scene bloom / planar reflection / refractive particle) requires `scene_rt`.
         let needs_scene_rt = active_bloom
             || needs_reflection
+            || needs_refract_particles
             || doc.objects.iter().any(|obj| {
                 let visible = obj
                     .visible
@@ -1439,6 +1481,18 @@ impl SceneRenderer {
             (Some(rt), OFFSCREEN_FORMAT)
         } else {
             (None, target_format)
+        };
+
+        let refract_bg_rt = if needs_refract_particles && let Some(ref rt) = scene_rt {
+            Some(Arc::new(GpuTexture::render_target(
+                gpu,
+                rt.texture_size.0,
+                rt.texture_size.1,
+                OFFSCREEN_FORMAT,
+                "scene-refract-bg-snapshot",
+            )))
+        } else {
+            None
         };
 
         // On-demand half-res planar floor reflection target (allocated ONLY for scenes with `"reflected": true` 3D meshes).
@@ -1900,6 +1954,7 @@ impl SceneRenderer {
                     scene_draw_format,
                     make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
                     &fallback_white,
+                    refract_bg_rt.as_ref(),
                     seed,
                 ) {
                     stats.particles_loaded += 1;
@@ -2927,6 +2982,7 @@ impl SceneRenderer {
             video_textures: stats.video_textures,
             ndc_quad_vb,
             scene_rt,
+            refract_bg_rt,
             scene_blit,
             scene_bloom,
             nodes,
@@ -3320,9 +3376,12 @@ impl SceneRenderer {
         let vw = scene_w as f32;
         let vh = scene_h as f32;
 
-        // Compute cover-scaled orthographic projection matching Wallpaper Engine's default fill behavior.
+        // Compute cover-scaled orthographic projection matching the final display aspect ratio
+        // (`viewport_width / viewport_height`) rather than `scene_rt`'s internal pixel dimensions,
+        // so blitting `scene_rt` onto any monitor (landscape, portrait, or mixed multi-monitor)
+        // never introduces horizontal or vertical aspect distortion.
         let scene_aspect = self.ortho_width / self.ortho_height;
-        let view_aspect = vw / vh;
+        let view_aspect = (viewport_width.max(1) as f32) / (viewport_height.max(1) as f32);
         let (mut vis_w, mut vis_h) = if view_aspect > scene_aspect {
             (self.ortho_width, self.ortho_width / view_aspect)
         } else {
@@ -4016,6 +4075,37 @@ impl SceneRenderer {
             }
             let layer = match node {
                 SceneNode::Particle(pl) => {
+                    if pl.needs_scene_capture()
+                        && let (Some(src_rt), Some(dst_rt)) = (&self.scene_rt, &self.refract_bg_rt)
+                        && src_rt.texture_size == dst_rt.texture_size
+                    {
+                        flush_scene_draws(
+                            &mut pending_draws,
+                            &mut encoder,
+                            &mut scene_cleared,
+                            &mut depth_cleared,
+                            self.clear_color,
+                        );
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &src_rt.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &dst_rt.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: src_rt.texture_size.0,
+                                height: src_rt.texture_size.1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                     let px = pl.origin[0] + parallax_dx * pl.parallax_depth[0];
                     let py = pl.origin[1] + parallax_dy * pl.parallax_depth[1];
                     let local = Mat4::mul(
@@ -5098,6 +5188,7 @@ fn load_dynamic_asset_template(
             scene_draw_format,
             make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
             fallback_white,
+            None,
             777,
         )?;
         stats.particles_loaded += 1;

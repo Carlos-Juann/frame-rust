@@ -395,7 +395,8 @@ pub fn build_library_items(
     let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in &scan.entries {
-        let key = format!("wp_{}", items.len());
+        let norm_key = normalize_wallpaper_key(&entry.dir);
+        let key = stable_wallpaper_key(&norm_key);
         let preview_url = entry.preview_path.as_ref().map(|p| {
             previews.insert(key.clone(), p.clone());
             format!("https://frameui.localhost/preview/{key}")
@@ -414,13 +415,24 @@ pub fn build_library_items(
             continue;
         }
         seen_norm.insert(norm_key.clone());
-        let key = format!("wp_{}", items.len());
+        let key = stable_wallpaper_key(&norm_key);
         if let Some(item) = imported_path_to_ui(&key, imp, &norm_key, &mut previews, settings) {
             items.push(item);
         }
     }
 
     (items, previews)
+}
+
+/// Deterministic 64-bit FNV-1a key derived from the normalized wallpaper path so adding or
+/// reordering wallpapers never shifts keys or causes WebView2 to mix up cached thumbnails.
+fn stable_wallpaper_key(norm_path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm_path.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("wp_{hash:016x}")
 }
 
 fn imported_path_to_ui(
@@ -819,5 +831,15 @@ mod tests {
 
         let req2: UiRequest = serde_json::from_str(r#"{"cmd":"togglePause"}"#).unwrap();
         assert!(matches!(req2, UiRequest::TogglePause));
+    }
+
+    #[test]
+    fn stable_wallpaper_keys_do_not_shift_when_new_items_are_added() {
+        let a = stable_wallpaper_key(r"c:\steam\431960\3085606089");
+        let b = stable_wallpaper_key(r"c:\steam\431960\3540781237");
+        let a_again = stable_wallpaper_key(r"c:\steam\431960\3085606089");
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
+        assert!(a.starts_with("wp_"));
     }
 }

@@ -62,7 +62,8 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let assets =
         SceneAssetSource::open(&scene_path, we_assets.as_deref()).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
-    let renderer = SceneRenderer::load_offscreen(&gpu, &assets).map_err(|e| e.to_string())?;
+    let renderer = SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((width, height)))
+        .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();

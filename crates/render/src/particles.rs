@@ -103,6 +103,122 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Instanced WGSL shader for `REFRACT=1` screen-space refractive particles (e.g. glass raindrops,
+/// heat haze, water ripples), matching Wallpaper Engine's `genericparticle.frag` (`DecompressNormalWithMask`
+/// + `ComputeScreenRefractionTangents` + `_rt_FullFrameBuffer` background sampling).
+const PARTICLE_REFRACT_WGSL: &str = r#"
+struct ParticleUniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,   // rgb = layer color * brightness, a = layer alpha
+    params: vec4<f32>, // x = channel_mode, y = normal_mode (0=none, 1=RG88, 2=WX_swizzled), z = refract_amount, w = overbright
+};
+
+@group(0) @binding(0) var<uniform> u: ParticleUniforms;
+@group(0) @binding(1) var p_tex: texture_2d<f32>;
+@group(0) @binding(2) var p_smp: sampler;
+@group(0) @binding(3) var n_tex: texture_2d<f32>;
+@group(0) @binding(4) var n_smp: sampler;
+@group(0) @binding(5) var bg_tex: texture_2d<f32>;
+@group(0) @binding(6) var bg_smp: sampler;
+
+struct InstIn {
+    @location(0) pos_rot: vec4<f32>,
+    @location(1) axis_size: vec4<f32>,
+    @location(2) color_rgba: vec4<f32>,
+    @location(3) uv_rect: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) clip_pos: vec4<f32>,
+    @location(3) tangents: vec4<f32>, // xy = right axis, zw = up axis
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>(-0.5, -0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>( 0.5,  0.5),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+    );
+
+    let c = corners[vid];
+    let dir = inst.axis_size.xy;
+    let right = vec2<f32>(dir.y, -dir.x);
+    let offset_2d = right * (c.x * inst.axis_size.z) + dir * (c.y * inst.axis_size.w);
+    let local_pos = vec3<f32>(
+        inst.pos_rot.x + offset_2d.x,
+        inst.pos_rot.y + offset_2d.y,
+        inst.pos_rot.z,
+    );
+
+    let clip = u.mvp * vec4<f32>(local_pos, 1.0);
+    var out: VsOut;
+    out.pos = clip;
+    out.clip_pos = clip;
+    let uv01 = uvs[vid];
+    out.uv = vec2<f32>(
+        mix(inst.uv_rect.x, inst.uv_rect.z, uv01.x),
+        mix(inst.uv_rect.y, inst.uv_rect.w, uv01.y),
+    );
+    out.color = inst.color_rgba * u.tint;
+    out.tangents = vec4<f32>(right.x, right.y, dir.x, dir.y);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let raw = textureSample(p_tex, p_smp, in.uv);
+    var tex_c = raw;
+    if (u.params.x > 1.5) {
+        tex_c = vec4<f32>(raw.r, raw.r, raw.r, raw.g);
+    } else if (u.params.x > 0.5) {
+        tex_c = vec4<f32>(1.0, 1.0, 1.0, raw.r);
+    }
+    var color = tex_c * in.color;
+
+    var offset = vec2<f32>(0.0, 0.0);
+    if (u.params.y > 0.5) {
+        let n_raw = textureSample(n_tex, n_smp, in.uv);
+        var nxy: vec2<f32>;
+        var mask: f32 = 1.0;
+        if (u.params.y > 1.5) {
+            // WE `DecompressNormalWithMask` for RGBA8/DXT5 normal maps: X in `.a`, Y in `.g`, mask in `.r`.
+            nxy = vec2<f32>(n_raw.a, n_raw.g) * 2.0 - vec2<f32>(1.0, 1.0);
+            mask = n_raw.r;
+        } else {
+            // RG88 normal map: XY in `.rg`.
+            nxy = n_raw.rg * 2.0 - vec2<f32>(1.0, 1.0);
+        }
+        let off_dir = in.tangents.xy * nxy.x + in.tangents.zw * nxy.y;
+        offset = vec2<f32>(off_dir.x, -off_dir.y) * (u.params.z * mask * color.a);
+    }
+
+    let inv_w = 1.0 / max(abs(in.clip_pos.w), 1e-4);
+    let ndc = in.clip_pos.xy * inv_w;
+    let screen_uv = clamp(
+        vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + offset,
+        vec2<f32>(0.001, 0.001),
+        vec2<f32>(0.999, 0.999),
+    );
+    let bg = textureSample(bg_tex, bg_smp, screen_uv).rgb;
+    return vec4<f32>(color.rgb * bg * u.params.w, color.a);
+}
+"#;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct ParticleUniforms {
@@ -829,6 +945,10 @@ pub struct ParticleLayer {
     sprite_uv_frames: Vec<[f32; 4]>,
     default_uv_rect: [f32; 4],
     channel_mode: f32,
+    normal_mode: f32,
+    refract_amount: f32,
+    overbright: f32,
+    uses_refract: bool,
 
     state: RefCell<ParticleSimState>,
     bgl: Arc<wgpu::BindGroupLayout>,
@@ -837,6 +957,8 @@ pub struct ParticleLayer {
     bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     texture: Arc<GpuTexture>,
+    normal_texture: Option<Arc<GpuTexture>>,
+    refract_bg_texture: Option<Arc<GpuTexture>>,
     custom_shader: Option<ParticleCustomShader>,
 }
 
@@ -863,6 +985,7 @@ impl ParticleLayer {
         target_format: wgpu::TextureFormat,
         depth_stencil: Option<wgpu::DepthStencilState>,
         fallback_white: &Arc<GpuTexture>,
+        refract_bg_rt: Option<&Arc<GpuTexture>>,
         seed: u64,
     ) -> Option<(Self, bool)> {
         let json = assets.read_text(particle_path)?;
@@ -972,44 +1095,132 @@ impl ParticleLayer {
         }
         let renderer_kind = parse_renderer(&def.renderer);
 
+        let has_refract_combo = mat_pass.combos.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("REFRACT")
+                && match v {
+                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    Value::Bool(b) => *b,
+                    Value::String(s) => s.trim().parse::<i64>().unwrap_or(0) != 0,
+                    _ => false,
+                }
+        });
+        let uses_refract = has_refract_combo && refract_bg_rt.is_some();
+        let mut normal_mode = 0.0f32;
+        let normal_texture = if uses_refract {
+            mat_pass
+                .textures
+                .get(1)
+                .and_then(|t| t.as_deref())
+                .and_then(|tref| assets.read_texture_bytes(tref))
+                .and_then(|(resolved, bytes)| {
+                    let tf = TexFile::from_bytes(&bytes).ok()?;
+                    let gpu_tex = GpuTexture::from_tex_file(gpu, &tf, &resolved).ok()?;
+                    normal_mode = if gpu_tex.format == wgpu::TextureFormat::Rg8Unorm {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    Some(Arc::new(gpu_tex))
+                })
+        } else {
+            None
+        };
+        let refract_amount = mat_pass
+            .constantshadervalues
+            .iter()
+            .find(|(k, _)| {
+                let lc = k.to_ascii_lowercase();
+                lc.contains("refract_amount") || lc == "refractamount"
+            })
+            .and_then(|(_, v)| match v {
+                Value::Number(n) => n.as_f64().map(|f| f as f32),
+                Value::String(s) => s.trim().parse::<f32>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0.05)
+            .clamp(-1.0, 1.0);
+        let overbright = mat_pass
+            .constantshadervalues
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase().contains("overbright"))
+            .and_then(|(_, v)| match v {
+                Value::Number(n) => n.as_f64().map(|f| f as f32),
+                Value::String(s) => s.trim().parse::<f32>().ok(),
+                _ => None,
+            })
+            .unwrap_or(1.0)
+            .clamp(0.0, 5.0);
+
         let shader = gpu
             .device()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("we-particle-shader"),
-                source: wgpu::ShaderSource::Wgsl(PARTICLE_WGSL.into()),
+                label: Some(if uses_refract {
+                    "we-particle-refract-shader"
+                } else {
+                    "we-particle-shader"
+                }),
+                source: wgpu::ShaderSource::Wgsl(
+                    if uses_refract {
+                        PARTICLE_REFRACT_WGSL
+                    } else {
+                        PARTICLE_WGSL
+                    }
+                    .into(),
+                ),
             });
 
+        let mut bgl_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        if uses_refract {
+            for (tb, sb) in [(3, 4), (5, 6)] {
+                bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: tb,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+                bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: sb,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                });
+            }
+        }
         let bgl = Arc::new(gpu.device().create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor {
                 label: Some("we-particle-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
+                entries: &bgl_entries,
             },
         ));
 
@@ -1020,23 +1231,44 @@ impl ParticleLayer {
             mapped_at_creation: false,
         });
 
+        let normal_bind_tex = normal_texture.as_ref().unwrap_or(fallback_white);
+        let bg_bind_tex = refract_bg_rt.unwrap_or(fallback_white);
+        let mut bg_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&texture.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&texture.sampler),
+            },
+        ];
+        if uses_refract {
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&normal_bind_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&normal_bind_tex.sampler),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&bg_bind_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&bg_bind_tex.sampler),
+            });
+        }
         let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(&format!("particle-bg-{name}")),
             layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&texture.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&texture.sampler),
-                },
-            ],
+            entries: &bg_entries,
         });
 
         let pl = gpu
@@ -1143,6 +1375,10 @@ impl ParticleLayer {
             sprite_uv_frames,
             default_uv_rect,
             channel_mode,
+            normal_mode,
+            refract_amount,
+            overbright,
+            uses_refract,
             state: RefCell::new(ParticleSimState {
                 particles: Vec::with_capacity(max_count),
                 emit_accum: vec![0.0; emit_len],
@@ -1164,6 +1400,12 @@ impl ParticleLayer {
             bind_group,
             instance_buffer,
             texture,
+            normal_texture,
+            refract_bg_texture: if uses_refract {
+                refract_bg_rt.cloned()
+            } else {
+                None
+            },
             custom_shader,
         };
 
@@ -1193,6 +1435,13 @@ impl ParticleLayer {
         Some((layer, uploaded_bc))
     }
 
+    /// Returns `true` when this particle system samples `_rt_FullFrameBuffer` for refraction
+    /// (`REFRACT=1`), requiring a scene snapshot copy prior to drawing.
+    #[must_use]
+    pub const fn needs_scene_capture(&self) -> bool {
+        self.uses_refract
+    }
+
     /// Spawns a fresh runtime particle instance sharing this template's compiled pipeline and texture
     /// (used for `thisScene.createLayer('particles/*.json')` dynamic bursts).
     #[must_use]
@@ -1209,23 +1458,44 @@ impl ParticleLayer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mut bg_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&self.texture.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&self.texture.sampler),
+            },
+        ];
+        if self.uses_refract {
+            let n_tex = self.normal_texture.as_ref().unwrap_or(&self.texture);
+            let bg_tex = self.refract_bg_texture.as_ref().unwrap_or(&self.texture);
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&n_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&n_tex.sampler),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&bg_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&bg_tex.sampler),
+            });
+        }
         let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(&format!("particle-dyn-bg-{name}")),
             layout: self.bgl.as_ref(),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.texture.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.texture.sampler),
-                },
-            ],
+            entries: &bg_entries,
         });
         let instance_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("particle-dyn-inst-{name}")),
@@ -1268,6 +1538,10 @@ impl ParticleLayer {
             sprite_uv_frames: self.sprite_uv_frames.clone(),
             default_uv_rect: self.default_uv_rect,
             channel_mode: self.channel_mode,
+            normal_mode: self.normal_mode,
+            refract_amount: self.refract_amount,
+            overbright: self.overbright,
+            uses_refract: self.uses_refract,
             state: RefCell::new(ParticleSimState {
                 particles: Vec::with_capacity(self.max_count.min(64)),
                 emit_accum: vec![0.0; self.emitters.len()],
@@ -1285,6 +1559,8 @@ impl ParticleLayer {
             bind_group,
             instance_buffer,
             texture: Arc::clone(&self.texture),
+            normal_texture: self.normal_texture.clone(),
+            refract_bg_texture: self.refract_bg_texture.clone(),
             custom_shader: self
                 .custom_shader
                 .as_ref()
@@ -1406,7 +1682,12 @@ impl ParticleLayer {
                 self.color[2] * self.brightness,
                 self.alpha * self.alpha_mult,
             ],
-            params: [self.channel_mode, 0.0, 0.0, 0.0],
+            params: [
+                self.channel_mode,
+                self.normal_mode,
+                self.refract_amount,
+                self.overbright,
+            ],
         };
         gpu.queue()
             .write_buffer(&self.uniform_buffer, 0, ubo.as_bytes());

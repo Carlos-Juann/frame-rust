@@ -602,9 +602,9 @@ pub struct SceneObject {
     /// Vertical text alignment (`"top"`, `"center"`, `"bottom"`).
     #[serde(default)]
     pub verticalalign: Option<String>,
-    /// Text canvas padding in pixels.
+    /// Text canvas padding in pixels (may be a scalar `f32` or a 2-component `"x y"` string).
     #[serde(default)]
-    pub padding: Option<f32>,
+    pub padding: Option<Value>,
     /// Whether the text layer fills an opaque background rectangle.
     #[serde(default)]
     pub opaquebackground: Option<bool>,
@@ -657,6 +657,22 @@ impl SceneObject {
             SceneObjectKind::ImageOrModel
         } else {
             SceneObjectKind::Other
+        }
+    }
+
+    /// Resolves scalar or `"x y"` `padding` into a single pixel padding value (`max(x, y)`).
+    #[must_use]
+    pub fn padding_px(&self) -> f32 {
+        match self.padding.as_ref() {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) as f32,
+            Some(Value::String(s)) => {
+                if let Some(v) = parse_vec2_str(s) {
+                    v[0].max(v[1])
+                } else {
+                    s.trim().parse::<f32>().unwrap_or(0.0)
+                }
+            }
+            _ => 0.0,
         }
     }
 
@@ -911,5 +927,28 @@ mod tests {
             Some("materials/sprites/sunsprite.json")
         );
         assert_eq!(doc.objects[0].camerarelative, Some(true));
+    }
+
+    #[test]
+    fn parses_text_padding_as_scalar_or_vec2_string() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "clock_vec2_padding",
+                    "text": "12:00",
+                    "padding": "32.00000 16.00000"
+                },
+                {
+                    "id": 2,
+                    "name": "clock_num_padding",
+                    "text": "12:00",
+                    "padding": 24
+                }
+            ]
+        }"#;
+        let doc = SceneDocument::parse_str(json).expect("parse vec2 and numeric padding");
+        assert_eq!(doc.objects[0].padding_px(), 32.0);
+        assert_eq!(doc.objects[1].padding_px(), 24.0);
     }
 }

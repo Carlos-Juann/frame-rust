@@ -101,7 +101,7 @@ fn serve_preview(previews: &PreviewRegistry, encoded_key: &str) -> Response<Cow<
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_for_image(&path))
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(Cow::Owned(bytes))
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
 }

@@ -193,7 +193,7 @@ impl TextQuadRenderer {
             .as_deref()
             .and_then(parse_vec2_str)
             .unwrap_or([256.0, 64.0]);
-        let padding = obj.padding.unwrap_or(0.0).clamp(0.0, 256.0);
+        let padding = obj.padding_px().clamp(0.0, 256.0);
         let point_size = obj
             .pointsize
             .as_ref()

@@ -91,7 +91,21 @@ pub fn build_preload_shim_js(
     initialUserProps: {initial_user_props_json},
     initialGeneralProps: {initial_general_props_json},
     initialDelivered: false,
+    hasMouseMoveListener: false,
   }};
+
+  // Track whether the wallpaper actually registers a `mousemove` listener so we never
+  // wake heavy SPA frameworks (e.g. Angular Zone.js) or force DOM reflows on mouse moves
+  // when a web wallpaper does not listen for cursor input.
+  try {{
+    const origAdd = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function(type, listener, options) {{
+      if (type === "mousemove" || type === "pointermove") {{
+        state.hasMouseMoveListener = true;
+      }}
+      return origAdd.call(this, type, listener, options);
+    }};
+  }} catch (_) {{}}
 
   window.wallpaperMediaIntegration = Object.freeze({{
     PLAYBACK_STOPPED: 0,
@@ -270,14 +284,16 @@ pub fn build_preload_shim_js(
       for (const cb of state.mediaThumbnailListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
     }},
     dispatchMouseMove: function(clientX, clientY) {{
-      const target = document.elementFromPoint(clientX, clientY) || document.body || window;
+      if (!state.hasMouseMoveListener && typeof window.onmousemove !== "function" && !(document.body && typeof document.body.onmousemove === "function")) {{
+        return;
+      }}
       const ev = new MouseEvent("mousemove", {{
         bubbles: true,
         cancelable: true,
         clientX: clientX,
         clientY: clientY,
       }});
-      target.dispatchEvent(ev);
+      window.dispatchEvent(ev);
     }},
   }};
 
@@ -479,6 +495,8 @@ mod tests {
         assert!(shim.contains("wallpaperRequestRandomFileForProperty"));
         assert!(shim.contains("PLAYBACK_PLAYING: 1"));
         assert!(shim.contains(r#"Object.defineProperty(window, "wallpaperPropertyListener""#));
+        assert!(shim.contains("hasMouseMoveListener"));
+        assert!(!shim.contains("elementFromPoint"));
 
         let samples = [0.25f32; 128];
         let audio_js = build_audio_dispatch_js(&samples);

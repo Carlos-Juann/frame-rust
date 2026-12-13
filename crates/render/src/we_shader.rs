@@ -1226,6 +1226,7 @@ fn rewrite_to_glsl_450(
         &rewrite_reserved_identifiers(&rewrite_tex_sample_calls(&body, &sampler_kinds)),
         &final_combos,
     );
+    rewritten_body = rewrite_narrowing_varying_assignments(&rewritten_body, &local_varying_types);
     if !unpacked_scalar_arrays.is_empty() {
         rewritten_body =
             inject_scalar_array_unpack_in_main(&rewritten_body, &unpacked_scalar_arrays);
@@ -1240,6 +1241,52 @@ fn rewrite_to_glsl_450(
         varying_types: local_varying_types,
         attribute_locations,
     }
+}
+
+/// Rewrites HLSL implicit narrowing assignments between declared varyings (e.g. `v_NoiseCoord = v_TexCoord;`
+/// where `v_NoiseCoord` is `vec2` and `v_TexCoord` is `vec4` in older Workshop `cloudmotion.vert`).
+fn rewrite_narrowing_varying_assignments(
+    src: &str,
+    varying_types: &BTreeMap<String, String>,
+) -> String {
+    if varying_types.len() < 2 {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let mut replaced = false;
+        if let Some(stmt) = trimmed.strip_suffix(';')
+            && let Some((lhs_raw, rhs_raw)) = stmt.split_once('=')
+            && !rhs_raw.starts_with('=')
+            && !lhs_raw.ends_with(['!', '<', '>', '+', '-', '*', '/'])
+        {
+            let lhs = lhs_raw.trim();
+            let rhs = rhs_raw.trim();
+            if let (Some(lhs_ty), Some(rhs_ty)) = (varying_types.get(lhs), varying_types.get(rhs))
+                && let Some(swizzle) = match (lhs_ty.as_str(), rhs_ty.as_str()) {
+                    ("vec2", "vec4" | "vec3") => Some(".xy"),
+                    ("vec3", "vec4") => Some(".xyz"),
+                    ("float", "vec4" | "vec3" | "vec2") => Some(".x"),
+                    _ => None,
+                }
+            {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                out.push_str(indent);
+                out.push_str(lhs);
+                out.push_str(" = ");
+                out.push_str(rhs);
+                out.push_str(swizzle);
+                out.push_str(";\n");
+                replaced = true;
+            }
+        }
+        if !replaced {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Renames identifiers that are legal in GLSL 120 / HLSL but reserved keywords in GLSL 450
@@ -2195,5 +2242,32 @@ void main() {
         assert!(pvs.wgsl.contains("@location(7)"));
         assert!(pvs.wgsl.contains("@location(8)"));
         assert!(pfs.wgsl.contains("@fragment"));
+
+        // 5. HLSL implicit narrowing varying assignment (`vec2 = vec4` as in WE `cloudmotion.vert`).
+        let narrow_vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+varying vec2 v_NoiseCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = vec4(a_TexCoord, 0.0, 0.0);
+    v_NoiseCoord = v_TexCoord;
+}
+"#;
+        let vs_narrow = translate_we_shader(
+            narrow_vert,
+            WeShaderStage::Vertex,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("HLSL vec2 = vec4 narrowing varying assignment translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&vs_narrow.wgsl).is_ok(),
+            "narrowing varying WGSL must parse cleanly:\n{}",
+            vs_narrow.wgsl
+        );
     }
 }
