@@ -267,11 +267,15 @@ pub struct ParticleLayer {
     pub alpha: f32,
 
     max_count: usize,
+    count_mult: f32,
+    avg_lifetime: f32,
     speed_mult: f32,
     lifetime_mult: f32,
     size_mult: f32,
     alpha_mult: f32,
     rate_mult: f32,
+    tex_aspect: f32,
+    perspective: bool,
     color_override: Option<[f32; 3]>,
     seq_multiplier: f32,
     random_frame: bool,
@@ -327,6 +331,7 @@ impl ParticleLayer {
             .unwrap_or_default();
 
         let mut sprite_uv_frames: Vec<[f32; 4]> = Vec::new();
+        let mut first_frame_aspect: Option<f32> = None;
         let mut uploaded_bc = false;
         let texture = mat_pass
             .textures
@@ -339,6 +344,11 @@ impl ParticleLayer {
                     let tw = tf.header.texture_width.max(1) as f32;
                     let th = tf.header.texture_height.max(1) as f32;
                     for f in &sheet.frames {
+                        if first_frame_aspect.is_none() {
+                            let fw = f.width.abs().max(f.width_y.abs()).max(1.0);
+                            let fh = f.height.abs().max(f.height_x.abs()).max(1.0);
+                            first_frame_aspect = Some((fh / fw).clamp(0.1, 10.0));
+                        }
                         sprite_uv_frames.push(sprite_frame_to_uv_rect(f, tw, th));
                     }
                 }
@@ -348,10 +358,26 @@ impl ParticleLayer {
             })
             .unwrap_or_else(|| Arc::clone(fallback_white));
 
+        let tex_aspect = first_frame_aspect.unwrap_or_else(|| {
+            (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
+        });
+        let perspective = (def.flags.unwrap_or(0) & 4) != 0;
+
         let default_uv_rect = [0.0, 0.0, texture.uv_scale[0], texture.uv_scale[1]];
 
         let base_max = def.maxcount.unwrap_or(128).clamp(1, 4096) as f32;
         let max_count = ((base_max * ov.count).round() as usize).clamp(1, 4096);
+        let avg_lifetime = def
+            .initializer
+            .iter()
+            .find(|i| i.name == "lifetimerandom")
+            .map_or(3.0, |i| {
+                let lo = i.get_f32("min").unwrap_or(1.0);
+                let hi = i.get_f32("max").unwrap_or(lo);
+                0.5 * (lo + hi)
+            })
+            .max(0.05)
+            * ov.lifetime.max(0.05);
 
         let emitters = parse_emitters(&def.emitter);
         if emitters.is_empty() {
@@ -491,11 +517,15 @@ impl ParticleLayer {
             brightness,
             alpha,
             max_count,
+            count_mult: ov.count.max(0.01),
+            avg_lifetime,
             speed_mult: ov.speed,
             lifetime_mult: ov.lifetime,
             size_mult: ov.size,
             alpha_mult: ov.alpha,
             rate_mult: ov.rate,
+            tex_aspect,
+            perspective,
             color_override: ov.color_override,
             seq_multiplier: def.sequencemultiplier.unwrap_or(1.0).max(0.01),
             random_frame: def
@@ -525,9 +555,27 @@ impl ParticleLayer {
             _texture: texture,
         };
 
-        // Pre-warm simulation (at least 0.5s if starttime == 0 so rain/snow is already visible at t=0).
-        let prewarm = def.starttime.unwrap_or(0.0).clamp(0.5, 12.0);
-        layer.advance_by(prewarm);
+        // Pre-warm continuous emitters (`rate > 0`) across one lifetime so rain/snow/fog is evenly
+        // populated at t=0; burst-only emitters (`rate == 0`) respect `starttime` directly.
+        let has_continuous_emitter = layer.emitters.iter().any(|e| match e {
+            EmitterKind::SphereRandom { rate, .. } | EmitterKind::BoxRandom { rate, .. } => {
+                *rate > 0.0
+            }
+        });
+        let prewarm = if has_continuous_emitter {
+            def.starttime
+                .unwrap_or(0.0)
+                .max(avg_lifetime.clamp(0.5, 4.0))
+                .clamp(0.5, 12.0)
+        } else {
+            def.starttime.unwrap_or(0.0).clamp(0.0, 12.0)
+        };
+        if prewarm > 0.0 {
+            layer.advance_by(prewarm);
+        } else {
+            // Trigger instantaneous bursts at t=0 without advancing positions.
+            layer.step_once(0.0);
+        }
 
         Some((layer, uploaded_bc))
     }
@@ -581,10 +629,10 @@ impl ParticleLayer {
             if p.alpha <= 0.001 || p.size <= 0.05 {
                 continue;
             }
-            let (dir_x, dir_y, width, height) = match self.renderer_kind {
+            let (dir_x, dir_y, mut width, mut height) = match self.renderer_kind {
                 RendererKind::Sprite => {
                     let (s, c) = p.rot_z.sin_cos();
-                    (s, c, p.size, p.size)
+                    (s, c, p.size, p.size * self.tex_aspect)
                 }
                 RendererKind::SpriteTrail { length, max_length } => {
                     let speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
@@ -593,9 +641,22 @@ impl ParticleLayer {
                     } else {
                         (0.0, 1.0)
                     };
-                    let trail_len = (speed * length).clamp(p.size, max_length.max(p.size));
-                    (dx, dy, p.size, trail_len)
+                    // Matches WE `common_particles.h`: `up = dir * clamp(speed * length, 1.0, max_length)`
+                    // multiplied by `p.size * textureRatio` in `ComputeParticlePosition`.
+                    let up_scale = (speed * length).clamp(1.0, max_length.max(1.0));
+                    (dx, dy, p.size, p.size * up_scale * self.tex_aspect)
                 }
+            };
+
+            let (px, py, pz) = if self.perspective {
+                // Depth perspective scaling for `flags & 4` emitters (e.g. `rainperspective`).
+                let z = p.pos[2].clamp(-1200.0, 950.0);
+                let persp = (1400.0 / (1400.0 - z)).clamp(0.4, 2.2);
+                width *= persp;
+                height *= persp;
+                (p.pos[0] * persp, p.pos[1] * persp, 0.0)
+            } else {
+                (p.pos[0], p.pos[1], p.pos[2])
             };
 
             let uv_rect = if frame_count > 0 {
@@ -611,7 +672,7 @@ impl ParticleLayer {
             };
 
             scratch_instances.push(ParticleInstance {
-                pos_rot: [p.pos[0], p.pos[1], p.pos[2], 0.0],
+                pos_rot: [px, py, pz, 0.0],
                 axis_size: [dir_x, dir_y, width, height],
                 color_rgba: [p.color[0], p.color[1], p.color[2], p.alpha],
                 uv_rect,
@@ -668,10 +729,15 @@ impl ParticleLayer {
                     rate,
                     instantaneous,
                     ..
-                } => (
-                    *rate * self.rate_mult,
-                    if do_burst { *instantaneous } else { 0 },
-                ),
+                } => {
+                    // Scale emission rate by `count_mult` and cap steady-state rate to `max_count / avg_lifetime`
+                    // so high-rate / low-maxcount systems (like `rainperspective` with `count=0.1`) stream
+                    // continuously instead of bursting to full capacity and stalling into pulsing waves.
+                    let desired = *rate * self.rate_mult * self.count_mult;
+                    let steady_cap = (self.max_count as f32 / self.avg_lifetime.max(0.1)) * 0.98;
+                    let eff_rate = desired.min(steady_cap.max(1.0));
+                    (eff_rate, if do_burst { *instantaneous } else { 0 })
+                }
             };
             st.emit_accum[idx] += rate * dt;
             let to_spawn = (st.emit_accum[idx].floor() as u32).saturating_add(burst);
@@ -713,8 +779,8 @@ impl ParticleLayer {
                         p.rot_z += p.ang_vel_z * dt;
                     }
                     "alphafade" => {
-                        let fade_in = op.get_f32("fadeintime").unwrap_or(0.0);
-                        let fade_out = op.get_f32("fadeouttime").unwrap_or(1.0);
+                        let fade_in = op.get_f32("fadeintime").unwrap_or(0.5);
+                        let fade_out = op.get_f32("fadeouttime").unwrap_or(0.5);
                         let mut mult = 1.0f32;
                         if fade_in > 1e-4 && u < fade_in {
                             mult *= (u / fade_in).clamp(0.0, 1.0);
@@ -857,8 +923,8 @@ impl ParticleLayer {
                     size = rng.range(lo, hi).max(1.0);
                 }
                 "alpharandom" => {
-                    let lo = init.get_f32("min").unwrap_or(1.0);
-                    let hi = init.get_f32("max").unwrap_or(lo);
+                    let lo = init.get_f32("min").unwrap_or(0.0);
+                    let hi = init.get_f32("max").unwrap_or(1.0);
                     alpha = rng.range(lo, hi).clamp(0.0, 1.0);
                 }
                 "colorrandom" => {

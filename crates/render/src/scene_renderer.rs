@@ -2301,7 +2301,9 @@ fn vert_uses_mvp_in_main(vert_src: &str) -> bool {
 fn is_compose_object(obj: &SceneObject) -> bool {
     obj.image.as_deref().is_some_and(|p| {
         let low = p.to_ascii_lowercase();
-        low.contains("composelayer") || low.contains("fullscreenlayer")
+        low.contains("composelayer")
+            || low.contains("fullscreenlayer")
+            || low.contains("projectlayer")
     })
 }
 
@@ -2396,6 +2398,14 @@ fn pack_uniform_buffer(
                     ctx.viewport[0],
                     ctx.viewport[1],
                     ctx.viewport[0] / ctx.viewport[1].max(1.0),
+                ],
+            ),
+            "g_TexelSize" => write_f32s(
+                &mut buf,
+                off,
+                &[
+                    1.0 / ctx.viewport[0].max(1.0),
+                    1.0 / ctx.viewport[1].max(1.0),
                 ],
             ),
             "g_PointerPosition" | "g_PointerPositionLast" => {

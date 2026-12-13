@@ -135,6 +135,8 @@ pub struct TranslatedShader {
     pub discovered_combos: BTreeMap<String, i64>,
     /// Assigned inter-stage `@location(N)` map for `varying`s (pass VS map into FS).
     pub varying_locations: BTreeMap<String, u32>,
+    /// Declared GLSL type for each `varying` (used to adapt VS `vec4` -> FS `vec2`/`vec3` mismatches).
+    pub varying_types: BTreeMap<String, String>,
     /// Assigned vertex input `@location(N)` map for `attribute`s (vertex stage only).
     pub attribute_locations: BTreeMap<String, u32>,
 }
@@ -188,6 +190,27 @@ pub fn translate_we_shader<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    translate_we_shader_with_vs_types(
+        source,
+        stage,
+        combos,
+        varying_locations,
+        None,
+        include_resolver,
+    )
+}
+
+fn translate_we_shader_with_vs_types<F>(
+    source: &str,
+    stage: WeShaderStage,
+    combos: &BTreeMap<String, i64>,
+    varying_locations: Option<&BTreeMap<String, u32>>,
+    vs_varying_types: Option<&BTreeMap<String, String>>,
+    include_resolver: F,
+) -> Result<TranslatedShader, ShaderTranslateError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     // 1. Expand `#include` directives recursively & collect `// [COMBO]` default macros.
     let mut visited = HashSet::new();
     let expanded = expand_includes(source, &include_resolver, &mut visited, 0)?;
@@ -219,6 +242,7 @@ where
         stage,
         bind_group,
         varying_locations,
+        vs_varying_types,
         &discovered_combos,
         combos,
     );
@@ -226,6 +250,7 @@ where
     let mut uniforms = rewritten.uniforms;
     let samplers = rewritten.samplers;
     let final_varyings = rewritten.varying_locations;
+    let final_varying_types = rewritten.varying_types;
     let attribute_locations = rewritten.attribute_locations;
 
     // 4. Parse GLSL 450 -> naga IR -> validate -> emit WGSL.
@@ -272,6 +297,7 @@ where
         samplers,
         discovered_combos,
         varying_locations: final_varyings,
+        varying_types: final_varying_types,
         attribute_locations,
     })
 }
@@ -303,11 +329,12 @@ where
         None,
         &include_resolver,
     )?;
-    let fs = translate_we_shader(
+    let fs = translate_we_shader_with_vs_types(
         frag_source,
         WeShaderStage::Fragment,
         &shared_combos,
         Some(&vs.varying_locations),
+        Some(&vs.varying_types),
         &include_resolver,
     )?;
     Ok((vs, fs))
@@ -776,9 +803,9 @@ const WE_GLSL_450_PRELUDE: &str = r#"#version 450
 vec4 mul(vec4 v, mat4 m) { return m * v; }
 vec4 mul(mat4 m, vec4 v) { return m * v; }
 vec3 mul(vec3 v, mat3 m) { return m * v; }
-vec3 mul(mat3 m, vec3 v) { return m * v; }
+vec3 mul(mat3 m, vec3 v) { return v * m; }
 vec2 mul(vec2 v, mat2 m) { return m * v; }
-vec2 mul(mat2 m, vec2 v) { return m * v; }
+vec2 mul(mat2 m, vec2 v) { return v * m; }
 vec3 mul(vec4 v, mat4x3 m) { return m * v; }
 vec4 mul(vec3 v, mat3x4 m) { return m * v; }
 mat4 mul(mat4 a, mat4 b) { return b * a; }
@@ -795,6 +822,14 @@ float min(float a, int b) { return min(a, float(b)); }
 float min(int a, float b) { return min(float(a), b); }
 vec3 min(int a, vec3 b) { return min(vec3(float(a)), b); }
 vec3 min(vec3 a, int b) { return min(a, vec3(float(b))); }
+vec2 mix(float a, vec2 b, float t) { return mix(vec2(a), b, t); }
+vec2 mix(vec2 a, float b, float t) { return mix(a, vec2(b), t); }
+vec3 mix(float a, vec3 b, float t) { return mix(vec3(a), b, t); }
+vec3 mix(vec3 a, float b, float t) { return mix(a, vec3(b), t); }
+vec3 mix(float a, vec3 b, vec3 t) { return mix(vec3(a), b, t); }
+vec3 mix(vec3 a, float b, vec3 t) { return mix(a, vec3(b), t); }
+vec4 mix(float a, vec4 b, float t) { return mix(vec4(a), b, t); }
+vec4 mix(vec4 a, float b, float t) { return mix(a, vec4(b), t); }
 "#;
 
 struct RewrittenGlsl {
@@ -802,6 +837,7 @@ struct RewrittenGlsl {
     uniforms: Vec<ReflectedUniform>,
     samplers: Vec<ReflectedSampler>,
     varying_locations: BTreeMap<String, u32>,
+    varying_types: BTreeMap<String, String>,
     attribute_locations: BTreeMap<String, u32>,
 }
 
@@ -810,6 +846,7 @@ fn rewrite_to_glsl_450(
     stage: WeShaderStage,
     bind_group: u32,
     varying_locations: Option<&BTreeMap<String, u32>>,
+    vs_varying_types: Option<&BTreeMap<String, String>>,
     discovered_combos: &BTreeMap<String, i64>,
     override_combos: &BTreeMap<String, i64>,
 ) -> RewrittenGlsl {
@@ -823,6 +860,7 @@ fn rewrite_to_glsl_450(
     if let Some(&max_loc) = local_varying_map.values().max() {
         next_varying_loc = max_loc + 1;
     }
+    let mut local_varying_types: BTreeMap<String, String> = BTreeMap::new();
     let mut attribute_locations: BTreeMap<String, u32> = BTreeMap::new();
 
     let mut sampler_decls = String::new();
@@ -944,6 +982,26 @@ fn rewrite_to_glsl_450(
                 WeShaderStage::Fragment => "in",
             };
             let suffix = arr.unwrap_or_default();
+            local_varying_types.insert(name.clone(), ty.clone());
+            // Adapt VS->FS vector-width mismatches (e.g. VS `varying vec4 v_TexCoord` with
+            // FS `varying vec2 v_TexCoord` in community Workshop shaders like `color_grading`).
+            if stage == WeShaderStage::Fragment
+                && suffix.is_empty()
+                && let Some(vs_ty) = vs_varying_types.and_then(|m| m.get(&name))
+                && vs_ty != &ty
+                && let Some(swizzle) = match (vs_ty.as_str(), ty.as_str()) {
+                    ("vec4", "vec2") | ("vec3", "vec2") => Some("xy"),
+                    ("vec4", "vec3") => Some("xyz"),
+                    ("vec4", "float") | ("vec3", "float") | ("vec2", "float") => Some("x"),
+                    _ => None,
+                }
+            {
+                let backing = format!("_we_var_{name}");
+                body_lines.push(format!(
+                    "layout(location = {loc}) {dir} {vs_ty} {backing};\n#define {name} ({backing}.{swizzle})"
+                ));
+                continue;
+            }
             body_lines.push(format!(
                 "layout(location = {loc}) {dir} {ty} {name}{suffix};"
             ));
@@ -994,8 +1052,10 @@ fn rewrite_to_glsl_450(
         .iter()
         .map(|s| (s.name.as_str(), s.is_cube))
         .collect();
-    let rewritten_body =
-        rewrite_reserved_identifiers(&rewrite_tex_sample_calls(&body, &sampler_kinds));
+    let rewritten_body = rewrite_hlsl_compat(
+        &rewrite_reserved_identifiers(&rewrite_tex_sample_calls(&body, &sampler_kinds)),
+        &final_combos,
+    );
     glsl.push_str(&rewritten_body);
 
     RewrittenGlsl {
@@ -1003,6 +1063,7 @@ fn rewrite_to_glsl_450(
         uniforms,
         samplers,
         varying_locations: local_varying_map,
+        varying_types: local_varying_types,
         attribute_locations,
     }
 }
@@ -1176,6 +1237,228 @@ fn parse_simple_decl(rest: &str) -> Option<(String, String, Option<String>)> {
     }
 }
 
+/// Rewrites common HLSL/GLSL-120 idioms used in community Workshop shaders into strict GLSL 450:
+/// 1. Parenthesized boolean comparisons multiplied/added with scalars: `(a < b) * 6.0` -> `float(a < b) * 6.0`.
+/// 2. Implicit `vec4 -> float` truncation on texture sample initializers:
+///    `float mask = texture(...);` -> `float mask = texture(...).r;`.
+/// 3. Implicit `vec4 -> vec3` overloads for user-defined single-argument `vec3 fn(vec3 x)` helpers
+///    (e.g. `HillACES(texSample2D(...) * str)`), emitting `vec3 fn(vec4 v) { return fn(v.rgb); }`.
+fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
+    let mut vec3_helpers: Vec<String> = Vec::new();
+    let mut existing_vec4_helpers: HashSet<String> = HashSet::new();
+    let mut out = String::with_capacity(src.len() + 256);
+
+    for raw_line in src.lines() {
+        let (code, comment) = match raw_line.find("//") {
+            Some(idx) => (&raw_line[..idx], &raw_line[idx..]),
+            None => (raw_line, ""),
+        };
+
+        // Detect `vec3 <fn>(vec3 <param>)` and existing `vec3 <fn>(vec4 <param>)` definitions.
+        let trimmed = code.trim();
+        if let Some(after_ret) = trimmed.strip_prefix("vec3 ")
+            && let Some(lparen) = after_ret.find('(')
+            && let Some(rparen) = after_ret[lparen + 1..].find(')')
+        {
+            let fn_name = after_ret[..lparen].trim();
+            let params = after_ret[lparen + 1..lparen + 1 + rparen].trim();
+            if !fn_name.is_empty()
+                && fn_name.bytes().all(is_ident_byte)
+                && !params.contains(',')
+                && (after_ret[lparen + 1 + rparen + 1..].contains('{') || !trimmed.ends_with(';'))
+            {
+                let first_ty = params
+                    .split_whitespace()
+                    .find(|tok| !matches!(*tok, "in" | "const" | "highp" | "mediump" | "lowp"));
+                if first_ty == Some("vec3") && !vec3_helpers.iter().any(|h| h == fn_name) {
+                    vec3_helpers.push(fn_name.to_string());
+                } else if first_ty == Some("vec4") {
+                    existing_vec4_helpers.insert(fn_name.to_string());
+                }
+            }
+        }
+
+        // Before `void main()`, inject `vec3 <fn>(vec4 v) { return <fn>(v.rgb); }` wrappers.
+        if trimmed.starts_with("void main") && !vec3_helpers.is_empty() {
+            for fn_name in vec3_helpers.drain(..) {
+                if !existing_vec4_helpers.contains(&fn_name) {
+                    out.push_str(&format!(
+                        "vec3 {fn_name}(vec4 _we_v4) {{ return {fn_name}(_we_v4.rgb); }}\n"
+                    ));
+                }
+            }
+        }
+
+        let mut line = rewrite_bool_arith_in_line(code);
+        line = rewrite_combo_ternary_in_line(&line, combos);
+        line = rewrite_float_texture_init(&line);
+        out.push_str(&line);
+        out.push_str(comment);
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Rewrites integer combo macros used directly as ternary conditions (`INVERT ? a : b` ->
+/// `((INVERT) != 0) ? a : b`), which HLSL/GLSL-120 allow but strict GLSL 450 rejects.
+fn rewrite_combo_ternary_in_line(code: &str, combos: &BTreeMap<String, i64>) -> String {
+    if combos.is_empty() || !code.contains('?') {
+        return code.to_string();
+    }
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &code[start..i];
+            let prev_is_dot = start > 0 && bytes[start - 1] == b'.';
+            if !prev_is_dot && combos.contains_key(ident) {
+                let mut after = i;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if bytes.get(after) == Some(&b'?') {
+                    out.push_str("((");
+                    out.push_str(ident);
+                    out.push_str(") != 0)");
+                    continue;
+                }
+            }
+            out.push_str(ident);
+        } else {
+            let ch = code[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Rewrites `float <ident> = texture(...);` (with no swizzle) -> `float <ident> = texture(...).r;`.
+fn rewrite_float_texture_init(code: &str) -> String {
+    let trimmed = code.trim();
+    if !trimmed.starts_with("float ") || !trimmed.ends_with(");") {
+        return code.to_string();
+    }
+    let Some(eq_idx) = code.find('=') else {
+        return code.to_string();
+    };
+    let rhs = code[eq_idx + 1..].trim();
+    if rhs.starts_with("texture(")
+        || rhs.starts_with("textureLod(")
+        || rhs.starts_with("textureGrad(")
+    {
+        // Verify the opening `(` of `texture(...)` matches the final `)` right before `;`.
+        if let Some(open_rel) = rhs.find('(') {
+            let mut depth = 0usize;
+            let mut closes_at_end = false;
+            for (idx, b) in rhs.bytes().enumerate().skip(open_rel) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            closes_at_end = idx + 2 == rhs.len() && rhs.ends_with(");");
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if closes_at_end && let Some(semi_idx) = code.rfind(';') {
+                let mut fixed = String::with_capacity(code.len() + 2);
+                fixed.push_str(&code[..semi_idx]);
+                fixed.push_str(".r");
+                fixed.push_str(&code[semi_idx..]);
+                return fixed;
+            }
+        }
+    }
+    code.to_string()
+}
+
+/// Rewrites HLSL parenthesized boolean arithmetic `(a < b) * x` -> `float(a < b) * x`.
+fn rewrite_bool_arith_in_line(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len() + 16);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            // Check token before `(`: must NOT be an identifier (`if(`, `float(`, `foo(`).
+            let mut prev = i;
+            while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                prev -= 1;
+            }
+            let prev_is_ident = prev > 0 && is_ident_byte(bytes[prev - 1]);
+            let prev_is_arith = prev > 0 && matches!(bytes[prev - 1], b'*' | b'/' | b'+' | b'-');
+
+            if !prev_is_ident {
+                // Find matching `)` and scan top-level operators inside `(...)`.
+                let mut depth = 0usize;
+                let mut close = None;
+                let mut has_cmp = false;
+                let mut has_disallowed = false;
+                let mut k = i + 1;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            if depth == 0 {
+                                close = Some(k);
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        b'<' | b'>' if depth == 0 => {
+                            has_cmp = true;
+                        }
+                        b'=' | b'!' if depth == 0 && bytes.get(k + 1) == Some(&b'=') => {
+                            has_cmp = true;
+                            k += 1;
+                        }
+                        b'?' | b',' | b';' if depth == 0 => {
+                            has_disallowed = true;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+
+                if let Some(close_idx) = close
+                    && has_cmp
+                    && !has_disallowed
+                {
+                    let mut after = close_idx + 1;
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    let next_ch = bytes.get(after).copied();
+                    let next_is_arith = matches!(next_ch, Some(b'*' | b'/' | b'+' | b'-'));
+                    let next_is_ternary = next_ch == Some(b'?');
+                    if (prev_is_arith || next_is_arith) && !next_is_ternary {
+                        out.push_str("float(");
+                        out.push_str(&code[i + 1..close_idx]);
+                        out.push(')');
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = code[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,6 +1541,43 @@ void main() {
             (inc == "helper.h").then(|| helper.to_string())
         })
         .expect("shader with sample keyword, pow(vec3, float), #include, and #require translates");
+        assert!(fs.wgsl.contains("@fragment"));
+    }
+
+    #[test]
+    fn translates_hlsl_workshop_idioms_bool_mul_mix_vec4_truncation() {
+        let frag = r#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+uniform float g_Strength;
+varying vec2 v_TexCoord;
+
+const mat3 ToneMat = mat3(
+    vec3(0.59719, 0.35458, 0.04823),
+    vec3(0.07600, 0.90834, 0.01566),
+    vec3(0.02840, 0.13383, 0.83777)
+);
+
+vec3 ToneMap(vec3 c) {
+    return saturate(mul(ToneMat, c));
+}
+
+void main() {
+    float mask = texSample2D(g_Texture1, v_TexCoord);
+    float depth = mask;
+    depth *= (depth < 0.6) * 6.0;
+    vec3 graded = mix(0.5, ToneMap(texSample2D(g_Texture0, v_TexCoord) * g_Strength), saturate(depth));
+    gl_FragColor = vec4(graded, 1.0);
+}
+"#;
+        let fs = translate_we_shader(
+            frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("Workshop HLSL idioms translate cleanly to valid WGSL");
         assert!(fs.wgsl.contains("@fragment"));
     }
 }
