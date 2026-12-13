@@ -64,7 +64,7 @@
     weInstalled: false,
     catalog: [],
     catalogSelectedId: null,
-    discoverSource: "free",
+    discoverSource: "workshop",
     updateInfo: null,
     updateDismissed: false,
 
@@ -576,8 +576,10 @@
 
     const subBtn = document.getElementById("ws-btn-subscribe");
     const browserBtn = document.getElementById("ws-btn-browser");
+    const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
     browserBtn.hidden = true;
+    if (dlBtn) dlBtn.hidden = true;
     if (item.installed) {
       subBtn.textContent = "Apply Wallpaper";
       hint.textContent = "Installed locally — customizable colors & controls are available in Installed.";
@@ -894,8 +896,10 @@
 
     const subBtn = document.getElementById("ws-btn-subscribe");
     const browserBtn = document.getElementById("ws-btn-browser");
+    const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
     browserBtn.hidden = false;
+    if (dlBtn) dlBtn.hidden = !state.weInstalled;
     if (item.installed) {
       subBtn.textContent = "Apply Installed Wallpaper";
       hint.textContent = "Already downloaded in your local Steam Workshop library.";
@@ -1567,6 +1571,12 @@
       const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
       if (item) post({ cmd: "openSteamWorkshopBrowser", id: item.id });
     });
+    const wsDlBtn = document.getElementById("ws-btn-steam-downloads");
+    if (wsDlBtn) {
+      wsDlBtn.addEventListener("click", () => {
+        post({ cmd: "openExternalUrl", url: "steam://open/downloads" });
+      });
+    }
 
     document.querySelectorAll("#discover-source-pivot .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => setDiscoverSource(btn.dataset.discoverSrc));

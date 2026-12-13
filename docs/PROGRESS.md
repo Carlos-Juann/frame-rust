@@ -1,9 +1,13 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: `v1.0.1` Hotfix Release (Refractive Raindrop Particles, Portrait Aspect-Ratio Fix, `padding` Vec2 Parsing, Stable Preview Keys, Smooth Web Wallpapers & Steam Subscription Detection)** — Complete!
+- **Milestone: `v1.0.2` Polish (Interactive WiX Setup Wizard MSI, Steam Workshop Default Discover Tab, Graphify Knowledge Graph)** — Complete!
 
 ## Completed
+- **`v1.0.2` Installer & Discover UX**:
+  - Upgraded `installer/frame-rust.wxs` with full native Windows Installer Setup Wizard (`WixToolset.UI.wixext` `WixUI_InstallDir` + MIT/Apache `installer/license.rtf` + `WixToolset.Util.wixext` Finish dialog `[x] Launch frame-rust` checkbox) across both local `scripts/build-release.ps1` and GitHub Actions `.github/workflows/release.yml`.
+  - Made **Steam Workshop** the default active tab when opening **Discover** (keeping **Free Catalog** as secondary toggle) and added a 1-click **Downloads** (`steam://open/downloads`) button in the Workshop inspector.
+  - Set up local **Graphify** knowledge graph (`graphify-out/`, gitignored) with `post-commit`/`post-checkout` auto-rebuild hooks (`2258 nodes, 5412 edges, 84 communities`).
 - **`v1.0.1` Real-World Bug Fixes**:
   - **Refractive Glass Particles (`REFRACT: 1`) & `cloudmotion` Narrowing**: Added native `PARTICLE_REFRACT_WGSL` background refraction sampling (`refract_bg_rt` snapshot + WE normal-map `.ag`/`.rg` + `.r` mask decoding + `refract_amount`/`overbright`) in `crates/render/src/{particles,scene_renderer}.rs`, and HLSL `vec2 = vec4` narrowing varying rewrite in `crates/render/src/we_shader.rs`. Fixes matte white raindrop balls on refractive glass scenes (`3540781237`: `13/13` shaders, `fallback=0`, `5/13` effects, `0` skipped).
   - **Portrait & Mixed-Monitor `scene_rt` Aspect Fix**: Computed `view_aspect` from the final output viewport (`viewport_width / viewport_height`) rather than `scene_rt`'s internal pixel dimensions, and passed target viewport dimensions in `load_offscreen_for_viewport` so portrait scenes (`1080x1920`) render with zero horizontal stretch on landscape monitors (`1920x1080`).

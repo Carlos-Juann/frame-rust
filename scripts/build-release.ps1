@@ -28,6 +28,8 @@ if (Test-Path $msiOut) { Remove-Item -Force $msiOut }
 if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
 
 wix build "installer\frame-rust.wxs" `
+    -ext WixToolset.UI.wixext `
+    -ext WixToolset.Util.wixext `
     -d Version="$ver" `
     -d StageDir="$stage" `
     -d IconPath="crates\ui\assets\app.ico" `

@@ -28,3 +28,6 @@ desktop.ini
 # Local environment / overrides
 .env
 .env.local
+
+# Local Graphify knowledge graph artifacts
+/graphify-out/

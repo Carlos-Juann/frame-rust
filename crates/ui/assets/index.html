@@ -284,11 +284,11 @@
         <section class="library-pane">
           <div class="command-bar">
             <div class="win-pivot" id="discover-source-pivot">
-              <button class="win-seg is-active" data-discover-src="free" title="100% free open-source live wallpapers — instant 1-click install, no Steam required">Free Catalog</button>
-              <button class="win-seg" data-discover-src="workshop" title="Browse Wallpaper Engine Steam Workshop (requires Wallpaper Engine on Steam)">Steam Workshop</button>
+              <button class="win-seg is-active" data-discover-src="workshop" title="Browse Wallpaper Engine Steam Workshop (requires Wallpaper Engine on Steam)">Steam Workshop</button>
+              <button class="win-seg" data-discover-src="free" title="100% free open-source live wallpapers — instant 1-click install, no Steam required">Free Catalog</button>
             </div>
 
-            <div class="we-search" id="ws-search-wrap" hidden>
+            <div class="we-search" id="ws-search-wrap">
               <input type="text" id="ws-search-input" placeholder="Search Steam Workshop…" autocomplete="off" spellcheck="false" />
               <button class="search-clear" id="ws-search-clear" title="Clear" hidden>&times;</button>
               <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -296,9 +296,9 @@
               </svg>
             </div>
 
-            <button class="win-btn-accent" id="ws-btn-search" hidden>Search</button>
+            <button class="win-btn-accent" id="ws-btn-search">Search</button>
 
-            <button class="filter-toggle-btn is-open" id="btn-ws-filters" title="Toggle Workshop Filter Results sidebar" hidden>
+            <button class="filter-toggle-btn is-open" id="btn-ws-filters" title="Toggle Workshop Filter Results sidebar">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M2 4H14M4 8H12M6 12H10" stroke-linecap="round"/>
               </svg>
@@ -307,16 +307,16 @@
 
             <div class="toolbar-spacer"></div>
 
-            <span class="discover-free-note" id="discover-free-note">MIT Open Catalog · Instant 1-Click Install</span>
+            <span class="discover-free-note" id="discover-free-note" hidden>MIT Open Catalog · Instant 1-Click Install</span>
 
-            <select class="win-select" id="ws-sort" aria-label="Workshop Sort" hidden>
+            <select class="win-select" id="ws-sort" aria-label="Workshop Sort">
               <option value="trend">Trending (7 Days)</option>
               <option value="toprated">Top Rated</option>
               <option value="totaluniquesubscribers">Most Subscribed</option>
               <option value="mostrecent">Most Recent</option>
             </select>
 
-            <div class="pager" id="ws-pager" hidden>
+            <div class="pager" id="ws-pager">
               <button class="win-btn btn-sm" id="ws-prev" disabled>Prev</button>
               <span class="pager-label" id="ws-page-label">Page 1</span>
               <button class="win-btn btn-sm" id="ws-next" disabled>Next</button>
@@ -400,8 +400,9 @@
 
             <div class="insp-card">
               <div class="action-buttons">
-                <button class="win-btn-accent" id="ws-btn-subscribe">Install &amp; Apply</button>
-                <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser" hidden>Browser</button>
+                <button class="win-btn-accent" id="ws-btn-subscribe">Subscribe in Steam</button>
+                <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser">Browser</button>
+                <button class="win-btn" id="ws-btn-steam-downloads" title="Open Steam Downloads queue if Steam paused Workshop downloads">Downloads</button>
               </div>
               <p class="ws-hint" id="ws-insp-hint">
                 Installs instantly into your local library with zero external account required.
