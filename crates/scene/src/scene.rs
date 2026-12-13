@@ -338,6 +338,9 @@ pub struct SceneGeneral {
     /// Perspective field of view.
     #[serde(default)]
     pub fov: Option<f32>,
+    /// Perspective field of view override for perspective layers/particles in orthogonal scenes.
+    #[serde(default)]
+    pub perspectiveoverridefov: Option<f32>,
     /// Near clip plane.
     #[serde(default)]
     pub nearz: Option<f32>,

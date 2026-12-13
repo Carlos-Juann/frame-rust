@@ -232,7 +232,11 @@ enum EmitterKind {
 #[derive(Debug, Clone, Copy)]
 enum RendererKind {
     Sprite,
-    SpriteTrail { length: f32, max_length: f32 },
+    SpriteTrail {
+        length: f32,
+        min_length: f32,
+        max_length: f32,
+    },
 }
 
 struct ParticleSimState {
@@ -315,6 +319,7 @@ impl ParticleLayer {
         instance_override: Option<&Value>,
         user_props: &BTreeMap<String, Value>,
         ortho_height: f32,
+        perspective_fov_deg: f32,
         target_format: wgpu::TextureFormat,
         fallback_white: &Arc<GpuTexture>,
         seed: u64,
@@ -364,8 +369,10 @@ impl ParticleLayer {
             (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
         });
         let perspective = (def.flags.unwrap_or(0) & 4) != 0;
-        // Standard WE perspective camera distance for default 50-degree vertical FOV: `h / (2 * tan(25°))`.
-        let camera_z = (ortho_height.max(64.0) / (2.0 * (25.0f32.to_radians()).tan())).max(500.0);
+        // Perspective camera distance from the scene's `perspectiveoverridefov` (or `fov`, default 50°):
+        // `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
+        let half_fov_rad = (perspective_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians();
+        let camera_z = (ortho_height.max(64.0) / (2.0 * half_fov_rad.tan())).max(120.0);
 
         let default_uv_rect = [0.0, 0.0, texture.uv_scale[0], texture.uv_scale[1]];
 
@@ -643,29 +650,44 @@ impl ParticleLayer {
                     let (s, c) = p.rot_z.sin_cos();
                     (s, c, half_size, half_size * self.tex_aspect)
                 }
-                RendererKind::SpriteTrail { length, max_length } => {
+                RendererKind::SpriteTrail {
+                    length,
+                    min_length,
+                    max_length,
+                } => {
                     let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
                     let (dx, dy) = if raw_speed > 1e-3 {
                         (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
                     } else {
                         (0.0, 1.0)
                     };
-                    // WE `spritetrail` scales streak length by raw particle speed (`length(velocity) * length`),
-                    // with slightly fuller ribbon width (`0.65 * size`) so perspective raindrops stay crisp.
-                    let trail_w = p.size * 0.65;
-                    let up_scale = (raw_speed * length).clamp(1.0, max_length.max(1.0));
+                    // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
+                    // quad width = `size`, trail length = `size * clamp(length(vel) * length, min_length, max_length) * tex_aspect`.
+                    let trail_w = p.size;
+                    let up_scale = (raw_speed * length)
+                        .min(max_length)
+                        .max(min_length.max(1.0));
                     (dx, dy, trail_w, trail_w * up_scale * self.tex_aspect)
                 }
             };
 
+            let mut inst_alpha = p.alpha;
             let (px, py, pz) = if self.perspective {
-                // Perspective projection matching WE's 50-degree vertical FOV (`camera_z = ortho_h / (2 * tan(25°))`).
-                // Allow close-up foreground drops (`z` up to `~0.68 * camera_z`) to scale up to `~3.1x`
-                // in both size and apparent fall speed, matching WE `rainperspective`.
-                let z_clamped = p.pos[2].clamp(-self.camera_z * 0.75, self.camera_z * 0.68);
-                let persp = (self.camera_z / (self.camera_z - z_clamped)).clamp(0.45, 3.1);
+                // True perspective projection using `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
+                // Cull particles behind the camera near plane and apply a smooth near-plane fade
+                // instead of clamping behind-camera Z onto a flat plane.
+                let depth = self.camera_z - p.pos[2];
+                let near_clip = (self.camera_z * 0.08).max(24.0);
+                if depth <= near_clip {
+                    continue;
+                }
+                let near_fade_end = near_clip * 2.75;
+                let near_fade =
+                    ((depth - near_clip) / (near_fade_end - near_clip).max(1.0)).clamp(0.0, 1.0);
+                let persp = (self.camera_z / depth).clamp(0.25, 10.0);
                 width *= persp;
                 height *= persp;
+                inst_alpha *= near_fade;
                 (p.pos[0] * persp, p.pos[1] * persp, 0.0)
             } else {
                 (p.pos[0], p.pos[1], p.pos[2])
@@ -686,7 +708,7 @@ impl ParticleLayer {
             scratch_instances.push(ParticleInstance {
                 pos_rot: [px, py, pz, 0.0],
                 axis_size: [dir_x, dir_y, width, height],
-                color_rgba: [p.color[0], p.color[1], p.color[2], p.alpha],
+                color_rgba: [p.color[0], p.color[1], p.color[2], inst_alpha],
                 uv_rect,
             });
         }
@@ -881,7 +903,13 @@ impl ParticleLayer {
                 let u = rng.range(-1.0, 1.0);
                 let sin_phi = (1.0 - u * u).max(0.0).sqrt();
                 let dir = [sin_phi * theta.cos(), sin_phi * theta.sin(), u];
-                let r_frac = rng.f01().sqrt();
+                // Uniform 3D spherical volume sampling (`cbrt`) when Z spread is active;
+                // uniform 2D disc sampling (`sqrt`) for flat XY emitters.
+                let r_frac = if directions[2].abs() > 1e-4 && dist_max[2].abs() > 1e-4 {
+                    rng.f01().cbrt()
+                } else {
+                    rng.f01().sqrt()
+                };
                 [
                     origin[0]
                         + dir[0]
@@ -1037,8 +1065,13 @@ fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
     for r in entries {
         if r.name.eq_ignore_ascii_case("spritetrail") {
             let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
+            let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
             let max_length = r.get_f32("maxlength").unwrap_or(100.0).max(1.0);
-            return RendererKind::SpriteTrail { length, max_length };
+            return RendererKind::SpriteTrail {
+                length,
+                min_length,
+                max_length,
+            };
         }
     }
     RendererKind::Sprite

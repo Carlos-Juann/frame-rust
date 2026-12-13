@@ -993,6 +993,12 @@ impl SceneRenderer {
                     .and_then(|d| dynamic_to_f32(d, &user_props))
                     .unwrap_or(1.0);
                 let seed = obj.id.unwrap_or(idx as u64 + 1);
+                let perspective_fov_deg = doc
+                    .general
+                    .perspectiveoverridefov
+                    .or(doc.general.fov)
+                    .unwrap_or(50.0)
+                    .clamp(10.0, 160.0);
                 if let Some((pl, used_bc)) = ParticleLayer::load(
                     gpu,
                     assets,
@@ -1009,6 +1015,7 @@ impl SceneRenderer {
                     obj.instanceoverride.as_ref(),
                     &user_props,
                     ortho_h as f32,
+                    perspective_fov_deg,
                     scene_draw_format,
                     &fallback_white,
                     seed,
