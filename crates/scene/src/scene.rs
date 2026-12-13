@@ -578,6 +578,9 @@ pub struct SceneObject {
     /// Light intensity.
     #[serde(default)]
     pub intensity: Option<DynamicValue>,
+    /// Whether this light or 3D model casts real-time shadows.
+    #[serde(default)]
+    pub castshadow: Option<bool>,
     /// Text font path (e.g. `"fonts/8bitOperatorPlus8-Regular.ttf"`).
     #[serde(default)]
     pub font: Option<String>,

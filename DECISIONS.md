@@ -235,5 +235,18 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
      - Added byte-exact UBO dirty-skip (`upload_ubo_if_changed`) per `CompiledPass` to eliminate redundant DX12/Vulkan staging uploads on static layers/meshes without risk of stale state.
      - Called `trim_process_working_set()` immediately after destroying `UiSession` on close-to-tray so freed UI pages return to Windows immediately.
 
+### ADR-021 — Road to 95%+ Parity (Dynamic `createLayer`, Media Foundation MP4 `.tex`, 3D Shadow Maps, Auto-Start & PE Icon)
+- **Date**: 2026-12-13
+- **Status**: Accepted
+- **Decision**:
+  1. **Embedded MP4 `.tex` Video Textures via Windows Media Foundation (`crates/render/src/video_tex.rs`)**:
+     - Chose OS-native Windows Media Foundation (`SHCreateMemStream` -> `MFCreateMFByteStreamOnStream` -> `IMFSourceReader` with `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` -> `MFVideoFormat_RGB32`) over bundling FFmpeg or requiring `libmpv-2.dll` for scene textures. Zero extra binary size, zero external DLLs, hardware-accelerated H.264/HEVC decoding on Windows 10/11, RAII `MFStartup`/`MFShutdown` lifecycle, seamless `SetCurrentPosition(0)` looping.
+  2. **On-Demand Real-Time 3D Shadow Maps (`ShadowMapPass`, `FRAME_SHADOW_MAP`)**:
+     - Allocated strictly when a scene contains both `Model3D` meshes and at least one `castshadow: true` light (`0` extra VRAM on 2D and unshadowed 3D scenes). Renders up to 64 shadow-casting submeshes in a single `RenderPass` using a `256`-byte dynamic-offset UBO into a `1024×1024` `Rgba16Float` + `Depth32Float` shadow target, sampled with 9-tap PCF + slope/normal bias in `CLEAN_ROOM_LIGHTING_V1_GLSL` (`g_Texture7` + `g_ShadowMatrix`).
+  3. **Dynamic Runtime `thisScene.createLayer` / `destroyLayer` / `sortLayer` & Sound Triggers (`layer.play()`)**:
+     - Pre-compiles `engine.registerAsset(...)` model and particle templates during scene load so `.pkg` bytes are still dropped immediately; runtime `createLayer` spawns lightweight per-instance UBOs or fresh `ParticleLayer` bursts in exact `sortLayer` z-order.
+  4. **Embedded Windows `.ico` (`winresource v0.1.34`, MIT) & Single-EXE Release Layout**:
+     - Added build-time-only `winresource v0.1.34` in `crates/ui/build.rs` to embed multi-size `app.ico` and PE metadata into `frame-ui.exe`, and updated `resolve_worker_executable()` to search `bin/frame-tools.exe` first so portable releases expose a single top-level `frame-rust.exe`.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - None currently open (`PD-001` through `PD-006` are all resolved).

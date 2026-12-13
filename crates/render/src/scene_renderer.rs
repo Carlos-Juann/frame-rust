@@ -34,6 +34,7 @@ use crate::particles::ParticleLayer;
 use crate::puppet::PuppetRig;
 use crate::text::TextQuadRenderer;
 use crate::texture::GpuTexture;
+use crate::video_tex::VideoTexturePlayer;
 use crate::we_shader::{
     ReflectedUniform, TranslatedShader, extract_sampler_annotations, translate_we_shader_pair,
 };
@@ -201,6 +202,39 @@ fn fs_blur_v_add(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(acc * params.tint.rgb * params.strength, 0.0);
 }
 "#;
+
+/// Minimal depth-recording shader for on-demand 3D shadow maps (`1024×1024` `Rgba16Float`).
+const SHADOW_DEPTH_WGSL: &str = r#"
+struct ShadowUniforms {
+    mvp: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_shadow: ShadowUniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip_pos = u_shadow.mvp * vec4<f32>(in.pos, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.clip_pos.z, 0.0, 0.0, 1.0);
+}
+"#;
+
+const SHADOW_MAP_DIM: u32 = 1024;
+const SHADOW_MAX_DRAWS: usize = 64;
+const SHADOW_UBO_STRIDE: u64 = 256;
 
 /// Fullscreen blit shader used only when composition layers require a `scene_rt` -> `target_view` copy.
 const SCENE_BLIT_WGSL: &str = r#"
@@ -569,9 +603,11 @@ enum SceneCameraMode {
 #[derive(Debug, Clone, Copy)]
 struct SceneLight {
     position: [f32; 3],
+    angles: [f32; 3],
     color: [f32; 3],
     intensity: f32,
     radius: f32,
+    cast_shadow: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -942,6 +978,7 @@ struct PreparedModel3D {
     brightness: f32,
     alpha: Cell<f32>,
     reflected: bool,
+    cast_shadow: bool,
     puppet_rig: Option<PuppetRig>,
     scripts: LayerScripts,
     submeshes: Vec<PreparedModelSubmesh>,
@@ -951,6 +988,14 @@ struct DepthTarget {
     size: (u32, u32),
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+struct ShadowMapPass {
+    depth_tex: Arc<GpuTexture>,
+    depth_attach: DepthTarget,
+    pipeline: wgpu::RenderPipeline,
+    ubo: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 struct DynamicImageTemplate {
@@ -1041,6 +1086,8 @@ pub struct SceneRenderer {
     has_depth: bool,
     depth_target: RefCell<Option<DepthTarget>>,
     reflection_target: Option<(Arc<GpuTexture>, DepthTarget)>,
+    shadow_map: Option<ShadowMapPass>,
+    video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
@@ -1383,6 +1430,17 @@ impl SceneRenderer {
             None
         };
 
+        let shadow_map = if has_depth
+            && doc
+                .objects
+                .iter()
+                .any(|o| o.kind() == SceneObjectKind::Light && o.castshadow == Some(true))
+        {
+            Some(create_shadow_map_pass(gpu))
+        } else {
+            None
+        };
+
         let has_dynamic_layer_scripts = scene_has_dynamic_layer_scripts(&doc);
 
         // Identify the last visible drawable object index so a trailing fullscreen compose layer
@@ -1622,6 +1680,13 @@ impl SceneRenderer {
                     });
                     gpu.queue().write_buffer(&ib, 0, &ib_bytes);
 
+                    if let Some(ref sm) = shadow_map {
+                        while sub_textures.len() <= 7 {
+                            sub_textures.push(Arc::clone(&fallback_white));
+                        }
+                        sub_textures[7] = Arc::clone(&sm.depth_tex);
+                    }
+
                     match compile_model3d_submesh_pass(
                         gpu,
                         assets,
@@ -1636,6 +1701,7 @@ impl SceneRenderer {
                         scene_draw_format,
                         has_depth,
                         fog_distance_enabled,
+                        shadow_map.is_some(),
                         if sub.is_skinned() { rig.as_ref() } else { None },
                         &fallback_white,
                         &mut stats,
@@ -1700,6 +1766,7 @@ impl SceneRenderer {
                     brightness,
                     alpha: Cell::new(alpha),
                     reflected: obj.reflected == Some(true),
+                    cast_shadow: obj.castshadow.unwrap_or(true),
                     puppet_rig: rig,
                     scripts,
                     submeshes,
@@ -1961,13 +2028,30 @@ impl SceneRenderer {
                     .and_then(|d| dynamic_to_f32(d, &user_props))
                     .unwrap_or(500.0)
                     .max(1.0);
+                let angles = obj
+                    .angles
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let cast_shadow = obj.castshadow == Some(true);
                 if lights.len() < 4 {
                     lights.push(SceneLight {
                         position,
+                        angles,
                         color,
                         intensity,
                         radius,
+                        cast_shadow,
                     });
+                } else if cast_shadow && !lights[0].cast_shadow {
+                    lights[0] = SceneLight {
+                        position,
+                        angles,
+                        color,
+                        intensity,
+                        radius,
+                        cast_shadow,
+                    };
                 }
                 stats.lights_loaded += 1;
                 continue;
@@ -2590,6 +2674,13 @@ impl SceneRenderer {
             })));
         }
 
+        // Ensure primary shadow-casting light occupies slot `0` so `PerformLighting_V1` matches `g_ShadowMatrix`.
+        if let Some(pos) = lights.iter().position(|l| l.cast_shadow)
+            && pos > 0
+        {
+            lights.swap(0, pos);
+        }
+
         // Pre-compile any dynamic assets referenced by `engine.registerAsset('...')` so
         // `thisScene.createLayer(...)` spawns coins/sprites/particles at runtime with zero disk I/O
         // and without retaining `.pkg` archive bytes in RAM.
@@ -2724,6 +2815,8 @@ impl SceneRenderer {
             has_depth,
             depth_target: RefCell::new(None),
             reflection_target,
+            shadow_map,
+            video_textures: stats.video_textures,
             ndc_quad_vb,
             scene_rt,
             scene_blit,
@@ -3078,6 +3171,10 @@ impl SceneRenderer {
         time_sec: f32,
         cursor_norm: Option<(f32, f32)>,
     ) {
+        for (tex, player) in &self.video_textures {
+            player.advance_and_upload(gpu.queue(), &tex.texture, time_sec);
+        }
+
         let (scene_view, scene_w, scene_h) = if let Some(rt) = &self.scene_rt {
             (&rt.view, rt.texture_size.0, rt.texture_size.1)
         } else {
@@ -3153,6 +3250,110 @@ impl SceneRenderer {
             }
         };
 
+        // On-demand 3D shadow map pass (allocated ONLY when `Model3D` + a `castshadow: true` light exist).
+        let mut shadow_matrix = Mat4::identity();
+        if let Some(ref sm) = self.shadow_map
+            && let Some(light0) = self.lights.first().filter(|l| l.cast_shadow)
+        {
+            let focus = persp_cam_frame.map_or([0.0, 0.0, 0.0], |(_, _, c, _)| c);
+            let light_eye = light0.position;
+            let (s_eye, s_center, s_up) = if light0.angles.iter().any(|a| a.abs() > 1e-4) {
+                camera_object_look_at(light_eye, light0.angles)
+            } else {
+                let to_focus = [
+                    focus[0] - light_eye[0],
+                    focus[1] - light_eye[1],
+                    focus[2] - light_eye[2],
+                ];
+                let up = if to_focus[0].abs() + to_focus[2].abs() < 1e-3 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                (light_eye, focus, up)
+            };
+            let far_z = (light0.radius * 2.5).clamp(25.0, 5000.0);
+            let near_z = (far_z * 0.002).clamp(0.05, 2.0);
+            let s_proj = Mat4::perspective_wgpu_rh(90.0_f32.to_radians(), 1.0, near_z, far_z);
+            let s_view = Mat4::look_at_rh(s_eye, s_center, s_up);
+            shadow_matrix = Mat4::mul(s_proj, s_view);
+
+            let mut shadow_draws: Vec<(&PreparedModelSubmesh, u32)> = Vec::new();
+            for node in &self.nodes {
+                let SceneNode::Model3D(m3d) = node else {
+                    continue;
+                };
+                if !m3d.cast_shadow || !m3d.visible.get() || m3d.alpha.get() <= 1e-4 {
+                    continue;
+                }
+                let o = m3d.origin.get();
+                let a = m3d.angles.get();
+                let s = m3d.scale.get();
+                let local = Mat4::mul(
+                    Mat4::translate(o[0], o[1], o[2]),
+                    Mat4::mul(
+                        Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
+                        Mat4::scale(s[0], s[1], s[2]),
+                    ),
+                );
+                let model = Mat4::mul(m3d.parent_transform, local);
+                let mvp = Mat4::mul(shadow_matrix, model);
+                for sub in &m3d.submeshes {
+                    let slot = shadow_draws.len();
+                    if slot >= SHADOW_MAX_DRAWS {
+                        break;
+                    }
+                    let offset = (slot as u64) * SHADOW_UBO_STRIDE;
+                    gpu.queue().write_buffer(&sm.ubo, offset, mvp.as_bytes());
+                    shadow_draws.push((sub, offset as u32));
+                }
+            }
+
+            let mut s_enc = gpu
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("scene-shadow-map-encoder"),
+                });
+            {
+                let mut rp = s_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-shadow-map-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &sm.depth_tex.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &sm.depth_attach.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&sm.pipeline);
+                for (sub, dyn_off) in &shadow_draws {
+                    rp.set_bind_group(0, &sm.bind_group, &[*dyn_off]);
+                    rp.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                    rp.set_index_buffer(sub.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.draw_indexed(0..sub.index_count, 0, 0..1);
+                }
+            }
+            gpu.queue().submit(std::iter::once(s_enc.finish()));
+        }
+
         // On-demand planar Y=0 floor reflection pass (only for 3D scenes with `"reflected": true` meshes).
         if let Some((ref ref_rt, ref ref_depth)) = self.reflection_target
             && let Some((proj, act_eye, act_center, act_up)) = persp_cam_frame
@@ -3217,6 +3418,7 @@ impl SceneRenderer {
                         tex0_translation: [0.0, 0.0],
                         tex0_rotation: [1.0, 0.0, 0.0, 1.0],
                         lights: &self.lights,
+                        shadow_matrix,
                         bones_std140: None,
                         audio: &audio_snap_ref,
                     };
@@ -3566,6 +3768,7 @@ impl SceneRenderer {
                         tex0_translation: ss_trans,
                         tex0_rotation: ss_rot,
                         lights: &self.lights,
+                        shadow_matrix,
                         bones_std140: None,
                         audio: &audio_snap,
                     };
@@ -3756,6 +3959,7 @@ impl SceneRenderer {
                                 tex0_translation: [0.0, 0.0],
                                 tex0_rotation: [1.0, 0.0, 0.0, 1.0],
                                 lights: &self.lights,
+                                shadow_matrix,
                                 bones_std140: bones_slice,
                                 audio: &audio_snap,
                             };
@@ -4033,6 +4237,7 @@ impl SceneRenderer {
                             [1.0, 0.0, 0.0, 1.0]
                         },
                         lights: &self.lights,
+                        shadow_matrix,
                         bones_std140: bones_slice,
                         audio: &audio_snap,
                     };
@@ -4534,6 +4739,7 @@ struct LoadStats {
     sounds_loaded: usize,
     lights_loaded: usize,
     effects_skipped: Vec<String>,
+    video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
 }
 
 /// Returns `true` when any SceneScript in `doc` references cross-layer APIs (`getLayer` or
@@ -5839,6 +6045,7 @@ fn compile_model3d_submesh_pass(
     target_format: wgpu::TextureFormat,
     has_depth: bool,
     fog_distance_enabled: bool,
+    shadow_map_enabled: bool,
     rig: Option<&PuppetRig>,
     fallback_white: &Arc<GpuTexture>,
     stats: &mut LoadStats,
@@ -5854,6 +6061,9 @@ fn compile_model3d_submesh_pass(
     combos.insert("SOFTBLENDING".to_string(), 0);
     combos.insert("LIGHTS_SHADOW_MAPPING".to_string(), 0);
     combos.insert("LIGHTS_SHADOW_MAPPING_QUALITY".to_string(), 0);
+    if shadow_map_enabled {
+        combos.insert("FRAME_SHADOW_MAP".to_string(), 1);
+    }
     combos.insert("LIGHTS_COOKIE".to_string(), 0);
     combos.insert("MORPHING".to_string(), 0);
     combos.insert("BLENDMODE".to_string(), 0);
@@ -6298,6 +6508,165 @@ fn upload_ubo_if_changed(
     queue.write_buffer(ubo, 0, packed);
 }
 
+fn create_shadow_map_pass(gpu: &GpuContext) -> ShadowMapPass {
+    let device = gpu.device();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene-shadow-map-rt"),
+        size: wgpu::Extent3d {
+            width: SHADOW_MAP_DIM,
+            height: SHADOW_MAP_DIM,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("scene-shadow-map-sampler"),
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+    let depth_tex = Arc::new(GpuTexture {
+        texture,
+        view,
+        sampler,
+        texture_size: (SHADOW_MAP_DIM, SHADOW_MAP_DIM),
+        image_size: (SHADOW_MAP_DIM, SHADOW_MAP_DIM),
+        uv_scale: [1.0, 1.0],
+        is_bc_compressed: false,
+        format: wgpu::TextureFormat::Rgba16Float,
+        we_format_id: 0,
+    });
+
+    let d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene-shadow-map-depth"),
+        size: wgpu::Extent3d {
+            width: SHADOW_MAP_DIM,
+            height: SHADOW_MAP_DIM,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let d_view = d_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_attach = DepthTarget {
+        size: (SHADOW_MAP_DIM, SHADOW_MAP_DIM),
+        _texture: d_tex,
+        view: d_view,
+    };
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene-shadow-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: std::num::NonZeroU64::new(64),
+            },
+            count: None,
+        }],
+    });
+    let ubo = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scene-shadow-ubo"),
+        size: SHADOW_UBO_STRIDE * SHADOW_MAX_DRAWS as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene-shadow-bg"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &ubo,
+                offset: 0,
+                size: std::num::NonZeroU64::new(64),
+            }),
+        }],
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene-shadow-shader"),
+        source: wgpu::ShaderSource::Wgsl(SHADOW_DEPTH_WGSL.into()),
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene-shadow-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let vert_attrs = [wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    }];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene-shadow-rp"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vert_attrs,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    ShadowMapPass {
+        depth_tex,
+        depth_attach,
+        pipeline,
+        ubo,
+        bind_group,
+    }
+}
+
 fn create_scene_blit_pass(
     device: &wgpu::Device,
     scene_rt: &GpuTexture,
@@ -6614,11 +6983,41 @@ fn try_load_or_cache_texture(
         return Some(Arc::clone(cached));
     }
     let (resolved_path, bytes) = assets.read_texture_bytes(tex_ref)?;
-    match TexFile::from_bytes(&bytes)
-        .map_err(|e| RenderError::TextureUpload(e.to_string()))
-        .and_then(|tf| {
-            GpuTexture::from_tex_file_capped(gpu, &tf, &resolved_path, max_uncompressed_dim)
-        }) {
+    let tf = match TexFile::from_bytes(&bytes) {
+        Ok(tf) => tf,
+        Err(err) => {
+            tracing::warn!(texture = %tex_ref, error = %err, "failed to parse texture");
+            return None;
+        }
+    };
+    if let Some(mp4_bytes) = tf.video_mp4_bytes() {
+        match VideoTexturePlayer::from_mp4_bytes(mp4_bytes) {
+            Ok((player, first_rgba)) => {
+                let gpu_tex = GpuTexture::from_rgba_pixels(
+                    gpu,
+                    player.width(),
+                    player.height(),
+                    &first_rgba,
+                    tf.header.flags_raw,
+                    &resolved_path,
+                );
+                stats.uncompressed_textures += 1;
+                let arc = Arc::new(gpu_tex);
+                tex_cache.insert(tex_ref.to_string(), Arc::clone(&arc));
+                stats.video_textures.push((Arc::clone(&arc), player));
+                return Some(arc);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    texture = %tex_ref,
+                    error = %err,
+                    "failed to decode embedded MP4 .tex video stream"
+                );
+                return None;
+            }
+        }
+    }
+    match GpuTexture::from_tex_file_capped(gpu, &tf, &resolved_path, max_uncompressed_dim) {
         Ok(gpu_tex) => {
             if gpu_tex.is_bc_compressed {
                 stats.bc_textures += 1;
@@ -6727,6 +7126,7 @@ struct UniformEvalContext<'a> {
     tex0_translation: [f32; 2],
     tex0_rotation: [f32; 4],
     lights: &'a [SceneLight],
+    shadow_matrix: Mat4,
     bones_std140: Option<&'a [u8]>,
     audio: &'a AudioSpectrumSnapshot,
 }
@@ -6756,6 +7156,7 @@ fn pack_uniform_buffer_into(
             "g_ViewProjectionMatrix" | "g_AltViewProjectionMatrix" => {
                 write_bytes(buf, off, ctx.vp.as_bytes())
             }
+            "g_ShadowMatrix" => write_bytes(buf, off, ctx.shadow_matrix.as_bytes()),
             "g_EyePosition" => write_f32s(buf, off, &ctx.eye_position),
             "g_LightAmbientColor" => write_f32s(buf, off, &ctx.ambient_color),
             "g_LightSkylightColor" => write_f32s(buf, off, &ctx.skylight_color),
@@ -8488,5 +8889,52 @@ void main() {
         assert_eq!(p1, 1);
         assert!((t1[0] - 0.5).abs() < 1e-5 && (t1[1] - 0.5).abs() < 1e-5);
         assert!((r1[0] - 0.5).abs() < 1e-5 && (r1[3] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shadow_map_pass_and_lighting_v1_shadow_shader_compile_cleanly() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
+        let sm = create_shadow_map_pass(&gpu);
+        assert_eq!(sm.depth_tex.texture_size, (SHADOW_MAP_DIM, SHADOW_MAP_DIM));
+
+        let vert = r#"
+uniform mat4 g_ModelMatrix;
+uniform mat4 g_ViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+varying vec3 v_WorldPos;
+varying vec3 v_Normal;
+void main() {
+    vec4 wp = mul(vec4(a_Position, 1.0), g_ModelMatrix);
+    v_WorldPos = wp.xyz;
+    v_Normal = a_Normal;
+    gl_Position = mul(wp, g_ViewProjectionMatrix);
+}
+"#;
+        let frag = r#"
+#require LightingV1
+uniform vec3 g_EyePosition;
+varying vec3 v_WorldPos;
+varying vec3 v_Normal;
+void main() {
+    vec3 lit = PerformLighting_V1(v_WorldPos, vec3(1.0), v_Normal, g_EyePosition - v_WorldPos, vec3(1.0), vec3(0.04), 0.5, 0.0);
+    gl_FragColor = vec4(lit, 1.0);
+}
+"#;
+        let mut combos = BTreeMap::new();
+        combos.insert("LIGHTING".to_string(), 1);
+        combos.insert("FRAME_SHADOW_MAP".to_string(), 1);
+        let (_vs, fs) = translate_we_shader_pair(vert, frag, &combos, |_| None)
+            .expect("shadow shader compiles");
+        assert!(
+            fs.uniforms.iter().any(|u| u.name == "g_ShadowMatrix"),
+            "g_ShadowMatrix uniform should be reflected"
+        );
+        assert!(
+            fs.samplers.iter().any(|s| s.name == "g_Texture7"),
+            "g_Texture7 shadow atlas sampler should be reflected"
+        );
     }
 }

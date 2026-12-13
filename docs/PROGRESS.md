@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Road to 95%+ Parity (Step 1: Dynamic `createLayer`/`destroyLayer`, Script Sound `.play()`, Windows Auto-Start & Embedded EXE Icon)** — Complete (`96/96` CI tests, `0` warnings)!
+- **Milestone: Road to 95%+ Parity (Steps 1 & 2 Complete: Dynamic `createLayer`, Sound `.play()`, Auto-Start, EXE Icon, Text Auto-Expand, Media Foundation MP4 `.tex` & 3D Shadow Maps)** — Complete (`100/100` CI tests, `0` warnings)!
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -76,6 +76,10 @@
   - **Script Sound Triggers (`layer.play()`) & `startsilent`**: Added `SceneObject::startsilent` so trigger-only sound layers (`jump`, `coin`) stay silent at load and fire one-shot `rodio` playback on `thisScene.getLayer(name).play()`.
   - **Windows Auto-Start (`crates/ui/src/autostart.rs`)**: Safe Win32 RAII `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` toggle (**Start with Windows (minimized to tray)**) in Settings.
   - **Embedded Windows `.ico` & Single-Top-Level Release Layout**: Generated multi-size `crates/ui/assets/app.ico` (16–256px) and embedded it + PE product metadata into `frame-ui.exe` via `winresource`; updated `resolve_worker_executable()` and `.github/workflows/release.yml` so future releases present one clean top-level `frame-rust.exe` with `bin\frame-tools.exe` tucked underneath.
+- **Phase 9 (Road to 95%+ Parity — Step 2)**:
+  - **General Dynamic Text Auto-Expansion (`crates/render/src/text.rs`)**: When `limitwidth: false` and a SceneScript writes a wider string than the editor placeholder `size` (e.g. `dino_run` `label_top` `"00000"` -> `"HI 00000"`, or long SMTC song titles), `TextQuadRenderer` measures unwrapped glyph bounds and dynamically resizes its texture/quad around `align_h`/`align_v` instead of spuriously wrapping/clipping (`tests/output/dino_text_fix.png` visually verified).
+  - **Embedded MP4 `.tex` Video Textures (`crates/pkg/src/tex.rs`, `crates/render/src/video_tex.rs`)**: Added `TexFile::video_mp4_bytes()` and OS-native Windows Media Foundation (`IMFSourceReader` + in-memory `SHCreateMemStream` + BGRX->RGBA + seamless EOF looping) decoding directly into `GpuTexture` (`0` extra DLLs, `0` temp files).
+  - **On-Demand Real-Time 3D Shadow Maps (`ShadowMapPass`, `FRAME_SHADOW_MAP`)**: Added `SceneObject::castshadow`, single-pass dynamic-offset `1024×1024` `Rgba16Float`+`Depth32Float` shadow map rendering for primary shadow-casting 3D lights, and 9-tap PCF soft shadow sampling in `CLEAN_ROOM_LIGHTING_V1_GLSL` (`g_ShadowMatrix` + `g_Texture7`). Zero VRAM overhead when no shadow-casting lights are active.
 
 ## Next Up
 1. Owner live desktop verification of all 6 fixed wallpapers, per-wallpaper Properties audio mute/volume, cropped `F` tray icon + left-click matte-dark menu, and GitHub push.
@@ -83,5 +87,5 @@
 
 ## Known Bugs & Open Risks
 - **Still deferred (explicitly reported, never silent)**:
-  - **Real-time 3D shadow atlas (`LIGHTS_SHADOW_MAPPING`) & SSAO (`SCENESSAO`)**: 3D `.mdl` scenes render with full `Depth32Float` occlusion, direct PBR 4-light shading (`PerformLighting_V1`), normal maps, emissive maps, and distance fog; shadow-map projection (`g_Texture6`) and screen-space AO remain disabled (`0`).
+  - **Screen-space ambient occlusion (`SCENESSAO`) & multi-light shadow atlases**: Primary shadow-casting light uses real-time `1024×1024` 9-tap PCF shadow maps (`FRAME_SHADOW_MAP`); multi-light shadow atlases and `SCENESSAO` remain disabled (`0`).
   - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred (eye blinking on `3085606089` already animates via `Blink Puppet` skeletal rig).

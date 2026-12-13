@@ -11,6 +11,7 @@ pub mod puppet;
 pub mod scene_renderer;
 pub mod text;
 pub mod texture;
+pub mod video_tex;
 pub mod we_shader;
 
 pub use animated_color::{AnimatedColorPipeline, MonitorSurface, MonitorUniformBinding};

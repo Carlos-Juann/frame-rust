@@ -710,6 +710,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "wgpu",
+ "windows 0.101.0",
 ]
 
 [[package]]

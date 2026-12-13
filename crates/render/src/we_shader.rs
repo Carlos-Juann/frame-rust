@@ -547,6 +547,31 @@ fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> 
 const CLEAN_ROOM_LIGHTING_V1_GLSL: &str = r#"
 uniform vec3 g_LightsPosition[4];
 uniform vec4 g_LightsColorPremultiplied[4];
+#if FRAME_SHADOW_MAP
+uniform mat4 g_ShadowMatrix;
+uniform sampler2D g_Texture7;
+
+float ComputeShadowFactor(vec3 worldPos, vec3 normal, vec3 lightDir) {
+    vec4 ls = mul(vec4(worldPos + normal * 0.05, 1.0), g_ShadowMatrix);
+    if (ls.w <= 0.0001) return 1.0;
+    vec3 proj = ls.xyz / ls.w;
+    vec2 uv = vec2(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
+    float z = proj.z;
+    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || z <= 0.0 || z >= 1.0) {
+        return 1.0;
+    }
+    float bias = max(0.004 * (1.0 - max(dot(normal, lightDir), 0.0)), 0.001);
+    vec2 texel = vec2(1.0 / 1024.0);
+    float lit = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float depth = texSample2D(g_Texture7, uv + vec2(float(dx), float(dy)) * texel).r;
+            lit += ((z - bias) <= depth) ? 1.0 : 0.0;
+        }
+    }
+    return lit / 9.0;
+}
+#endif
 
 vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir, vec3 specMask, vec3 f0, float roughness, float metallic) {
     vec3 acc = vec3(0.0);
@@ -565,6 +590,11 @@ vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir, v
         float atten = 1.0 / (1.0 + distSq * 0.25);
         float smoothCut = clamp(1.0 - (dist / (lightRadius * 2.0)), 0.0, 1.0);
         vec3 radiance = (lightRgb / (lightRadius * lightRadius)) * (atten * smoothCut * smoothCut);
+#if FRAME_SHADOW_MAP
+        if (i == 0) {
+            radiance *= ComputeShadowFactor(worldPos, N, L);
+        }
+#endif
         vec3 H = normalize(V + L);
         float NdotH = max(dot(N, H), 0.0);
         float HdotV = max(dot(H, V), 0.0);

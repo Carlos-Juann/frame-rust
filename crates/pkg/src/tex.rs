@@ -416,6 +416,26 @@ impl TexFile {
         })
     }
 
+    /// Returns raw embedded MP4 video bytes when this `.tex` container carries an MP4 video stream
+    /// (`TEXB0004` with `is_video_mp4 == true`, or `TEX_FLAG_IS_VIDEO_TEXTURE` + ISO BMFF `ftyp` payload).
+    #[must_use]
+    pub fn video_mp4_bytes(&self) -> Option<&[u8]> {
+        let mip = self.images.first()?.mipmaps.first()?;
+        if mip.data.is_empty() {
+            return None;
+        }
+        if self.is_video_mp4
+            || (self.header.is_video_flag()
+                && self.free_image_format < 0
+                && looks_like_mp4(&mip.data))
+            || looks_like_mp4(&mip.data)
+        {
+            Some(&mip.data)
+        } else {
+            None
+        }
+    }
+
     /// Decodes image `image_index` (top mipmap level 0) into tightly packed RGBA8 pixels,
     /// cropping power-of-two GPU padding back to `image_width x image_height` when applicable.
     pub fn decode_image_to_rgba(&self, image_index: usize) -> Result<DecodedRgbaImage> {
@@ -635,6 +655,10 @@ fn parse_spritesheet(r: &mut BinReader<'_>) -> Result<TexSpritesheet> {
     })
 }
 
+fn looks_like_mp4(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
+}
+
 fn looks_like_encoded_image(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
@@ -760,5 +784,39 @@ mod tests {
         assert!(decoded_png.decoded_via_embedded_codec);
         assert_eq!((decoded_png.width, decoded_png.height), (3, 2));
         assert_eq!(&decoded_png.pixels[0..4], &[12, 34, 56, 255]);
+    }
+
+    #[test]
+    fn exposes_embedded_mp4_payload_from_texb0004_video_texture() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TEXV0005\0");
+        buf.extend_from_slice(b"TEXI0001\0");
+        buf.extend_from_slice(&0u32.to_le_bytes()); // Rgba8888
+        buf.extend_from_slice(&TEX_FLAG_IS_VIDEO_TEXTURE.to_le_bytes());
+        buf.extend_from_slice(&640u32.to_le_bytes());
+        buf.extend_from_slice(&360u32.to_le_bytes());
+        buf.extend_from_slice(&640u32.to_le_bytes());
+        buf.extend_from_slice(&360u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"TEXB0004\0");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 image
+        buf.extend_from_slice(&(-1i32).to_le_bytes()); // free_image_format
+        buf.extend_from_slice(&1u32.to_le_bytes()); // is_video_mp4 = 1
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 mipmap
+        buf.extend_from_slice(&0u32.to_le_bytes()); // param1
+        buf.extend_from_slice(&0u32.to_le_bytes()); // param2
+        buf.push(0); // empty condition_json
+        buf.extend_from_slice(&0u32.to_le_bytes()); // param3
+        buf.extend_from_slice(&640u32.to_le_bytes());
+        buf.extend_from_slice(&360u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // not lz4
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        buf.extend_from_slice(&(fake_mp4.len() as u32).to_le_bytes());
+        buf.extend_from_slice(fake_mp4);
+
+        let parsed = TexFile::from_bytes(&buf).expect("parse TEXB0004 MP4");
+        assert!(parsed.is_video_mp4);
+        assert_eq!(parsed.video_mp4_bytes(), Some(fake_mp4.as_slice()));
     }
 }

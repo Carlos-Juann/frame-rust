@@ -82,6 +82,71 @@ impl GpuTexture {
         }
     }
 
+    /// Creates an uncompressed `Rgba8Unorm` GPU texture from tightly packed RGBA8 pixels
+    /// (used for dynamic video-backed `.tex` frames updated via `queue.write_texture`).
+    #[must_use]
+    pub fn from_rgba_pixels(
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        flags_raw: u32,
+        label: &str,
+    ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let expected = (w as usize) * (h as usize) * 4;
+        if rgba.len() >= expected {
+            gpu.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba[..expected],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = create_sampler(gpu.device(), flags_raw, label);
+        Self {
+            texture,
+            view,
+            sampler,
+            texture_size: (w, h),
+            image_size: (w, h),
+            uv_scale: [1.0, 1.0],
+            is_bc_compressed: false,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            we_format_id: 0,
+        }
+    }
+
     /// Uploads a parsed `.tex` file directly into GPU VRAM without downscaling.
     pub fn from_tex_file(gpu: &GpuContext, tex: &TexFile, label: &str) -> Result<Self> {
         Self::from_tex_file_capped(gpu, tex, label, None)
