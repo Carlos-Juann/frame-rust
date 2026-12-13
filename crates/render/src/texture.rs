@@ -97,6 +97,18 @@ impl GpuTexture {
         label: &str,
         max_uncompressed_dim: Option<u32>,
     ) -> Result<Self> {
+        Self::from_tex_image_capped(gpu, tex, 0, label, max_uncompressed_dim)
+    }
+
+    /// Uploads a specific atlas image page (`image_index`, e.g. multi-page `TEXS` spritesheets)
+    /// from a parsed `.tex` file directly into GPU VRAM with zero-copy BC1/BC2/BC3 upload.
+    pub fn from_tex_image_capped(
+        gpu: &GpuContext,
+        tex: &TexFile,
+        image_index: usize,
+        label: &str,
+        max_uncompressed_dim: Option<u32>,
+    ) -> Result<Self> {
         if tex.is_video_mp4 {
             return Err(RenderError::TextureUpload(format!(
                 "`{label}` is an embedded MP4 video texture (not yet supported as a static GPU texture)"
@@ -104,7 +116,8 @@ impl GpuTexture {
         }
         let img = tex
             .images
-            .first()
+            .get(image_index)
+            .or_else(|| tex.images.first())
             .ok_or_else(|| RenderError::TextureUpload(format!("`{label}` has no images")))?;
         let mip = img
             .mipmaps
@@ -186,8 +199,13 @@ impl GpuTexture {
         }
 
         // Fallback: decode embedded PNG/JPEG/GIF/WebP or CPU-decompress BC -> RGBA8.
+        let actual_idx = if image_index < tex.images.len() {
+            image_index
+        } else {
+            0
+        };
         let decoded = tex
-            .decode_image_to_rgba(0)
+            .decode_image_to_rgba(actual_idx)
             .map_err(|e| RenderError::TextureUpload(format!("decode `{label}`: {e}")))?;
         let orig_w = decoded.width.max(1);
         let orig_h = decoded.height.max(1);

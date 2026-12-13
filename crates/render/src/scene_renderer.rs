@@ -228,7 +228,8 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(src_tex, src_smp, in.uv);
+    let c = textureSample(src_tex, src_smp, in.uv);
+    return vec4<f32>(c.rgb, 1.0);
 }
 "#;
 
@@ -617,6 +618,53 @@ impl RenderTargetPool {
     }
 }
 
+struct SpriteSheetAnim {
+    frames: Vec<frame_pkg::TexSpriteFrame>,
+    total_duration: f32,
+    page_sizes: Vec<(u32, u32)>,
+    /// Keep all atlas page GPU textures alive for per-page bind groups.
+    _page_textures: Vec<Arc<GpuTexture>>,
+}
+
+impl SpriteSheetAnim {
+    fn evaluate(&self, time_sec: f32) -> ([f32; 2], [f32; 4], usize) {
+        if self.frames.is_empty() {
+            return ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], 0);
+        }
+        let t = if self.total_duration > 1e-5 {
+            time_sec.rem_euclid(self.total_duration)
+        } else {
+            0.0
+        };
+        let mut acc = 0.0f32;
+        let mut chosen = &self.frames[0];
+        for f in &self.frames {
+            let dt = if f.frame_time > 1e-4 {
+                f.frame_time
+            } else {
+                1.0 / 30.0
+            };
+            acc += dt;
+            if t < acc {
+                chosen = f;
+                break;
+            }
+        }
+        let page_idx = (chosen.image_id as usize).min(self.page_sizes.len().saturating_sub(1));
+        let (pw, ph) = self.page_sizes.get(page_idx).copied().unwrap_or((1, 1));
+        let tw = pw.max(1) as f32;
+        let th = ph.max(1) as f32;
+        let trans = [chosen.x / tw, chosen.y / th];
+        let rot = [
+            chosen.width / tw,
+            chosen.width_y / th,
+            chosen.height_x / tw,
+            chosen.height / th,
+        ];
+        (trans, rot, page_idx)
+    }
+}
+
 struct CompiledPass {
     pipeline: wgpu::RenderPipeline,
     vs_uniforms: CompactStageUniforms,
@@ -625,6 +673,8 @@ struct CompiledPass {
     fs_ubo: Option<wgpu::Buffer>,
     vs_bind_group: wgpu::BindGroup,
     fs_bind_group: wgpu::BindGroup,
+    /// Optional per-page fragment bind groups for multi-page `TEXS` spritesheets (`image_id > 0`).
+    page_fs_bind_groups: Vec<wgpu::BindGroup>,
     textures: Vec<Arc<GpuTexture>>,
     constants: BTreeMap<String, Value>,
     /// Optional SceneScript-driven scalar `constantshadervalues` overrides evaluated per frame.
@@ -709,6 +759,8 @@ struct PreparedLayer {
     puppet_ib: Option<wgpu::Buffer>,
     puppet_index_count: u32,
     puppet_rig: Option<PuppetRig>,
+    /// Optional `TEXS` animated spritesheet frames & multi-page atlas metadata.
+    spritesheet: Option<SpriteSheetAnim>,
     scripts: LayerScripts,
     passes: Vec<CompiledPass>,
 }
@@ -829,7 +881,7 @@ impl SceneRenderer {
         let rt_max_dim = max_viewport.map_or(MAX_RT_DIM, |(w, h)| w.max(h).clamp(256, MAX_RT_DIM));
         let max_uncompressed_tex_dim = max_viewport.map(|(w, h)| w.max(h).max(1920));
         let scene_text = assets
-            .read_text("scene.json")
+            .read_scene_json()
             .ok_or_else(|| RenderError::SceneAsset("scene.json not found".to_string()))?;
         let doc = SceneDocument::parse_str(&scene_text)
             .map_err(|e| RenderError::SceneAsset(format!("parse scene.json: {e}")))?;
@@ -1000,7 +1052,17 @@ impl SceneRenderer {
             });
 
         let (scene_rt, scene_draw_format) = if needs_scene_rt {
-            let (rt_w, rt_h) = cap_rt_dimensions_to(ortho_w, ortho_h, rt_max_dim);
+            // Size `scene_rt` to match the target viewport aspect ratio rather than ultrawide
+            // multi-monitor scene canvases (e.g. `5760x1080` on a `16:9` monitor) so `scene_blit`
+            // never squishes circular particles/geometry horizontally.
+            let (rt_w, rt_h) = if let Some((mw, mh)) = max_viewport {
+                cap_rt_dimensions_to(mw, mh, rt_max_dim)
+            } else if (ortho_w as f32 / ortho_h.max(1) as f32) > 2.4 {
+                let target_w = ((ortho_h as f32) * (16.0 / 9.0)).round() as u32;
+                cap_rt_dimensions_to(target_w.max(64), ortho_h, rt_max_dim)
+            } else {
+                cap_rt_dimensions_to(ortho_w, ortho_h, rt_max_dim)
+            };
             let rt = Arc::new(GpuTexture::render_target(
                 gpu,
                 rt_w,
@@ -1608,10 +1670,74 @@ impl SceneRenderer {
                 continue;
             }
 
-            // Load base material textures.
+            // Load base material textures (detecting animated `TEXS` spritesheets on slot 0).
+            let mut mat_pass = mat_pass;
             let mut base_textures: Vec<Arc<GpuTexture>> = Vec::new();
-            for tex_slot in &mat_pass.textures {
+            let mut spritesheet_anim: Option<SpriteSheetAnim> = None;
+            let mut spritesheet_pages: Vec<Arc<GpuTexture>> = Vec::new();
+            for (slot_idx, tex_slot) in mat_pass.textures.iter().enumerate() {
                 if let Some(tex_ref) = tex_slot {
+                    if slot_idx == 0
+                        && !is_compose
+                        && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
+                        && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
+                        && let Some(sheet) = parsed_tex.spritesheet.as_ref()
+                        && !sheet.frames.is_empty()
+                    {
+                        let max_page = sheet
+                            .frames
+                            .iter()
+                            .map(|f| f.image_id as usize)
+                            .max()
+                            .unwrap_or(0)
+                            .min(parsed_tex.images.len().saturating_sub(1));
+                        let mut pages = Vec::with_capacity(max_page + 1);
+                        let mut page_sizes = Vec::with_capacity(max_page + 1);
+                        for p in 0..=max_page {
+                            if let Ok(ptex) = GpuTexture::from_tex_image_capped(
+                                gpu,
+                                &parsed_tex,
+                                p,
+                                &format!("{resolved}#page{p}"),
+                                None,
+                            ) {
+                                if p == 0 {
+                                    if ptex.is_bc_compressed {
+                                        stats.bc_textures += 1;
+                                    } else {
+                                        stats.uncompressed_textures += 1;
+                                    }
+                                }
+                                page_sizes.push(ptex.texture_size);
+                                pages.push(Arc::new(ptex));
+                            }
+                        }
+                        if let Some(first_page) = pages.first() {
+                            base_textures.push(Arc::clone(first_page));
+                            let total_duration: f32 = sheet
+                                .frames
+                                .iter()
+                                .map(|f| {
+                                    if f.frame_time > 1e-4 {
+                                        f.frame_time
+                                    } else {
+                                        1.0 / 30.0
+                                    }
+                                })
+                                .sum();
+                            mat_pass
+                                .combos
+                                .insert("SPRITESHEET".to_string(), Value::from(1));
+                            spritesheet_pages = pages.clone();
+                            spritesheet_anim = Some(SpriteSheetAnim {
+                                frames: sheet.frames.clone(),
+                                total_duration: total_duration.max(1.0 / 30.0),
+                                page_sizes,
+                                _page_textures: pages,
+                            });
+                            continue;
+                        }
+                    }
                     base_textures.push(load_or_cache_texture(
                         gpu,
                         assets,
@@ -1632,13 +1758,43 @@ impl SceneRenderer {
             let primary_tex = &base_textures[0];
             let quad_size = if is_fullscreen_compose {
                 [ortho_w as f32, ortho_h as f32]
+            } else if let Some(ref ss) = spritesheet_anim {
+                // If `scene.json` / `models/*.json` didn't give explicit size, use frame dimensions
+                // rather than the entire packed spritesheet atlas dimensions.
+                if let Some(sz) = obj
+                    .size
+                    .as_deref()
+                    .and_then(parse_vec2_str)
+                    .filter(|s| s[0] > 0.0 && s[1] > 0.0)
+                {
+                    sz
+                } else if let Some(m) = model_def.as_ref()
+                    && let (Some(w), Some(h)) = (m.width, m.height)
+                    && w > 0.0
+                    && h > 0.0
+                {
+                    [w as f32, h as f32]
+                } else if let Some(f0) = ss.frames.first() {
+                    [
+                        f0.width.abs().max(f0.width_y.abs()).max(1.0),
+                        f0.height.abs().max(f0.height_x.abs()).max(1.0),
+                    ]
+                } else {
+                    resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h)
+                }
             } else {
                 resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h)
             };
             let (x0, x1, y0, y1) =
                 aligned_bounds(quad_size[0], quad_size[1], obj.alignment.as_deref());
             let local_ortho = Mat4::ortho_wgpu(x0, x1, y0, y1, -1000.0, 1000.0);
-            let quad_verts = build_quad_from_bounds(x0, x1, y0, y1, primary_tex.uv_scale);
+            // Spritesheet layers transform normalized `[0..1]` UVs via `g_Texture0Translation` / `g_Texture0Rotation`.
+            let quad_uv_scale = if spritesheet_anim.is_some() {
+                [1.0, 1.0]
+            } else {
+                primary_tex.uv_scale
+            };
+            let quad_verts = build_quad_from_bounds(x0, x1, y0, y1, quad_uv_scale);
             let vertex_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("layer-vb-{}", obj.name)),
                 size: (quad_verts.len() * size_of::<SceneVertex>()) as u64,
@@ -1768,6 +1924,7 @@ impl SceneRenderer {
                     && !obj.color.as_ref().is_some_and(DynamicValue::has_script)
                     && !obj.alpha.as_ref().is_some_and(DynamicValue::has_script);
                 let can_skip_base_pass = !is_compose
+                    && spritesheet_anim.is_none()
                     && simple_base_shader
                     && identity_tint
                     && (primary_tex.uv_scale[0] - 1.0).abs() < 1e-4
@@ -1857,6 +2014,7 @@ impl SceneRenderer {
                             &format!("base-{}", obj.name),
                             &mat_pass,
                             base_textures.clone(),
+                            &spritesheet_pages,
                             &user_props,
                             OFFSCREEN_FORMAT,
                             wgpu::BlendState::REPLACE,
@@ -1962,6 +2120,7 @@ impl SceneRenderer {
                     &format!("puppet-{}", obj.name),
                     &puppet_mat,
                     final_puppet_textures,
+                    &[],
                     &user_props,
                     scene_draw_format,
                     blend,
@@ -1996,6 +2155,7 @@ impl SceneRenderer {
                     &format!("base-{}", obj.name),
                     &mat_pass,
                     base_textures,
+                    &spritesheet_pages,
                     &user_props,
                     scene_draw_format,
                     blend,
@@ -2059,6 +2219,7 @@ impl SceneRenderer {
                 puppet_ib,
                 puppet_index_count,
                 puppet_rig,
+                spritesheet: spritesheet_anim,
                 scripts,
                 passes: prepared_passes,
             })));
@@ -2374,6 +2535,7 @@ impl SceneRenderer {
             ImagePass {
                 layer: &'a PreparedLayer,
                 pass: &'a CompiledPass,
+                fs_page: usize,
             },
         }
 
@@ -2448,10 +2610,18 @@ impl SceneRenderer {
                         );
                         rpass.draw_indexed(0..submesh.index_count, 0, 0..1);
                     }
-                    SceneOutputDraw::ImagePass { layer, pass } => {
+                    SceneOutputDraw::ImagePass {
+                        layer,
+                        pass,
+                        fs_page,
+                    } => {
+                        let fs_bg = pass
+                            .page_fs_bind_groups
+                            .get(fs_page)
+                            .unwrap_or(&pass.fs_bind_group);
                         rpass.set_pipeline(&pass.pipeline);
                         rpass.set_bind_group(0, &pass.vs_bind_group, &[]);
-                        rpass.set_bind_group(1, &pass.fs_bind_group, &[]);
+                        rpass.set_bind_group(1, fs_bg, &[]);
                         match pass.geometry {
                             PassGeometry::PuppetMesh => {
                                 if let (Some(pvb), Some(pib)) = (&layer.puppet_vb, &layer.puppet_ib)
@@ -2683,6 +2853,8 @@ impl SceneRenderer {
                                 skylight_color: self.skylight_color,
                                 fog_distance_color: self.fog_distance_color,
                                 fog_distance_params: self.fog_distance_params,
+                                tex0_translation: [0.0, 0.0],
+                                tex0_rotation: [1.0, 0.0, 0.0, 1.0],
                                 lights: &self.lights,
                                 bones_std140: bones_slice,
                                 audio: &audio_snap,
@@ -2872,9 +3044,15 @@ impl SceneRenderer {
             let normal_mat3 = model.normal_mat3_std140();
             let final_vw = viewport_width.max(1) as f32;
             let final_vh = viewport_height.max(1) as f32;
+            let (ss_trans, ss_rot, ss_page) = layer
+                .spritesheet
+                .as_ref()
+                .map_or(([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], 0), |ss| {
+                    ss.evaluate(time_sec)
+                });
 
             let mut run_passes = |bones_slice: Option<&[u8]>| {
-                for cpass in &layer.passes {
+                for (pass_idx, cpass) in layer.passes.iter().enumerate() {
                     if let Some((src, dst)) = &cpass.pre_copy
                         && src.texture_size == dst.texture_size
                     {
@@ -2975,6 +3153,12 @@ impl SceneRenderer {
                         skylight_color: self.skylight_color,
                         fog_distance_color: self.fog_distance_color,
                         fog_distance_params: self.fog_distance_params,
+                        tex0_translation: if pass_idx == 0 { ss_trans } else { [0.0, 0.0] },
+                        tex0_rotation: if pass_idx == 0 {
+                            ss_rot
+                        } else {
+                            [1.0, 0.0, 0.0, 1.0]
+                        },
                         lights: &self.lights,
                         bones_std140: bones_slice,
                         audio: &audio_snap,
@@ -2999,9 +3183,18 @@ impl SceneRenderer {
                         gpu.queue().write_buffer(ubo, 0, &ubo_buf);
                     }
 
+                    let active_fs_page = if pass_idx == 0 { ss_page } else { 0 };
+                    let active_fs_bg = cpass
+                        .page_fs_bind_groups
+                        .get(active_fs_page)
+                        .unwrap_or(&cpass.fs_bind_group);
                     match &cpass.target {
                         PassTarget::SceneOutput => {
-                            pending_draws.push(SceneOutputDraw::ImagePass { layer, pass: cpass });
+                            pending_draws.push(SceneOutputDraw::ImagePass {
+                                layer,
+                                pass: cpass,
+                                fs_page: active_fs_page,
+                            });
                         }
                         PassTarget::FinalSwapchain => {
                             flush_scene_draws(
@@ -3035,7 +3228,7 @@ impl SceneRenderer {
                                 });
                             rpass.set_pipeline(&cpass.pipeline);
                             rpass.set_bind_group(0, &cpass.vs_bind_group, &[]);
-                            rpass.set_bind_group(1, &cpass.fs_bind_group, &[]);
+                            rpass.set_bind_group(1, active_fs_bg, &[]);
                             match cpass.geometry {
                                 PassGeometry::PuppetMesh => {
                                     if let (Some(pvb), Some(pib)) =
@@ -3094,7 +3287,7 @@ impl SceneRenderer {
                                 });
                             rpass.set_pipeline(&cpass.pipeline);
                             rpass.set_bind_group(0, &cpass.vs_bind_group, &[]);
-                            rpass.set_bind_group(1, &cpass.fs_bind_group, &[]);
+                            rpass.set_bind_group(1, active_fs_bg, &[]);
                             match cpass.geometry {
                                 PassGeometry::PuppetMesh => {
                                     if let (Some(pvb), Some(pib)) =
@@ -4081,9 +4274,10 @@ fn build_layer_effect_passes(
                 combos.insert("COPYBG".to_string(), 0);
             }
 
-            // Merge `constantshadervalues` (resolving DynamicValue objects against `user_props`
-            // and compiling any inline `constantshadervalues.*.script` SceneScripts).
+            // Merge `usershadervalues` and `constantshadervalues` (resolving DynamicValue objects
+            // against `user_props` and compiling any inline `constantshadervalues.*.script` SceneScripts).
             let mut constants: BTreeMap<String, Value> = BTreeMap::new();
+            apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
             let mut raw_const_scripts: BTreeMap<String, Value> = BTreeMap::new();
             for (k, v) in &mat_pass.constantshadervalues {
                 constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
@@ -4213,6 +4407,7 @@ fn build_layer_effect_passes(
                 vs_meta,
                 fs_meta,
                 resolved_textures,
+                &[],
                 constants,
                 scripted_constants,
                 pass_format,
@@ -4287,6 +4482,7 @@ fn build_layer_effect_passes(
                 vs_meta,
                 fs_meta,
                 vec![Arc::clone(&prev_rt)],
+                &[],
                 BTreeMap::new(),
                 Vec::new(),
                 final_output_format,
@@ -4344,7 +4540,7 @@ fn compile_model3d_submesh_pass(
 ) -> Result<CompiledPass> {
     let mut combos: BTreeMap<String, i64> = BTreeMap::new();
     for (k, v) in &mat_pass.combos {
-        combos.insert(k.clone(), json_to_combo_i64(v, user_props));
+        combos.insert(k.to_ascii_uppercase(), json_to_combo_i64(v, user_props));
     }
     // Enable direct PBR lighting on 3D meshes unless explicitly disabled by the material.
     combos.entry("LIGHTING".to_string()).or_insert(1);
@@ -4395,11 +4591,7 @@ fn compile_model3d_submesh_pass(
     }
 
     let mut constants = BTreeMap::new();
-    for (mat_key, prop_key) in &mat_pass.usershadervalues {
-        if let Some(val) = user_props.get(prop_key) {
-            constants.insert(mat_key.clone(), val.clone());
-        }
-    }
+    apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
     let mut scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)> = Vec::new();
     let shader_label = mat_pass.shader.as_deref().unwrap_or("generic4");
     for (k, v) in &mat_pass.constantshadervalues {
@@ -4507,8 +4699,26 @@ fn compile_model3d_submesh_pass(
         .as_deref()
         .unwrap_or("normal")
         .to_ascii_lowercase();
+    let is_generic_3d = mat_pass.shader.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("generic")
+            || s.eq_ignore_ascii_case("generic2")
+            || s.eq_ignore_ascii_case("generic3")
+            || s.eq_ignore_ascii_case("generic4")
+    });
+    let opaque_preserve_alpha = wgpu::BlendState {
+        color: wgpu::BlendComponent::REPLACE,
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
     let blend = match blending_lc.as_str() {
-        "opaque" | "none" => wgpu::BlendState::REPLACE,
+        "opaque" | "none" => opaque_preserve_alpha,
+        // Custom 3D shaders (e.g. `car` with `SPECULARALPHA=1`) store specular/reflection masks in
+        // alpha when blending is `normal`/unspecified; preserve opaque destination alpha so DWM/PNG
+        // compositing never fades solid 3D geometry. Stock `generic*` keeps alpha-blending for foliage cards.
+        "normal" if !is_generic_3d => opaque_preserve_alpha,
         other => blend_state_from_we(Some(other)),
     };
     let depth_compare = match mat_pass.depthtest.as_deref() {
@@ -4532,6 +4742,7 @@ fn compile_model3d_submesh_pass(
         vs_meta,
         fs_meta,
         sub_textures,
+        &[],
         constants,
         scripted_constants,
         target_format,
@@ -4552,6 +4763,7 @@ fn compile_material_pass(
     label: &str,
     mat_pass: &MaterialPass,
     layer_textures: Vec<Arc<GpuTexture>>,
+    spritesheet_pages: &[Arc<GpuTexture>],
     user_props: &BTreeMap<String, Value>,
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
@@ -4571,11 +4783,7 @@ fn compile_material_pass(
     }
 
     let mut constants = BTreeMap::new();
-    for (mat_key, prop_key) in &mat_pass.usershadervalues {
-        if let Some(val) = user_props.get(prop_key) {
-            constants.insert(mat_key.clone(), val.clone());
-        }
-    }
+    apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
     for (k, v) in &mat_pass.constantshadervalues {
         constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
     }
@@ -4592,6 +4800,7 @@ fn compile_material_pass(
         vs_meta,
         fs_meta,
         layer_textures,
+        spritesheet_pages,
         constants,
         Vec::new(),
         target_format,
@@ -4605,6 +4814,22 @@ fn compile_material_pass(
     )
 }
 
+/// Applies WE `materials/*.json` `usershadervalues` (`{ "<user_prop_key>": "<shader_material_key>" }`).
+/// Falls back to checking reversed keys if a community material stored `{ "<mat_key>": "<prop_key>" }`.
+fn apply_user_shader_values(
+    usershadervalues: &BTreeMap<String, String>,
+    user_props: &BTreeMap<String, Value>,
+    constants: &mut BTreeMap<String, Value>,
+) {
+    for (k, v) in usershadervalues {
+        if let Some(val) = user_props.get(k) {
+            constants.insert(v.clone(), val.clone());
+        } else if let Some(val) = user_props.get(v) {
+            constants.insert(k.clone(), val.clone());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_compiled_pass(
     device: &wgpu::Device,
@@ -4612,6 +4837,7 @@ fn build_compiled_pass(
     vs_meta: TranslatedShader,
     fs_meta: TranslatedShader,
     textures: Vec<Arc<GpuTexture>>,
+    spritesheet_pages: &[Arc<GpuTexture>],
     constants: BTreeMap<String, Value>,
     scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)>,
     target_format: wgpu::TextureFormat,
@@ -4638,6 +4864,24 @@ fn build_compiled_pass(
         &textures,
         fallback_white,
     );
+    let mut page_fs_bind_groups = Vec::new();
+    if spritesheet_pages.len() > 1 {
+        let mut page_tex_slots = textures.clone();
+        if page_tex_slots.is_empty() {
+            page_tex_slots.push(Arc::clone(fallback_white));
+        }
+        for page_tex in spritesheet_pages {
+            page_tex_slots[0] = Arc::clone(page_tex);
+            page_fs_bind_groups.push(create_stage_bind_group_with_layout(
+                device,
+                &fs_layout,
+                &fs_meta,
+                fs_ubo.as_ref(),
+                &page_tex_slots,
+                fallback_white,
+            ));
+        }
+    }
 
     let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(&format!("vs-{label}")),
@@ -4718,6 +4962,7 @@ fn build_compiled_pass(
         fs_ubo,
         vs_bind_group,
         fs_bind_group,
+        page_fs_bind_groups,
         textures,
         constants,
         scripted_constants,
@@ -5153,6 +5398,8 @@ struct UniformEvalContext<'a> {
     skylight_color: [f32; 3],
     fog_distance_color: [f32; 3],
     fog_distance_params: [f32; 4],
+    tex0_translation: [f32; 2],
+    tex0_rotation: [f32; 4],
     lights: &'a [SceneLight],
     bones_std140: Option<&'a [u8]>,
     audio: &'a AudioSpectrumSnapshot,
@@ -5255,8 +5502,8 @@ fn pack_uniform_buffer_into(
             "g_AudioSpectrum64Right" => {
                 write_std140_float_array(buf, off, u.size as usize, &ctx.audio.right_64);
             }
-            "g_Texture0Rotation" => write_f32s(buf, off, &[1.0, 0.0, 0.0, 1.0]),
-            "g_Texture0Translation" => write_f32s(buf, off, &[0.0, 0.0]),
+            "g_Texture0Rotation" => write_f32s(buf, off, &ctx.tex0_rotation),
+            "g_Texture0Translation" => write_f32s(buf, off, &ctx.tex0_translation),
             "g_Color4" => write_f32s(
                 buf,
                 off,
@@ -5495,8 +5742,28 @@ fn create_stage_bindings(
         entries: &layout_entries,
     });
 
+    let bind_group = create_stage_bind_group_with_layout(
+        device,
+        &layout,
+        shader,
+        ubo.as_ref(),
+        layer_textures,
+        fallback_white,
+    );
+
+    (layout, ubo, bind_group)
+}
+
+fn create_stage_bind_group_with_layout(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shader: &TranslatedShader,
+    ubo: Option<&wgpu::Buffer>,
+    layer_textures: &[Arc<GpuTexture>],
+    fallback_white: &Arc<GpuTexture>,
+) -> wgpu::BindGroup {
     let mut bg_entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
-    if let Some(buf) = &ubo {
+    if let Some(buf) = ubo {
         bg_entries.push(wgpu::BindGroupEntry {
             binding: 0,
             resource: buf.as_entire_binding(),
@@ -5519,13 +5786,11 @@ fn create_stage_bindings(
         });
     }
 
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("we-stage-bg"),
-        layout: &layout,
+        layout,
         entries: &bg_entries,
-    });
-
-    (layout, ubo, bind_group)
+    })
 }
 
 fn compile_pass_shader_pair(
@@ -5535,7 +5800,7 @@ fn compile_pass_shader_pair(
 ) -> Result<(TranslatedShader, TranslatedShader, bool, bool)> {
     let mut combos: BTreeMap<String, i64> = BTreeMap::new();
     for (k, v) in &pass.combos {
-        combos.insert(k.clone(), json_to_combo_i64(v, user_props));
+        combos.insert(k.to_ascii_uppercase(), json_to_combo_i64(v, user_props));
     }
     // Base layer pass keeps unlit defaults until Stage S6 lighting.
     combos.entry("LIGHTING".to_string()).or_insert(0);
@@ -6821,5 +7086,67 @@ void main() {
             "expected farther blue 3D mesh visible around edges, got rgba={:?}",
             &rgba[corner..corner + 4]
         );
+    }
+
+    #[test]
+    fn user_shader_values_maps_prop_key_to_material_key() {
+        let mut usv = BTreeMap::new();
+        usv.insert("schemecolor".to_string(), "tint".to_string());
+        usv.insert("bgcolor".to_string(), "tint2".to_string());
+        let mut user_props = BTreeMap::new();
+        user_props.insert("schemecolor".to_string(), Value::from("1 0.2 0.05"));
+        user_props.insert("bgcolor".to_string(), Value::from("0.1 0.05 0.0"));
+        let mut constants = BTreeMap::new();
+
+        apply_user_shader_values(&usv, &user_props, &mut constants);
+        assert_eq!(
+            constants.get("tint").and_then(Value::as_str),
+            Some("1 0.2 0.05")
+        );
+        assert_eq!(
+            constants.get("tint2").and_then(Value::as_str),
+            Some("0.1 0.05 0.0")
+        );
+    }
+
+    #[test]
+    fn spritesheet_anim_evaluates_multipage_uv_rects() {
+        let anim = SpriteSheetAnim {
+            frames: vec![
+                frame_pkg::TexSpriteFrame {
+                    image_id: 0,
+                    frame_time: 0.5,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 512.0,
+                    width_y: 0.0,
+                    height_x: 0.0,
+                    height: 256.0,
+                },
+                frame_pkg::TexSpriteFrame {
+                    image_id: 1,
+                    frame_time: 0.5,
+                    x: 512.0,
+                    y: 256.0,
+                    width: 512.0,
+                    width_y: 0.0,
+                    height_x: 0.0,
+                    height: 256.0,
+                },
+            ],
+            total_duration: 1.0,
+            page_sizes: vec![(1024, 512), (1024, 512)],
+            _page_textures: Vec::new(),
+        };
+
+        let (t0, r0, p0) = anim.evaluate(0.1);
+        assert_eq!(p0, 0);
+        assert!((t0[0] - 0.0).abs() < 1e-5 && (t0[1] - 0.0).abs() < 1e-5);
+        assert!((r0[0] - 0.5).abs() < 1e-5 && (r0[3] - 0.5).abs() < 1e-5);
+
+        let (t1, r1, p1) = anim.evaluate(0.6);
+        assert_eq!(p1, 1);
+        assert!((t1[0] - 0.5).abs() < 1e-5 && (t1[1] - 0.5).abs() < 1e-5);
+        assert!((r1[0] - 0.5).abs() < 1e-5 && (r1[3] - 0.5).abs() < 1e-5);
     }
 }

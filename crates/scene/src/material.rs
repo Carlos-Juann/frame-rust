@@ -60,9 +60,14 @@ pub struct MaterialDefinition {
 }
 
 impl MaterialDefinition {
-    /// Parses a material JSON document from a string slice.
+    /// Parses a material JSON document from a string slice (tolerating WE `//` line comments).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        if json.contains("//") {
+            let cleaned = strip_json_line_comments(json);
+            serde_json::from_str(&cleaned)
+        } else {
+            serde_json::from_str(json)
+        }
     }
 
     /// Appends every unknown field path under `prefix` into `out`.
@@ -121,6 +126,40 @@ impl MaterialPass {
             out.push(format!("{prefix}.{key}"));
         }
     }
+}
+
+/// Strips `//` line comments outside quoted JSON strings (used in a few stock WE materials like
+/// `fantasticcar/materials/glass.json`).
+fn strip_json_line_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let mut in_str = false;
+        let mut escaped = false;
+        let bytes = line.as_bytes();
+        let mut cut = line.len();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
 }
 
 /// Parsed `effects/<name>/effect.json` multi-pass shader effect graph.
@@ -257,5 +296,26 @@ mod tests {
         assert_eq!(eff.passes[1].bind[1].index, 1);
         assert_eq!(eff.fbos.len(), 1);
         assert_eq!(eff.fbos[0].scale, Some(2.0));
+    }
+
+    #[test]
+    fn parses_material_json_with_jsonc_line_comments() {
+        let jsonc = r#"{
+            "passes": [
+                {
+                    "blending": "translucent", // trailing comment
+                    "shader": "glass",
+                    // full line comment
+                    "textures": ["http://example.invalid/keep_url_slashes"]
+                }
+            ]
+        }"#;
+        let mat = MaterialDefinition::parse_str(jsonc).expect("parse JSONC material");
+        assert_eq!(mat.passes.len(), 1);
+        assert_eq!(mat.passes[0].shader.as_deref(), Some("glass"));
+        assert_eq!(
+            mat.passes[0].textures[0].as_deref(),
+            Some("http://example.invalid/keep_url_slashes")
+        );
     }
 }

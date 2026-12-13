@@ -163,6 +163,24 @@ impl SceneAssetSource {
         Some(s.trim_start_matches('\u{feff}').to_string())
     }
 
+    /// Reads the root scene JSON document, honoring `project.json`'s `"file"` field
+    /// when it specifies a custom `.json` filename (e.g. `"fantasticcar.json"`), and
+    /// falling back to `"scene.json"`.
+    #[must_use]
+    pub fn read_scene_json(&self) -> Option<String> {
+        if let Some(dir) = &self.scene_dir
+            && let Ok(proj) = frame_scene::WallpaperProject::load_from_dir(dir)
+        {
+            let file_trimmed = proj.file.trim();
+            if file_trimmed.to_ascii_lowercase().ends_with(".json")
+                && let Some(text) = self.read_text(file_trimmed)
+            {
+                return Some(text);
+            }
+        }
+        self.read_text("scene.json")
+    }
+
     /// Resolves a shader `#include "..."` path against `shaders/` and top-level asset roots.
     #[must_use]
     pub fn read_shader_include(&self, include_name: &str) -> Option<String> {

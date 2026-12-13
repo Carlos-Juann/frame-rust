@@ -282,6 +282,8 @@ pub struct ParticleLayer {
     perspective: bool,
     camera_z: f32,
     color_override: Option<[f32; 3]>,
+    /// Optional `USERCOLORBLEND` two-color palette `(color1, color2)` from `mat_pass.usershadervalues`.
+    user_color_blend: Option<([f32; 3], [f32; 3])>,
     seq_multiplier: f32,
     random_frame: bool,
     emitters: Vec<EmitterKind>,
@@ -337,6 +339,41 @@ impl ParticleLayer {
             .and_then(|txt| MaterialDefinition::parse_str(&txt).ok())
             .and_then(|m| m.passes.into_iter().next())
             .unwrap_or_default();
+
+        // Resolve `mat_pass.usershadervalues` (`{ "<user_prop_key>": "<shader_material_key>" }`).
+        let mut effective_color = color;
+        let mut user_c1: Option<[f32; 3]> = None;
+        let mut user_c2: Option<[f32; 3]> = None;
+        for (prop_key, mat_key) in &mat_pass.usershadervalues {
+            let Some(rgb) = user_props
+                .get(prop_key)
+                .and_then(Value::as_str)
+                .and_then(frame_scene::parse_vec3_str)
+            else {
+                continue;
+            };
+            match mat_key.to_ascii_lowercase().as_str() {
+                "tint" | "color" => {
+                    effective_color = [
+                        effective_color[0] * rgb[0],
+                        effective_color[1] * rgb[1],
+                        effective_color[2] * rgb[2],
+                    ];
+                }
+                "color1" => user_c1 = Some(rgb),
+                "color2" => user_c2 = Some(rgb),
+                _ => {}
+            }
+        }
+        let has_user_color_blend = mat_pass.combos.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("USERCOLORBLEND")
+                && matches!(v, Value::Number(n) if n.as_i64().unwrap_or(0) != 0)
+        });
+        let user_color_blend = if has_user_color_blend || (user_c1.is_some() && user_c2.is_some()) {
+            Some((user_c1.unwrap_or([1.0; 3]), user_c2.unwrap_or([1.0; 3])))
+        } else {
+            None
+        };
 
         let mut sprite_uv_frames: Vec<[f32; 4]> = Vec::new();
         let mut first_frame_aspect: Option<f32> = None;
@@ -525,7 +562,7 @@ impl ParticleLayer {
             angles,
             parent_transform,
             parallax_depth,
-            color,
+            color: effective_color,
             brightness,
             alpha,
             max_count,
@@ -540,6 +577,7 @@ impl ParticleLayer {
             perspective,
             camera_z,
             color_override: ov.color_override,
+            user_color_blend,
             seq_multiplier: def.sequencemultiplier.unwrap_or(1.0).max(0.01),
             random_frame: def
                 .animationmode
@@ -707,10 +745,23 @@ impl ParticleLayer {
                 self.default_uv_rect
             };
 
+            let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
+                let t = p.color[0].clamp(0.0, 1.0);
+                [
+                    c1[0] + (c2[0] - c1[0]) * t,
+                    c1[1] + (c2[1] - c1[1]) * t,
+                    c1[2] + (c2[2] - c1[2]) * t,
+                ]
+            } else {
+                p.color
+            };
+            if self.user_color_blend.is_some() {
+                inst_alpha *= 0.5;
+            }
             scratch_instances.push(ParticleInstance {
                 pos_rot: [px, py, pz, 0.0],
                 axis_size: [dir_x, dir_y, width, height],
-                color_rgba: [p.color[0], p.color[1], p.color[2], inst_alpha],
+                color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
                 uv_rect,
             });
         }
@@ -1010,7 +1061,7 @@ impl ParticleLayer {
             color = ov_c;
         }
         lifetime = (lifetime * self.lifetime_mult).max(0.05);
-        size = (size * self.size_mult).max(0.5);
+        size = (size * self.size_mult).max(1e-4);
 
         LiveParticle {
             pos,
