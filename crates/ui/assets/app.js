@@ -2,7 +2,7 @@
   "use strict";
 
   const state = {
-    view: "installed", // "installed" | "favorites" | "displays" | "settings"
+    view: "installed", // "installed" | "discover" | "favorites" | "displays" | "settings"
     library: [],
     scannedRoots: [],
     monitors: [],
@@ -28,6 +28,18 @@
     draftProps: {},
     extraDirsDraft: [],
     toastTimer: null,
+
+    // Steam Workshop Discover state
+    workshop: {
+      loaded: false,
+      loading: false,
+      page: 1,
+      totalPages: 1,
+      totalCount: 0,
+      items: [],
+      selectedId: null,
+      error: null,
+    },
   };
 
   function post(payload) {
@@ -56,6 +68,19 @@
     const val = Number(inp.value || 0);
     const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
     inp.style.setProperty("--pct", `${Math.max(0, Math.min(100, pct))}%`);
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "Unknown size";
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
+  function formatCount(n) {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+    return String(n || 0);
   }
 
   function weColorToHex(raw) {
@@ -87,7 +112,7 @@
     if (state.toastTimer) clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
       el.hidden = true;
-    }, 3400);
+    }, 3600);
   }
 
   window.__frameReceiveState = function (snapshot) {
@@ -101,6 +126,12 @@
 
     if (state.settings) {
       state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
+    }
+
+    // Sync installed flags on currently displayed Workshop items.
+    if (state.workshop.items.length > 0) {
+      const ids = new Set(state.library.map((w) => w.id));
+      state.workshop.items.forEach((it) => { it.installed = ids.has(it.id); });
     }
 
     const exists = state.library.some((w) => w.key === state.selectedKey);
@@ -128,6 +159,36 @@
     renderStatusbar();
   };
 
+  window.__frameReceiveWorkshop = function (res) {
+    state.workshop.loading = false;
+    state.workshop.loaded = true;
+    state.workshop.page = res.page || 1;
+    state.workshop.totalPages = res.totalPages || 1;
+    state.workshop.totalCount = res.totalCount || 0;
+    state.workshop.items = res.items || [];
+    state.workshop.error = res.error || null;
+    if (!state.workshop.items.some((i) => i.id === state.workshop.selectedId)) {
+      state.workshop.selectedId = state.workshop.items[0] ? state.workshop.items[0].id : null;
+    }
+    renderWorkshop();
+  };
+
+  function fetchWorkshop(pageNum) {
+    state.workshop.loading = true;
+    state.workshop.error = null;
+    renderWorkshop();
+    post({
+      cmd: "fetchWorkshop",
+      query: {
+        sort: document.getElementById("ws-sort").value || "trend",
+        search: document.getElementById("ws-search-input").value.trim(),
+        wallpaperType: document.getElementById("ws-type").value || "",
+        ageRating: document.getElementById("ws-rating").value || "Everyone",
+        page: Math.max(1, pageNum || 1),
+      },
+    });
+  }
+
   function selectedWallpaper() {
     return state.library.find((w) => w.key === state.selectedKey) || null;
   }
@@ -142,6 +203,7 @@
     renderTopLiveStatus();
     renderGrid();
     renderInspector();
+    renderWorkshop();
     renderDisplays();
     renderSettings();
     renderStatusbar();
@@ -151,7 +213,6 @@
     document.getElementById("nav-count").textContent = String(state.library.length);
     const favCount = state.library.filter((w) => w.isFavorite).length;
     document.getElementById("nav-fav-count").textContent = String(favCount);
-    document.getElementById("nav-display-count").textContent = String(state.monitors.length);
   }
 
   function renderTopLiveStatus() {
@@ -201,9 +262,7 @@
       if (state.filterType !== "all" && w.wallpaperType.toLowerCase() !== state.filterType) {
         return false;
       }
-      if (state.filterAudio && !w.audioReactive) {
-        return false;
-      }
+      if (state.filterAudio && !w.audioReactive) return false;
       if (q) {
         const hay = `${w.title} ${w.id} ${w.wallpaperType} ${w.source}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -237,7 +296,7 @@
     if (items.length === 0) {
       if (state.view === "favorites") {
         emptyTitle.textContent = "No favorite wallpapers yet";
-        emptySub.textContent = "Click the star icon on any wallpaper tile or right-click to pin favorites.";
+        emptySub.textContent = "Hover any wallpaper tile and click the star icon to pin favorites.";
       } else {
         emptyTitle.textContent = "No wallpapers match this filter";
         emptySub.textContent = "Adjust your search filter or click Import to add local wallpapers.";
@@ -250,7 +309,6 @@
       card.className = "wp-card";
       if (wp.key === state.selectedKey) card.classList.add("is-selected");
       card.tabIndex = 0;
-      card.dataset.key = wp.key;
 
       if (wp.previewUrl) {
         const img = document.createElement("img");
@@ -267,7 +325,6 @@
         card.appendChild(ph);
       }
 
-      // Hover-only favorite star (visible when favorited); zero badge clutter on photos.
       const favBtn = document.createElement("button");
       favBtn.className = "card-fav-btn" + (wp.isFavorite ? " is-fav" : "");
       favBtn.title = wp.isFavorite ? "Remove from Favorites" : "Add to Favorites";
@@ -316,16 +373,168 @@
         openContextMenu(e.clientX, e.clientY, wp);
       });
 
-      card.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          state.selectedKey = wp.key;
-          applySelectedWallpaper(true);
-        }
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+  }
+
+  function renderWorkshop() {
+    const loading = document.getElementById("ws-loading");
+    const grid = document.getElementById("ws-grid");
+    const empty = document.getElementById("ws-empty");
+    const emptyTitle = document.getElementById("ws-empty-title");
+    const emptySub = document.getElementById("ws-empty-sub");
+    const ws = state.workshop;
+
+    loading.hidden = !ws.loading;
+    document.getElementById("ws-prev").disabled = ws.loading || ws.page <= 1;
+    document.getElementById("ws-next").disabled = ws.loading || ws.page >= ws.totalPages;
+    document.getElementById("ws-page-label").textContent =
+      ws.totalCount > 0
+        ? `Page ${ws.page} / ${Math.min(ws.totalPages, 999)} (${formatCount(ws.totalCount)})`
+        : `Page ${ws.page}`;
+
+    grid.innerHTML = "";
+    if (ws.loading) {
+      empty.hidden = true;
+      renderWorkshopInspector();
+      return;
+    }
+
+    if (ws.error) {
+      empty.hidden = false;
+      emptyTitle.textContent = "Could not load Steam Workshop";
+      emptySub.textContent = ws.error;
+      renderWorkshopInspector();
+      return;
+    }
+
+    empty.hidden = ws.items.length > 0;
+    if (ws.items.length === 0) {
+      emptyTitle.textContent = "No matching Workshop wallpapers";
+      emptySub.textContent = "Try broadening your search keyword or changing filters.";
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of ws.items) {
+      const card = document.createElement("div");
+      card.className = "wp-card";
+      if (item.id === ws.selectedId) card.classList.add("is-selected");
+      card.tabIndex = 0;
+
+      if (item.previewUrl) {
+        const img = document.createElement("img");
+        img.className = "wp-card-img";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.src = item.previewUrl;
+        img.alt = item.title;
+        card.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "wp-card-placeholder";
+        ph.textContent = item.wallpaperType;
+        card.appendChild(ph);
+      }
+
+      const footer = document.createElement("div");
+      footer.className = "wp-card-footer";
+      if (item.installed) {
+        const dot = document.createElement("span");
+        dot.className = "card-live-dot";
+        dot.title = "Installed in library";
+        footer.appendChild(dot);
+      }
+      const t = document.createElement("div");
+      t.className = "wp-card-title";
+      t.textContent = item.title;
+      footer.appendChild(t);
+      card.appendChild(footer);
+
+      card.addEventListener("click", () => {
+        ws.selectedId = item.id;
+        renderWorkshop();
+      });
+
+      card.addEventListener("dblclick", () => {
+        ws.selectedId = item.id;
+        triggerWorkshopPrimaryAction(item);
       });
 
       frag.appendChild(card);
     }
     grid.appendChild(frag);
+    renderWorkshopInspector();
+  }
+
+  function renderWorkshopInspector() {
+    const empty = document.getElementById("ws-insp-empty");
+    const body = document.getElementById("ws-insp-body");
+    const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
+
+    if (!item) {
+      empty.hidden = false;
+      body.hidden = true;
+      return;
+    }
+
+    empty.hidden = true;
+    body.hidden = false;
+
+    const img = document.getElementById("ws-insp-preview");
+    if (img.src !== item.previewUrl) img.src = item.previewUrl;
+    img.alt = item.title;
+    document.getElementById("ws-insp-title").textContent = item.title;
+    document.getElementById("ws-insp-type").textContent = item.wallpaperType;
+    const resEl = document.getElementById("ws-insp-res");
+    if (item.resolution) {
+      resEl.hidden = false;
+      resEl.textContent = item.resolution;
+    } else {
+      resEl.hidden = true;
+    }
+    document.getElementById("ws-insp-size").textContent = formatBytes(item.fileSizeBytes);
+    document.getElementById("ws-insp-subs").textContent = `${formatCount(item.subscriptions)} subs`;
+    document.getElementById("ws-insp-desc").textContent = item.description || "";
+    document.getElementById("ws-insp-id").textContent = `Workshop ID: ${item.id}`;
+
+    const tagsEl = document.getElementById("ws-insp-tags");
+    tagsEl.innerHTML = "";
+    for (const tag of item.tags || []) {
+      const chip = document.createElement("span");
+      chip.className = "meta-chip";
+      chip.textContent = tag;
+      tagsEl.appendChild(chip);
+    }
+
+    const subBtn = document.getElementById("ws-btn-subscribe");
+    const hint = document.getElementById("ws-insp-hint");
+    if (item.installed) {
+      subBtn.textContent = "Apply Installed Wallpaper";
+      hint.textContent = "Already downloaded in your local Steam Workshop library.";
+    } else {
+      subBtn.textContent = "Subscribe in Steam";
+      hint.textContent = "Opens in your Steam client. Once subscribed, frame-rust automatically detects the download and adds it to Installed.";
+    }
+  }
+
+  function triggerWorkshopPrimaryAction(item) {
+    if (!item) return;
+    if (item.installed) {
+      const local = state.library.find((w) => w.id === item.id);
+      if (local) {
+        state.selectedKey = local.key;
+        post({
+          cmd: "applyWallpaper",
+          path: local.path,
+          title: local.title,
+          monitor_key: "default",
+          save_default: true,
+        });
+        return;
+      }
+    }
+    post({ cmd: "openSteamWorkshop", id: item.id });
   }
 
   function openContextMenu(x, y, wp) {
@@ -338,10 +547,8 @@
     menu.hidden = false;
     const mw = menu.offsetWidth || 200;
     const mh = menu.offsetHeight || 190;
-    const left = Math.min(x, window.innerWidth - mw - 8);
-    const top = Math.min(y, window.innerHeight - mh - 8);
-    menu.style.left = `${Math.max(6, left)}px`;
-    menu.style.top = `${Math.max(6, top)}px`;
+    menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - mw - 8))}px`;
+    menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - mh - 8))}px`;
   }
 
   function closeContextMenu() {
@@ -458,9 +665,7 @@
         const inp = document.createElement("input");
         inp.type = "checkbox";
         inp.checked = Boolean(currentVal);
-        inp.addEventListener("change", () => {
-          state.draftProps[prop.key] = inp.checked;
-        });
+        inp.addEventListener("change", () => { state.draftProps[prop.key] = inp.checked; });
         const sl = document.createElement("span");
         sl.className = "win-toggle-track";
         sw.appendChild(inp);
@@ -518,17 +723,12 @@
           const el = document.createElement("option");
           el.value = JSON.stringify(opt.value);
           el.textContent = opt.label;
-          if (String(opt.value) === String(currentVal)) {
-            el.selected = true;
-          }
+          if (String(opt.value) === String(currentVal)) el.selected = true;
           sel.appendChild(el);
         }
         sel.addEventListener("change", () => {
-          try {
-            state.draftProps[prop.key] = JSON.parse(sel.value);
-          } catch {
-            state.draftProps[prop.key] = sel.value;
-          }
+          try { state.draftProps[prop.key] = JSON.parse(sel.value); }
+          catch { state.draftProps[prop.key] = sel.value; }
         });
         row.appendChild(sel);
       } else {
@@ -537,9 +737,7 @@
         inp.type = "text";
         inp.className = "win-input";
         inp.value = currentVal != null ? String(currentVal) : "";
-        inp.addEventListener("input", () => {
-          state.draftProps[prop.key] = inp.value;
-        });
+        inp.addEventListener("input", () => { state.draftProps[prop.key] = inp.value; });
         row.appendChild(inp);
       }
 
@@ -556,7 +754,6 @@
     const list = document.getElementById("displays-list");
     canvas.innerHTML = "";
     list.innerHTML = "";
-
     if (state.monitors.length === 0) return;
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -680,12 +877,12 @@
     const el = document.getElementById("footer-summary");
     const ram = state.status.memoryMb != null ? ` · Worker ${state.status.memoryMb.toFixed(1)} MB` : "";
     const pid = state.status.pid ? ` (PID ${state.status.pid})` : "";
-    el.textContent = `${state.library.length} wallpapers · ${state.monitors.length} display(s)${ram}${pid}`;
+    el.textContent = `${state.library.length} installed · ${state.monitors.length} display(s)${ram}${pid}`;
   }
 
   function switchView(viewName) {
     state.view = viewName;
-    document.querySelectorAll(".nav-tab[data-view]").forEach((t) => {
+    document.querySelectorAll("[data-view]").forEach((t) => {
       const active = t.dataset.view === viewName;
       t.classList.toggle("is-active", active);
       t.setAttribute("aria-selected", active ? "true" : "false");
@@ -693,11 +890,16 @@
 
     const isLib = viewName === "installed" || viewName === "favorites";
     document.getElementById("view-library").classList.toggle("is-active", isLib);
+    document.getElementById("view-discover").classList.toggle("is-active", viewName === "discover");
     document.getElementById("view-displays").classList.toggle("is-active", viewName === "displays");
     document.getElementById("view-settings").classList.toggle("is-active", viewName === "settings");
 
     if (isLib) {
       renderGrid();
+    } else if (viewName === "discover") {
+      if (!state.workshop.loaded && !state.workshop.loading) {
+        fetchWorkshop(1);
+      }
     } else if (viewName === "displays") {
       requestAnimationFrame(renderDisplays);
     }
@@ -719,12 +921,8 @@
   function wireEvents() {
     window.addEventListener("contextmenu", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-      if (tag !== "input" && tag !== "textarea") {
-        e.preventDefault();
-      }
-      if (!e.target.closest(".wp-card")) {
-        closeContextMenu();
-      }
+      if (tag !== "input" && tag !== "textarea") e.preventDefault();
+      if (!e.target.closest(".wp-card")) closeContextMenu();
     });
 
     window.addEventListener("click", (e) => {
@@ -732,7 +930,6 @@
       if (!e.target.closest(".import-wrap")) closeImportMenu();
     });
 
-    // Import flyout button
     document.getElementById("btn-import").addEventListener("click", (e) => {
       e.stopPropagation();
       closeContextMenu();
@@ -775,10 +972,30 @@
       }
     });
 
-    document.querySelectorAll(".nav-tab[data-view]").forEach((tab) => {
+    document.querySelectorAll("[data-view]").forEach((tab) => {
       tab.addEventListener("click", () => switchView(tab.dataset.view));
     });
 
+    // Workshop Discover controls
+    document.getElementById("ws-btn-search").addEventListener("click", () => fetchWorkshop(1));
+    document.getElementById("ws-search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") fetchWorkshop(1);
+    });
+    document.getElementById("ws-sort").addEventListener("change", () => fetchWorkshop(1));
+    document.getElementById("ws-type").addEventListener("change", () => fetchWorkshop(1));
+    document.getElementById("ws-rating").addEventListener("change", () => fetchWorkshop(1));
+    document.getElementById("ws-prev").addEventListener("click", () => {
+      if (state.workshop.page > 1) fetchWorkshop(state.workshop.page - 1);
+    });
+    document.getElementById("ws-next").addEventListener("click", () => {
+      if (state.workshop.page < state.workshop.totalPages) fetchWorkshop(state.workshop.page + 1);
+    });
+    document.getElementById("ws-btn-subscribe").addEventListener("click", () => {
+      const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
+      triggerWorkshopPrimaryAction(item);
+    });
+
+    // Installed library controls
     document.querySelectorAll("#density-group .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.density = btn.dataset.density;
@@ -846,12 +1063,7 @@
     document.getElementById("btn-save-props").addEventListener("click", () => {
       const wp = selectedWallpaper();
       if (!wp) return;
-      post({
-        cmd: "saveWallpaperProperties",
-        path: wp.path,
-        overrides: state.draftProps,
-        apply_now: true,
-      });
+      post({ cmd: "saveWallpaperProperties", path: wp.path, overrides: state.draftProps, apply_now: true });
     });
 
     document.getElementById("btn-reset-props").addEventListener("click", () => {
@@ -877,12 +1089,8 @@
       updateSliderFill(volInp);
     });
 
-    document.getElementById("btn-browse-assets").addEventListener("click", () => {
-      post({ cmd: "browseFolder", target: "weAssets" });
-    });
-    document.getElementById("btn-browse-dir").addEventListener("click", () => {
-      post({ cmd: "browseFolder", target: "extraDir" });
-    });
+    document.getElementById("btn-browse-assets").addEventListener("click", () => post({ cmd: "browseFolder", target: "weAssets" }));
+    document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
     document.getElementById("btn-open-config-dir").addEventListener("click", () => {
       if (state.configPath) post({ cmd: "openFolder", path: state.configPath });
     });
@@ -909,7 +1117,6 @@
     window.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       const typing = tag === "input" || tag === "textarea" || tag === "select";
-
       if (e.key === "Escape") {
         closeContextMenu();
         closeImportMenu();
@@ -922,10 +1129,12 @@
         }
       } else if (e.key === "/" && !typing) {
         e.preventDefault();
-        if (state.view !== "installed" && state.view !== "favorites") {
-          switchView("installed");
+        if (state.view === "discover") {
+          document.getElementById("ws-search-input").focus();
+        } else {
+          if (state.view !== "installed" && state.view !== "favorites") switchView("installed");
+          searchInp.focus();
         }
-        searchInp.focus();
       } else if (e.key === " " && !typing && state.status.activePath) {
         e.preventDefault();
         post({ cmd: "togglePause" });

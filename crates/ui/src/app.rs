@@ -2,10 +2,11 @@
 //! native Windows system tray icon, library scanner, persistent settings, and
 //! [`WallpaperSupervisor`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,10 @@ use crate::supervisor::WallpaperSupervisor;
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
     pick_wallpaper_file_dialog, read_windows_accent_palette, wait_for_ui_messages,
+};
+use crate::workshop::{
+    WorkshopFolderWatcher, WorkshopPageResult, detect_workshop_dir, fetch_workshop_page,
+    open_in_steam_client,
 };
 
 /// Startup configuration for [`UiApp`].
@@ -197,6 +202,15 @@ impl UiSession {
         let script = format!("window.__frameReceiveStatus && window.__frameReceiveStatus({json});");
         let _ = self.webview.evaluate_script(&script);
     }
+
+    fn push_workshop_page(&self, page: &WorkshopPageResult) {
+        let Ok(json) = serde_json::to_string(page) else {
+            return;
+        };
+        let script =
+            format!("window.__frameReceiveWorkshop && window.__frameReceiveWorkshop({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
 }
 
 /// Top-level `frame-ui` desktop manager controller.
@@ -211,6 +225,9 @@ pub struct UiApp {
     tray: Option<SystemTrayIcon>,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
+    workshop_tx: Sender<WorkshopPageResult>,
+    workshop_rx: Receiver<WorkshopPageResult>,
+    watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
     running: bool,
     // Dropped last so STA COM remains initialized until WebView2 and Win32 windows are torn down.
@@ -232,6 +249,9 @@ impl UiApp {
         let supervisor = WallpaperSupervisor::new();
         let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(APP_LOGO_PNG)).ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
+        let (workshop_tx, workshop_rx) = mpsc::channel();
+        let watcher =
+            WorkshopFolderWatcher::new(detect_workshop_dir(settings.we_assets_override.as_deref()));
         let accent = read_windows_accent_palette();
 
         let mut app = Self {
@@ -245,6 +265,9 @@ impl UiApp {
             tray,
             session: None,
             ipc_inbox,
+            workshop_tx,
+            workshop_rx,
+            watcher,
             accent,
             running: true,
             _com: com,
@@ -283,6 +306,7 @@ impl UiApp {
     pub fn run(mut self) -> Result<(), String> {
         let started = Instant::now();
         let mut last_telemetry = Instant::now();
+        let mut last_workshop_watch = Instant::now();
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -325,7 +349,40 @@ impl UiApp {
                 self.handle_tray(cmd);
             }
 
-            // 4. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
+            // 4. Drain any completed background Steam Workshop fetch results.
+            while let Ok(page_res) = self.workshop_rx.try_recv() {
+                if let Some(ref session) = self.session {
+                    session.push_workshop_page(&page_res);
+                }
+            }
+
+            // 5. Watch Steam Workshop folder so newly subscribed wallpapers appear automatically.
+            if last_workshop_watch.elapsed() >= Duration::from_secs(3) {
+                last_workshop_watch = Instant::now();
+                if let Some(added_ids) = self.watcher.poll_changes() {
+                    self.rescan_library();
+                    let msg = if added_ids.len() == 1 {
+                        let id = &added_ids[0];
+                        let title = self
+                            .library
+                            .iter()
+                            .find(|w| w.id == *id)
+                            .map(|w| w.title.as_str())
+                            .unwrap_or(id.as_str());
+                        format!("Workshop wallpaper ready: {title}")
+                    } else if !added_ids.is_empty() {
+                        format!("{} new Workshop wallpapers ready", added_ids.len())
+                    } else {
+                        "Steam Workshop library updated".to_string()
+                    };
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: msg,
+                    }));
+                }
+            }
+
+            // 6. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(None);
@@ -758,6 +815,31 @@ impl UiApp {
                     }));
                 }
             }
+            UiRequest::FetchWorkshop { query } => {
+                let tx = self.workshop_tx.clone();
+                let installed_ids: BTreeSet<String> =
+                    self.library.iter().map(|w| w.id.clone()).collect();
+                std::thread::spawn(move || {
+                    let result = fetch_workshop_page(&query, &installed_ids);
+                    let _ = tx.send(result);
+                });
+            }
+            UiRequest::OpenSteamWorkshop { id } => match open_in_steam_client(&id) {
+                Ok(()) => {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message:
+                            "Opened in Steam — subscribe to auto-import when download finishes"
+                                .into(),
+                    }));
+                }
+                Err(err) => {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    }));
+                }
+            },
             UiRequest::OpenFolder { path } => {
                 if let Some(dir) = resolve_existing_dir(&path) {
                     let _ = Command::new("explorer.exe").arg(dir).spawn();

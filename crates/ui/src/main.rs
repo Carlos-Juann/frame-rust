@@ -14,6 +14,34 @@ fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--probe-workshop") {
+        let q = frame_ui::workshop::WorkshopQuery {
+            sort: "trend".to_string(),
+            search: String::new(),
+            wallpaper_type: String::new(),
+            age_rating: "Everyone".to_string(),
+            page: 1,
+        };
+        let res = frame_ui::workshop::fetch_workshop_page(&q, &std::collections::BTreeSet::new());
+        if let Some(err) = res.error {
+            eprintln!("Workshop probe error: {err}");
+            std::process::exit(1);
+        }
+        println!(
+            "Steam Workshop live OK: page={}/{} total={} fetched={}",
+            res.page,
+            res.total_pages,
+            res.total_count,
+            res.items.len()
+        );
+        for item in res.items.iter().take(5) {
+            println!(
+                "  [{}] {} ({}, subs={})",
+                item.id, item.title, item.wallpaper_type, item.subscriptions
+            );
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "frame-ui — Live Wallpaper Engine Desktop Manager\n\

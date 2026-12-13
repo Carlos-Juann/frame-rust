@@ -7,88 +7,121 @@
   <link rel="stylesheet" href="https://frameui.localhost/styles.css" />
 </head>
 <body>
-  <div id="app" class="win11-shell">
-    <!-- Top Windows 11 NavigationView Chrome (Mica Base Layer) -->
-    <header class="win11-topbar">
-      <div class="topbar-left">
+  <div id="app" class="app-shell">
+    <!-- Wallpaper Engine–Inspired Two-Row Top Header -->
+    <header class="we-header">
+      <!-- Row 1: Brand + Live Playback Telemetry -->
+      <div class="header-top-row">
         <div class="brand" title="frame-rust">
-          <img class="brand-logo" src="https://frameui.localhost/logo.png" alt="frame-rust logo" width="24" height="24" />
+          <img class="brand-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" width="26" height="26" />
           <span class="brand-name">frame-rust</span>
+          <span class="brand-ver">0.1.0</span>
         </div>
 
-        <nav class="top-nav" role="tablist" aria-label="Navigation">
-          <button class="nav-tab is-active" data-view="installed" role="tab" aria-selected="true">
-            <span>Installed</span>
-            <span class="nav-count" id="nav-count">0</span>
-          </button>
-          <button class="nav-tab" data-view="favorites" role="tab" aria-selected="false">
-            <span>Favorites</span>
-            <span class="nav-count" id="nav-fav-count">0</span>
-          </button>
-          <button class="nav-tab" data-view="displays" role="tab" aria-selected="false">
-            <span>Displays</span>
-            <span class="nav-count" id="nav-display-count">0</span>
-          </button>
-          <button class="nav-tab" data-view="settings" role="tab" aria-selected="false">
-            <span>Settings</span>
-          </button>
-        </nav>
+        <div class="header-status-group">
+          <div class="live-pill" id="live-pill">
+            <span class="status-dot is-stopped" id="status-dot"></span>
+            <span class="live-title" id="live-title">Stopped</span>
+            <span class="live-meta" id="live-meta">Idle</span>
+          </div>
+
+          <div class="transport-group">
+            <button class="win-icon-btn" id="btn-pause" title="Pause / Resume (Space)" disabled>
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="currentColor" id="icon-pause">
+                <rect x="3" y="2.2" width="2.8" height="9.6" rx="0.8"/><rect x="8.2" y="2.2" width="2.8" height="9.6" rx="0.8"/>
+              </svg>
+            </button>
+            <button class="win-icon-btn" id="btn-mute" title="Mute / Unmute Audio">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" id="icon-mute">
+                <path d="M2.5 6H5.3L9 3.2V12.8L5.3 10H2.5V6Z" fill="currentColor" stroke="none"/>
+                <path d="M11.3 5.3C12.2 6.1 12.7 7 12.7 8C12.7 9 12.2 9.9 11.3 10.7" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <button class="win-icon-btn" id="btn-reload" title="Reload Active Wallpaper" disabled>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
+                <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
       </div>
 
-      <div class="topbar-right">
-        <div class="live-pill" id="live-pill">
-          <span class="status-dot is-stopped" id="status-dot"></span>
-          <span class="live-title" id="live-title">Stopped</span>
-          <span class="live-meta" id="live-meta">0 MB</span>
-        </div>
+      <!-- Row 2: Bold Folder-Style Tab Deck resting on the Signature 2px Accent Line -->
+      <div class="header-tab-row">
+        <nav class="folder-tabs" role="tablist" aria-label="Primary Navigation">
+          <button class="folder-tab is-active" data-view="installed" role="tab" aria-selected="true">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.4"/>
+              <circle cx="5.4" cy="6.2" r="1.15" fill="currentColor" stroke="none"/>
+              <path d="M2.2 11.6L5.8 8.2L8.6 10.6L11 8.5L13.8 11.4" stroke-linejoin="round"/>
+            </svg>
+            <span>Installed</span>
+            <span class="tab-count" id="nav-count">0</span>
+          </button>
 
-        <div class="transport-group">
-          <button class="win-icon-btn" id="btn-pause" title="Pause / Resume (Space)" disabled>
-            <svg width="13" height="13" viewBox="0 0 14 14" fill="currentColor" id="icon-pause">
-              <rect x="3" y="2.2" width="2.8" height="9.6" rx="0.8"/><rect x="8.2" y="2.2" width="2.8" height="9.6" rx="0.8"/>
+          <button class="folder-tab" data-view="discover" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <circle cx="8" cy="8" r="6"/>
+              <polygon points="10.7,5.3 9.1,9.1 5.3,10.7 6.9,6.9" fill="currentColor" stroke="none"/>
             </svg>
+            <span>Discover</span>
           </button>
-          <button class="win-icon-btn" id="btn-mute" title="Mute / Unmute Audio">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" id="icon-mute">
-              <path d="M2.5 6H5.3L9 3.2V12.8L5.3 10H2.5V6Z" fill="currentColor" stroke="none"/>
-              <path d="M11.3 5.3C12.2 6.1 12.7 7 12.7 8C12.7 9 12.2 9.9 11.3 10.7" stroke-linecap="round"/>
-            </svg>
-          </button>
-          <button class="win-icon-btn" id="btn-reload" title="Reload Active Wallpaper" disabled>
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
-              <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
-              <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </button>
-        </div>
 
-        <div class="import-wrap">
-          <button class="win-btn-accent" id="btn-import" title="Import local video, image, web, app, or scene wallpaper">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M8 2.8V13.2M2.8 8H13.2" stroke-linecap="round"/>
+          <button class="folder-tab" data-view="favorites" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <path d="M8 2.2L9.75 5.75L13.7 6.32L10.85 9.1L11.52 13.02L8 11.17L4.48 13.02L5.15 9.1L2.3 6.32L6.25 5.75L8 2.2Z" stroke-linejoin="round"/>
             </svg>
-            <span>Import</span>
+            <span>Favorites</span>
+            <span class="tab-count" id="nav-fav-count">0</span>
           </button>
-          <div class="import-menu" id="import-menu" hidden role="menu">
-            <button class="ctx-item" id="btn-import-file" role="menuitem">Import Wallpaper File… (Video / Image / Web / App)</button>
-            <button class="ctx-item" id="btn-import-folder" role="menuitem">Import Wallpaper Folder…</button>
+        </nav>
+
+        <div class="utility-tabs">
+          <div class="import-wrap">
+            <button class="util-tab" id="btn-import" title="Import external video, image, web, app, or scene wallpaper">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M8 3.2V12.8M3.2 8H12.8" stroke-linecap="round"/>
+              </svg>
+              <span>Import</span>
+            </button>
+            <div class="import-menu" id="import-menu" hidden role="menu">
+              <button class="ctx-item" id="btn-import-file" role="menuitem">Import Wallpaper File… (Video / Image / Web / App)</button>
+              <button class="ctx-item" id="btn-import-folder" role="menuitem">Import Wallpaper Folder…</button>
+            </div>
           </div>
+
+          <button class="util-tab" data-view="displays" role="tab" aria-selected="false">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1.2"/>
+              <path d="M5.4 13.4H10.6M8 11V13.4" stroke-linecap="round"/>
+            </svg>
+            <span>Displays</span>
+          </button>
+
+          <button class="util-tab" data-view="settings" role="tab" aria-selected="false">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <circle cx="8" cy="8" r="2.2"/>
+              <path d="M8 1.8V3.3M8 12.7V14.2M1.8 8H3.3M12.7 8H14.2M3.6 3.6L4.7 4.7M11.3 11.3L12.4 12.4M12.4 3.6L11.3 4.7M4.7 11.3L3.6 12.4" stroke-linecap="round"/>
+            </svg>
+            <span>Settings</span>
+          </button>
         </div>
       </div>
     </header>
 
-    <!-- Elevated Windows 11 Layer 1 Surface -->
+    <!-- Main Content Surface -->
     <div class="content-frame">
-      <!-- View 1 & 2: Library (Installed / Favorites) + Right Inspector -->
-      <main class="view view-library is-active" id="view-library">
+      <!-- View 1: Installed & Favorites Library -->
+      <main class="view view-split is-active" id="view-library">
         <section class="library-pane">
           <div class="command-bar">
-            <div class="win-search">
-              <svg class="search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-                <circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7L14 14" stroke-linecap="round"/>
-              </svg>
+            <div class="we-search">
               <input type="text" id="search-input" placeholder="Search wallpapers  (/)" autocomplete="off" spellcheck="false" />
               <button class="search-clear" id="search-clear" title="Clear" hidden>&times;</button>
+              <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L13.8 13.8" stroke-linecap="round"/>
+              </svg>
             </div>
 
             <div class="win-pivot" id="type-filters" role="group" aria-label="Wallpaper type">
@@ -103,13 +136,13 @@
               Audio
             </button>
 
+            <div class="toolbar-spacer"></div>
+
             <select class="win-select" id="sort-select" aria-label="Sort wallpapers">
               <option value="title">Name</option>
               <option value="type">Type</option>
               <option value="source">Source</option>
             </select>
-
-            <div class="toolbar-spacer"></div>
 
             <div class="density-group" id="density-group" title="Thumbnail size">
               <button class="win-seg" data-density="compact">S</button>
@@ -118,7 +151,7 @@
             </div>
 
             <button class="win-icon-btn" id="btn-refresh" title="Rescan Steam Workshop &amp; library folders">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
                 <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
@@ -134,11 +167,11 @@
           </div>
         </section>
 
-        <!-- Right-Hand Wallpaper Inspector Pane -->
+        <!-- Right Inspector (Installed / Favorites) -->
         <aside class="inspector" id="inspector">
           <div class="inspector-empty" id="inspector-empty">
             <div class="inspector-empty-title">Select a wallpaper</div>
-            <p>Click any tile to view properties, or double-click to apply immediately.</p>
+            <p>Click any tile to inspect properties, or double-click to apply immediately.</p>
           </div>
 
           <div class="inspector-body" id="inspector-body" hidden>
@@ -190,6 +223,95 @@
                 <button class="win-btn btn-sm" id="btn-reset-props">Reset</button>
               </div>
             </div>
+          </div>
+        </aside>
+      </main>
+
+      <!-- View 2: Steam Workshop Discover Browser -->
+      <main class="view view-split" id="view-discover">
+        <section class="library-pane">
+          <div class="command-bar">
+            <div class="we-search">
+              <input type="text" id="ws-search-input" placeholder="Search Steam Workshop…" autocomplete="off" spellcheck="false" />
+              <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L13.8 13.8" stroke-linecap="round"/>
+              </svg>
+            </div>
+
+            <button class="win-btn-accent" id="ws-btn-search">Search</button>
+
+            <select class="win-select" id="ws-sort" aria-label="Workshop Sort">
+              <option value="trend">Trending (7 Days)</option>
+              <option value="toprated">Top Rated</option>
+              <option value="totaluniquesubscribers">Most Subscribed</option>
+              <option value="mostrecent">Most Recent</option>
+            </select>
+
+            <select class="win-select" id="ws-type" aria-label="Workshop Type">
+              <option value="">All Types</option>
+              <option value="Scene">Scene</option>
+              <option value="Video">Video</option>
+              <option value="Web">Web</option>
+              <option value="Application">Application</option>
+            </select>
+
+            <select class="win-select" id="ws-rating" aria-label="Age Rating">
+              <option value="Everyone">Everyone</option>
+              <option value="Questionable">Questionable</option>
+              <option value="All">All Ratings</option>
+            </select>
+
+            <div class="toolbar-spacer"></div>
+
+            <div class="pager">
+              <button class="win-btn btn-sm" id="ws-prev" disabled>Prev</button>
+              <span class="pager-label" id="ws-page-label">Page 1</span>
+              <button class="win-btn btn-sm" id="ws-next" disabled>Next</button>
+            </div>
+          </div>
+
+          <div class="grid-scroll" id="ws-grid-scroll">
+            <div class="ws-loading" id="ws-loading" hidden>Loading Steam Workshop catalog…</div>
+            <div class="wallpaper-grid is-medium" id="ws-grid"></div>
+            <div class="empty-state" id="ws-empty" hidden>
+              <div class="empty-title" id="ws-empty-title">No Workshop results</div>
+              <div class="empty-sub" id="ws-empty-sub">Try a different keyword or filter.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Workshop Item Inspector -->
+        <aside class="inspector" id="ws-inspector">
+          <div class="inspector-empty" id="ws-insp-empty">
+            <div class="inspector-empty-title">Steam Workshop</div>
+            <p>Select any wallpaper to inspect details and subscribe via your Steam client.</p>
+          </div>
+
+          <div class="inspector-body" id="ws-insp-body" hidden>
+            <div class="insp-preview-wrap">
+              <img id="ws-insp-preview" class="insp-preview" alt="" />
+            </div>
+
+            <div class="insp-header">
+              <h2 class="insp-title" id="ws-insp-title">Title</h2>
+              <div class="insp-meta-row">
+                <span class="meta-chip" id="ws-insp-type">Scene</span>
+                <span class="meta-chip" id="ws-insp-res" hidden>4K</span>
+                <span class="meta-chip" id="ws-insp-size">0 MB</span>
+                <span class="meta-chip" id="ws-insp-subs">0 subs</span>
+              </div>
+            </div>
+
+            <div class="insp-card">
+              <button class="win-btn-accent" id="ws-btn-subscribe">Subscribe in Steam</button>
+              <p class="ws-hint" id="ws-insp-hint">
+                Opens in your Steam client. Once subscribed, frame-rust automatically detects the download and adds it to Installed.
+              </p>
+            </div>
+
+            <div class="ws-desc" id="ws-insp-desc"></div>
+            <div class="ws-tags" id="ws-insp-tags"></div>
+            <div class="meta-mono" id="ws-insp-id"></div>
           </div>
         </aside>
       </main>

@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod protocol;
 pub mod supervisor;
 pub mod window;
+pub mod workshop;
 
 pub use app::{UiApp, UiAppConfig};
 pub use supervisor::{SupervisorStatus, WallpaperSupervisor};

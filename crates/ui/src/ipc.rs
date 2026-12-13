@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::supervisor::SupervisorStatus;
 use crate::window::WindowsAccentPalette;
+use crate::workshop::WorkshopQuery;
 
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +100,16 @@ pub enum UiRequest {
     RemoveImported {
         /// Imported wallpaper file or folder path.
         path: String,
+    },
+    /// Fetch a page of Wallpaper Engine items from the public Steam Workshop catalog.
+    FetchWorkshop {
+        /// Sort, search, tag, and page query.
+        query: WorkshopQuery,
+    },
+    /// Open a Steam Workshop item page directly in the user's Steam client (`steam://`).
+    OpenSteamWorkshop {
+        /// Steam Workshop `publishedfileid`.
+        id: String,
     },
     /// Open a folder in Windows Explorer (`explorer.exe`).
     OpenFolder {
