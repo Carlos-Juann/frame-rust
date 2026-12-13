@@ -154,19 +154,43 @@ impl GpuTexture {
                     TexFormat::Dxt5 => 4,
                     _ => 0,
                 };
-                return Ok(upload_raw_2d(
-                    gpu,
-                    label,
-                    wgpu_fmt,
-                    (mip_w, mip_h),
-                    (img_w, img_h),
-                    &mip.data[..expected],
-                    bytes_per_row,
-                    blocks_y,
-                    tex.header.flags_raw,
-                    true,
-                    we_fmt_id,
-                ));
+                let mut levels: Vec<(u32, u32, &[u8], u32, u32)> = Vec::new();
+                for (lvl, m) in img.mipmaps.iter().enumerate() {
+                    let exp_w = (mip_w >> lvl).max(1);
+                    let exp_h = (mip_h >> lvl).max(1);
+                    let mw = m.width.max(1);
+                    let mh = m.height.max(1);
+                    if mw != exp_w
+                        || mh != exp_h
+                        || mw < 4
+                        || mh < 4
+                        || !mw.is_multiple_of(4)
+                        || !mh.is_multiple_of(4)
+                    {
+                        break;
+                    }
+                    let bx = mw / 4;
+                    let by = mh / 4;
+                    let bpr = bx * block_bytes;
+                    let need = (bpr as usize) * (by as usize);
+                    if m.data.len() < need {
+                        break;
+                    }
+                    levels.push((mw, mh, &m.data[..need], bpr, by));
+                }
+                if !levels.is_empty() {
+                    return Ok(upload_raw_2d_mips(
+                        gpu,
+                        label,
+                        wgpu_fmt,
+                        (mip_w, mip_h),
+                        (img_w, img_h),
+                        &levels,
+                        tex.header.flags_raw,
+                        true,
+                        we_fmt_id,
+                    ));
+                }
             }
         }
 
@@ -182,19 +206,35 @@ impl GpuTexture {
             let bytes_per_row = mip_w * bpp;
             let expected = (bytes_per_row as usize) * (mip_h as usize);
             if mip.data.len() >= expected {
-                return Ok(upload_raw_2d(
-                    gpu,
-                    label,
-                    wgpu_fmt,
-                    (mip_w, mip_h),
-                    (img_w, img_h),
-                    &mip.data[..expected],
-                    bytes_per_row,
-                    mip_h,
-                    tex.header.flags_raw,
-                    false,
-                    we_fmt_id,
-                ));
+                let mut levels: Vec<(u32, u32, &[u8], u32, u32)> = Vec::new();
+                for (lvl, m) in img.mipmaps.iter().enumerate() {
+                    let exp_w = (mip_w >> lvl).max(1);
+                    let exp_h = (mip_h >> lvl).max(1);
+                    let mw = m.width.max(1);
+                    let mh = m.height.max(1);
+                    if mw != exp_w || mh != exp_h {
+                        break;
+                    }
+                    let bpr = mw * bpp;
+                    let need = (bpr as usize) * (mh as usize);
+                    if m.data.len() < need {
+                        break;
+                    }
+                    levels.push((mw, mh, &m.data[..need], bpr, mh));
+                }
+                if !levels.is_empty() {
+                    return Ok(upload_raw_2d_mips(
+                        gpu,
+                        label,
+                        wgpu_fmt,
+                        (mip_w, mip_h),
+                        (img_w, img_h),
+                        &levels,
+                        tex.header.flags_raw,
+                        false,
+                        we_fmt_id,
+                    ));
+                }
             }
         }
 
@@ -329,6 +369,39 @@ fn upload_raw_2d(
     is_bc_compressed: bool,
     we_format_id: u32,
 ) -> GpuTexture {
+    let single = [(
+        texture_size.0,
+        texture_size.1,
+        data,
+        bytes_per_row,
+        rows_per_image,
+    )];
+    upload_raw_2d_mips(
+        gpu,
+        label,
+        format,
+        texture_size,
+        image_size,
+        &single,
+        tex_flags,
+        is_bc_compressed,
+        we_format_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_raw_2d_mips(
+    gpu: &GpuContext,
+    label: &str,
+    format: wgpu::TextureFormat,
+    texture_size: (u32, u32),
+    image_size: (u32, u32),
+    levels: &[(u32, u32, &[u8], u32, u32)],
+    tex_flags: u32,
+    is_bc_compressed: bool,
+    we_format_id: u32,
+) -> GpuTexture {
+    let mip_level_count = (levels.len() as u32).max(1);
     let extent = wgpu::Extent3d {
         width: texture_size.0,
         height: texture_size.1,
@@ -337,7 +410,7 @@ fn upload_raw_2d(
     let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: extent,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -345,21 +418,27 @@ fn upload_raw_2d(
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    gpu.queue().write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bytes_per_row),
-            rows_per_image: Some(rows_per_image),
-        },
-        extent,
-    );
+    for (lvl, &(mw, mh, data, bytes_per_row, rows_per_image)) in levels.iter().enumerate() {
+        gpu.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: lvl as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(rows_per_image),
+            },
+            wgpu::Extent3d {
+                width: mw,
+                height: mh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let sampler = create_sampler(gpu.device(), tex_flags, label);
     let uv_scale = [
@@ -380,10 +459,10 @@ fn upload_raw_2d(
 }
 
 fn create_sampler(device: &wgpu::Device, tex_flags: u32, label: &str) -> wgpu::Sampler {
-    let filter = if (tex_flags & TEX_FLAG_NO_INTERPOLATION) != 0 {
-        wgpu::FilterMode::Nearest
+    let (filter, mipmap_filter) = if (tex_flags & TEX_FLAG_NO_INTERPOLATION) != 0 {
+        (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest)
     } else {
-        wgpu::FilterMode::Linear
+        (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear)
     };
     let address = if (tex_flags & TEX_FLAG_CLAMP_UVS) != 0 {
         wgpu::AddressMode::ClampToEdge
@@ -397,7 +476,7 @@ fn create_sampler(device: &wgpu::Device, tex_flags: u32, label: &str) -> wgpu::S
         address_mode_w: address,
         mag_filter: filter,
         min_filter: filter,
-        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        mipmap_filter,
         ..Default::default()
     })
 }

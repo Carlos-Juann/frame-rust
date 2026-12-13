@@ -270,6 +270,35 @@ pub fn build_preload_shim_js(
     )
 }
 
+/// Coerces stringified `project.json` property defaults (e.g. `"value": "true"` for `type: "bool"`,
+/// `"value": "150"` for `type: "slider"`) into the native JS JSON types expected by Wallpaper Engine
+/// web wallpapers (`=== true`, numeric arithmetic).
+fn coerce_project_property_value(prop_type: &str, value: &Value) -> Value {
+    match prop_type.trim().to_ascii_lowercase().as_str() {
+        "bool" => match value {
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Number(n) => Value::Bool(n.as_f64().is_some_and(|v| v != 0.0)),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Value::Bool(true),
+                "false" | "0" | "no" | "off" | "" => Value::Bool(false),
+                _ => value.clone(),
+            },
+            _ => value.clone(),
+        },
+        "slider" => match value {
+            Value::Number(_) => value.clone(),
+            Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map_or_else(|| value.clone(), Value::Number),
+            _ => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
 /// Converts a parsed [`WallpaperProject`]'s `properties` map into the JSON structure
 /// expected by `window.wallpaperPropertyListener.applyUserProperties(props)`.
 #[must_use]
@@ -277,7 +306,10 @@ pub fn project_properties_to_js_map(project: &WallpaperProject) -> Map<String, V
     let mut map = Map::new();
     for (key, prop) in project.all_properties() {
         let mut entry = Map::new();
-        entry.insert("value".to_string(), prop.value.clone());
+        entry.insert(
+            "value".to_string(),
+            coerce_project_property_value(&prop.property_type, &prop.value),
+        );
         if !prop.property_type.is_empty() {
             entry.insert(
                 "type".to_string(),
@@ -447,7 +479,9 @@ mod tests {
                 "general": {
                     "properties": {
                         "clock_color": { "type": "color", "value": "1 0.5 0" },
-                        "show_seconds": { "type": "bool", "value": true }
+                        "show_seconds": { "type": "bool", "value": true },
+                        "logorings": { "type": "bool", "value": "true" },
+                        "showbottom": { "type": "slider", "value": "150" }
                     }
                 }
             }"#,
@@ -456,6 +490,8 @@ mod tests {
 
         let map = project_properties_to_js_map(&proj);
         assert_eq!(map["show_seconds"]["value"], Value::Bool(true));
+        assert_eq!(map["logorings"]["value"], Value::Bool(true));
+        assert_eq!(map["showbottom"]["value"].as_f64(), Some(150.0));
         assert_eq!(map["clock_color"]["value"], Value::String("1 0.5 0".into()));
     }
 }

@@ -1372,12 +1372,73 @@ fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
         let mut line = rewrite_bool_arith_in_line(code);
         line = rewrite_combo_ternary_in_line(&line, combos);
         line = rewrite_float_texture_init(&line);
+        line = rewrite_int_for_loop_float_bounds(&line);
         out.push_str(&line);
         out.push_str(comment);
         out.push('\n');
     }
 
     out
+}
+
+/// Rewrites HLSL-style `for (int i = u_FloatUniform; i < u_OtherFloat; ...)` loop headers
+/// into strict GLSL 450 `for (int i = int(u_FloatUniform); i < int(u_OtherFloat); ...)`
+/// so workshop shaders with `"int": true` float uniforms compile cleanly via `naga`.
+fn rewrite_int_for_loop_float_bounds(code: &str) -> String {
+    let trimmed = code.trim_start();
+    if !trimmed.starts_with("for") {
+        return code.to_string();
+    }
+    let Some(open) = code.find('(') else {
+        return code.to_string();
+    };
+    let Some(close) = code.rfind(')') else {
+        return code.to_string();
+    };
+    if close <= open {
+        return code.to_string();
+    }
+    let header = &code[open + 1..close];
+    let parts: Vec<&str> = header.split(';').collect();
+    if parts.len() != 3 {
+        return code.to_string();
+    }
+    let init_trim = parts[0].trim();
+    if !init_trim.starts_with("int ") {
+        return code.to_string();
+    }
+    let cast_if_uniform = |expr: &str| -> String {
+        let e = expr.trim();
+        let is_plain_uniform =
+            (e.starts_with("u_") || e.starts_with("g_")) && e.bytes().all(is_ident_byte);
+        if is_plain_uniform {
+            format!("int({e})")
+        } else {
+            e.to_string()
+        }
+    };
+    let new_init = if let Some((lhs, rhs)) = init_trim.split_once('=') {
+        format!("{} = {}", lhs.trim(), cast_if_uniform(rhs))
+    } else {
+        init_trim.to_string()
+    };
+    let cond_trim = parts[1].trim();
+    let new_cond = if let Some((lhs, op, rhs)) = ["<=", ">=", "<", ">"]
+        .iter()
+        .find_map(|&op| cond_trim.split_once(op).map(|(l, r)| (l, op, r)))
+    {
+        format!("{} {op} {}", lhs.trim(), cast_if_uniform(rhs))
+    } else {
+        cond_trim.to_string()
+    };
+    format!(
+        "{}({}; {}; {}){}",
+        &code[..open],
+        new_init,
+        new_cond,
+        parts[2].trim(),
+        &code[close + 1..]
+    )
 }
 
 /// Rewrites integer combo macros used directly as ternary conditions (`INVERT ? a : b` ->

@@ -236,9 +236,51 @@ pub struct SceneCamera {
     /// Up vector `"x y z"`.
     #[serde(default)]
     pub up: Option<String>,
+    /// Optional list of animated 3D camera path JSON files (e.g. `["scripts/camera_00.json"]`).
+    #[serde(default)]
+    pub paths: Vec<String>,
     /// Any unmodeled camera fields.
     #[serde(flatten)]
     pub unknown_fields: BTreeMap<String, Value>,
+}
+
+/// Animated 3D camera path file (`scripts/camera_00.json` / `scripts/camera_paths_*.json`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CameraPathsFile {
+    /// Ordered camera animation segments.
+    #[serde(default)]
+    pub paths: Vec<CameraPathTrack>,
+}
+
+/// Single animated camera path segment inside [`CameraPathsFile`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CameraPathTrack {
+    /// Segment duration in seconds.
+    #[serde(default)]
+    pub duration: f32,
+    /// Optional segment name.
+    #[serde(default)]
+    pub name: String,
+    /// Ordered camera transform keyframes (`eye`, `center`, `up`, `timestamp`).
+    #[serde(default)]
+    pub transforms: Vec<CameraPathKeyframe>,
+}
+
+/// Single keyframe inside [`CameraPathTrack::transforms`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CameraPathKeyframe {
+    /// Camera eye position `"x y z"`.
+    #[serde(default)]
+    pub eye: String,
+    /// Camera look-at target `"x y z"`.
+    #[serde(default)]
+    pub center: String,
+    /// Camera up vector `"x y z"`.
+    #[serde(default)]
+    pub up: String,
+    /// Keyframe timestamp in seconds.
+    #[serde(default)]
+    pub timestamp: f32,
 }
 
 impl SceneCamera {
@@ -407,6 +449,8 @@ pub enum SceneObjectKind {
     Text,
     /// Dynamic light layer.
     Light,
+    /// Active 3D camera node (`objects[].camera`).
+    Camera,
     /// Empty / group / unrecognized node.
     Other,
 }
@@ -432,6 +476,21 @@ pub struct SceneObject {
     /// Optional camera object tag (e.g. `"default"` for camera path controllers).
     #[serde(default)]
     pub camera: Option<String>,
+    /// Camera vertical field-of-view in degrees (on `Camera` objects).
+    #[serde(default)]
+    pub fov: Option<f32>,
+    /// Camera zoom factor (on `Camera` objects).
+    #[serde(default)]
+    pub zoom: Option<f32>,
+    /// Optional camera path JSON file path (on `Camera` objects, e.g. `"scripts/camera_paths_34.json"`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Camera path queue playback mode (`"random"`, `"sequential"`, ...).
+    #[serde(default)]
+    pub queuemode: Option<String>,
+    /// Whether this 3D mesh renders into planar floor reflections (`_rt_Reflection`).
+    #[serde(default)]
+    pub reflected: Option<bool>,
     /// Particle JSON path (`particles/*.json`).
     #[serde(default)]
     pub particle: Option<String>,
@@ -575,6 +634,8 @@ impl SceneObject {
             SceneObjectKind::Text
         } else if self.light.is_some() {
             SceneObjectKind::Light
+        } else if self.camera.is_some() {
+            SceneObjectKind::Camera
         } else if self.model.is_some() {
             SceneObjectKind::Model3D
         } else if self.image.is_some() || self.solid == Some(true) {

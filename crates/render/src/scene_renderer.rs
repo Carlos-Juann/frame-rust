@@ -21,8 +21,8 @@ use frame_audio::{
 };
 use frame_pkg::{MdlFile, TexFile};
 use frame_scene::{
-    DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass, ModelDefinition,
-    SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
+    CameraPathsFile, DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass,
+    ModelDefinition, SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
 };
 use frame_script::{SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptValue};
 use serde_json::Value;
@@ -574,6 +574,154 @@ struct SceneLight {
     radius: f32,
 }
 
+#[derive(Debug, Clone)]
+struct CompiledCameraKeyframe {
+    timestamp: f32,
+    eye: [f32; 3],
+    center: [f32; 3],
+    up: [f32; 3],
+}
+
+#[derive(Debug, Clone)]
+struct CompiledCameraTrack {
+    duration: f32,
+    keyframes: Vec<CompiledCameraKeyframe>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledCameraPath {
+    tracks: Vec<CompiledCameraTrack>,
+    total_duration: f32,
+}
+
+impl CompiledCameraPath {
+    fn load(assets: &SceneAssetSource, path_files: &[String]) -> Option<Self> {
+        let mut tracks = Vec::new();
+        for rel in path_files {
+            let Some(txt) = assets.read_text(rel) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<CameraPathsFile>(&txt) else {
+                continue;
+            };
+            for tr in parsed.paths {
+                let mut keyframes: Vec<CompiledCameraKeyframe> = tr
+                    .transforms
+                    .iter()
+                    .filter_map(|kf| {
+                        Some(CompiledCameraKeyframe {
+                            timestamp: kf.timestamp,
+                            eye: parse_vec3_str(&kf.eye)?,
+                            center: parse_vec3_str(&kf.center)?,
+                            up: parse_vec3_str(&kf.up).unwrap_or([0.0, 1.0, 0.0]),
+                        })
+                    })
+                    .collect();
+                if keyframes.is_empty() {
+                    continue;
+                }
+                keyframes.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
+                let last_ts = keyframes.last().map_or(0.0, |k| k.timestamp);
+                let dur = if tr.duration > 1e-3 {
+                    tr.duration
+                } else {
+                    last_ts.max(1.0)
+                };
+                tracks.push(CompiledCameraTrack {
+                    duration: dur,
+                    keyframes,
+                });
+            }
+        }
+        if tracks.is_empty() {
+            return None;
+        }
+        let total_duration: f32 = tracks.iter().map(|t| t.duration).sum();
+        Some(Self {
+            tracks,
+            total_duration: total_duration.max(1.0),
+        })
+    }
+
+    fn evaluate(&self, time_sec: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let mut t = time_sec.rem_euclid(self.total_duration);
+        let mut chosen = &self.tracks[0];
+        for tr in &self.tracks {
+            if t <= tr.duration {
+                chosen = tr;
+                break;
+            }
+            t -= tr.duration;
+        }
+        let kfs = &chosen.keyframes;
+        if kfs.len() == 1 || t <= kfs[0].timestamp {
+            return (kfs[0].eye, kfs[0].center, normalize_vec3(kfs[0].up));
+        }
+        let last = &kfs[kfs.len() - 1];
+        if t >= last.timestamp {
+            return (last.eye, last.center, normalize_vec3(last.up));
+        }
+        for pair in kfs.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if t >= a.timestamp && t <= b.timestamp {
+                let span = (b.timestamp - a.timestamp).max(1e-5);
+                let raw_u = ((t - a.timestamp) / span).clamp(0.0, 1.0);
+                // Smooth ease-in-out between track keyframes for fluid camera motion.
+                let u = raw_u * raw_u * (3.0 - 2.0 * raw_u);
+                let lerp3 = |p: [f32; 3], q: [f32; 3]| -> [f32; 3] {
+                    [
+                        p[0] + (q[0] - p[0]) * u,
+                        p[1] + (q[1] - p[1]) * u,
+                        p[2] + (q[2] - p[2]) * u,
+                    ]
+                };
+                return (
+                    lerp3(a.eye, b.eye),
+                    lerp3(a.center, b.center),
+                    normalize_vec3(lerp3(a.up, b.up)),
+                );
+            }
+        }
+        (last.eye, last.center, normalize_vec3(last.up))
+    }
+}
+
+fn normalize_vec3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+/// Converts a Wallpaper Engine 3D camera object's `origin` + Euler `angles` (`[pitch, yaw, roll]`
+/// in radians) into `(eye, center, up)` for `Mat4::look_at_rh`.
+fn camera_object_look_at(origin: [f32; 3], angles: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let (pitch, yaw, roll) = (angles[0], angles[1], angles[2]);
+    let (sp, cp) = pitch.sin_cos();
+    let (sy, cy) = yaw.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+    let forward = normalize_vec3([sy * cp, sp, -cy * cp]);
+    let right_base = normalize_vec3([cy, 0.0, sy]);
+    let up_base = normalize_vec3([
+        right_base[1] * forward[2] - right_base[2] * forward[1],
+        right_base[2] * forward[0] - right_base[0] * forward[2],
+        right_base[0] * forward[1] - right_base[1] * forward[0],
+    ]);
+    let up = normalize_vec3([
+        up_base[0] * cr + right_base[0] * sr,
+        up_base[1] * cr + right_base[1] * sr,
+        up_base[2] * cr + right_base[2] * sr,
+    ]);
+    let center = [
+        origin[0] + forward[0],
+        origin[1] + forward[1],
+        origin[2] + forward[2],
+    ];
+    (origin, center, up)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassGeometry {
     /// Skinned or static `.mdl` puppet triangle mesh (`puppet_vb` + `puppet_ib`).
@@ -800,6 +948,7 @@ struct PreparedModel3D {
     color: [f32; 3],
     brightness: f32,
     alpha: f32,
+    reflected: bool,
     puppet_rig: Option<PuppetRig>,
     scripts: LayerScripts,
     submeshes: Vec<PreparedModelSubmesh>,
@@ -823,6 +972,7 @@ pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
     camera_mode: SceneCameraMode,
+    camera_path: Option<CompiledCameraPath>,
     zoom: f32,
     clear_color: wgpu::Color,
     clear_enabled: bool,
@@ -837,6 +987,7 @@ pub struct SceneRenderer {
     target_format: wgpu::TextureFormat,
     has_depth: bool,
     depth_target: RefCell<Option<DepthTarget>>,
+    reflection_target: Option<(Arc<GpuTexture>, DepthTarget)>,
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
@@ -901,8 +1052,53 @@ impl SceneRenderer {
             .orthogonalprojection
             .as_ref()
             .map_or(1080, |o| o.height.max(1));
+        let active_cam_obj = doc
+            .objects
+            .iter()
+            .find(|o| o.camera.as_deref() == Some("default"))
+            .or_else(|| doc.objects.iter().find(|o| o.camera.is_some()));
+
+        let mut camera_path_files: Vec<String> = Vec::new();
+        if let Some(cam_obj) = active_cam_obj
+            && let Some(ref p) = cam_obj.path
+            && !p.trim().is_empty()
+        {
+            camera_path_files.push(p.clone());
+        }
+        for p in &doc.camera.paths {
+            if !p.trim().is_empty() && !camera_path_files.iter().any(|existing| existing == p) {
+                camera_path_files.push(p.clone());
+            }
+        }
+        let camera_path = CompiledCameraPath::load(assets, &camera_path_files);
+
         let camera_mode = if doc.general.orthogonalprojection.is_some() {
             SceneCameraMode::Ortho
+        } else if let Some(cam_obj) = active_cam_obj {
+            let cam_origin = cam_obj
+                .origin
+                .as_ref()
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .or_else(|| doc.camera.eye.as_deref().and_then(parse_vec3_str))
+                .unwrap_or([0.0, 0.0, 100.0]);
+            let cam_angles = cam_obj
+                .angles
+                .as_ref()
+                .and_then(|d| dynamic_to_vec3(d, &user_props))
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let (eye, center, up) = camera_object_look_at(cam_origin, cam_angles);
+            SceneCameraMode::Perspective {
+                eye,
+                center,
+                up,
+                fov_deg: cam_obj
+                    .fov
+                    .or(doc.general.fov)
+                    .unwrap_or(50.0)
+                    .clamp(5.0, 160.0),
+                near_z: doc.general.nearz.unwrap_or(0.01).max(1e-4),
+                far_z: doc.general.farz.unwrap_or(10000.0),
+            }
         } else {
             let eye = doc
                 .camera
@@ -931,7 +1127,11 @@ impl SceneRenderer {
                 far_z: doc.general.farz.unwrap_or(10000.0),
             }
         };
-        let zoom = doc.general.zoom.unwrap_or(1.0).max(0.01);
+        let zoom = active_cam_obj
+            .and_then(|o| o.zoom)
+            .or(doc.general.zoom)
+            .unwrap_or(1.0)
+            .max(0.01);
         let ambient_color = doc
             .general
             .ambientcolor
@@ -1035,8 +1235,14 @@ impl SceneRenderer {
             .unwrap_or([1.0, 1.0, 1.0]);
         let active_bloom = bloom_enabled && bloom_strength > 0.01;
 
-        // Determine if any visible fullscreen composition layer (or scene bloom) requires `scene_rt`.
+        let needs_reflection = doc
+            .objects
+            .iter()
+            .any(|o| o.kind() == SceneObjectKind::Model3D && o.reflected == Some(true));
+
+        // Determine if any visible fullscreen composition layer (or scene bloom / planar reflection) requires `scene_rt`.
         let needs_scene_rt = active_bloom
+            || needs_reflection
             || doc.objects.iter().any(|obj| {
                 let visible = obj
                     .visible
@@ -1079,6 +1285,45 @@ impl SceneRenderer {
             (None, target_format)
         };
 
+        // On-demand half-res planar floor reflection target (allocated ONLY for scenes with `"reflected": true` 3D meshes).
+        let reflection_target = if needs_reflection && let Some(ref rt) = scene_rt {
+            let rw = (rt.texture_size.0 / 2).max(256);
+            let rh = (rt.texture_size.1 / 2).max(144);
+            let ref_rt = Arc::new(GpuTexture::render_target(
+                gpu,
+                rw,
+                rh,
+                OFFSCREEN_FORMAT,
+                "scene-planar-reflection",
+            ));
+            let depth_tex = gpu.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene-reflection-depth"),
+                size: wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            Some((
+                ref_rt,
+                DepthTarget {
+                    size: (rw, rh),
+                    _texture: depth_tex,
+                    view: depth_view,
+                },
+            ))
+        } else {
+            None
+        };
+
         // Identify the last visible drawable object index so a trailing fullscreen compose layer
         // can target `PassTarget::FinalSwapchain` directly and skip the extra `scene_blit` pass.
         let last_drawable_idx = doc.objects.iter().enumerate().rev().find_map(|(i, obj)| {
@@ -1095,7 +1340,10 @@ impl SceneRenderer {
                 | SceneObjectKind::Model3D
                 | SceneObjectKind::Particle
                 | SceneObjectKind::Text => Some(i),
-                SceneObjectKind::Sound | SceneObjectKind::Light | SceneObjectKind::Other => None,
+                SceneObjectKind::Sound
+                | SceneObjectKind::Light
+                | SceneObjectKind::Camera
+                | SceneObjectKind::Other => None,
             }
         });
 
@@ -1233,6 +1481,12 @@ impl SceneRenderer {
                     let mut sub_textures: Vec<Arc<GpuTexture>> = Vec::new();
                     for tex_slot in &mat_pass.textures {
                         if let Some(tex_ref) = tex_slot {
+                            if tex_ref.eq_ignore_ascii_case("_rt_Reflection")
+                                && let Some((ref ref_rt, _)) = reflection_target
+                            {
+                                sub_textures.push(Arc::clone(ref_rt));
+                                continue;
+                            }
                             sub_textures.push(load_or_cache_texture(
                                 gpu,
                                 assets,
@@ -1360,6 +1614,7 @@ impl SceneRenderer {
                     color,
                     brightness,
                     alpha,
+                    reflected: obj.reflected == Some(true),
                     puppet_rig: rig,
                     scripts,
                     submeshes,
@@ -1619,6 +1874,9 @@ impl SceneRenderer {
                     });
                 }
                 stats.lights_loaded += 1;
+                continue;
+            }
+            if obj.kind() == SceneObjectKind::Camera {
                 continue;
             }
             if obj.kind() != SceneObjectKind::ImageOrModel {
@@ -2303,6 +2561,7 @@ impl SceneRenderer {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
             camera_mode,
+            camera_path,
             zoom,
             clear_color,
             clear_enabled,
@@ -2317,6 +2576,7 @@ impl SceneRenderer {
             target_format,
             has_depth,
             depth_target: RefCell::new(None),
+            reflection_target,
             ndc_quad_vb,
             scene_rt,
             scene_blit,
@@ -2427,6 +2687,7 @@ impl SceneRenderer {
             0.0
         };
 
+        let mut persp_cam_frame = None;
         let (vp, eye_position) = match self.camera_mode {
             SceneCameraMode::Ortho => (
                 Mat4::ortho_wgpu(
@@ -2447,12 +2708,148 @@ impl SceneRenderer {
                 near_z,
                 far_z,
             } => {
+                let (act_eye, act_center, act_up) = self
+                    .camera_path
+                    .as_ref()
+                    .map_or((eye, center, up), |path| path.evaluate(time_sec));
                 let eff_fov = (fov_deg / self.zoom).clamp(5.0, 160.0).to_radians();
                 let proj = Mat4::perspective_wgpu_rh(eff_fov, view_aspect, near_z, far_z);
-                let view = Mat4::look_at_rh(eye, center, up);
-                (Mat4::mul(proj, view), eye)
+                let view = Mat4::look_at_rh(act_eye, act_center, act_up);
+                persp_cam_frame = Some((proj, act_eye, act_center, act_up));
+                (Mat4::mul(proj, view), act_eye)
             }
         };
+
+        // On-demand planar Y=0 floor reflection pass (only for 3D scenes with `"reflected": true` meshes).
+        if let Some((ref ref_rt, ref ref_depth)) = self.reflection_target
+            && let Some((proj, act_eye, act_center, act_up)) = persp_cam_frame
+        {
+            // Flip projection Y so wgpu's top-down texture V matches OpenGL-convention
+            // `screenUV = (v_ScreenPos.xy / v_ScreenPos.z) * 0.5 + 0.5` in WE reflection shaders (`grid.frag`),
+            // and mirror each reflected object across Y=0 while keeping the camera above the floor.
+            let mut ref_proj = proj;
+            ref_proj.0[5] = -ref_proj.0[5];
+            let ref_vp = Mat4::mul(ref_proj, Mat4::look_at_rh(act_eye, act_center, act_up));
+            let mirror_y = Mat4::scale(1.0, -1.0, 1.0);
+            let audio_snap_ref = *self.audio_spectrum.borrow();
+            let mut ref_ubo_buf = self.ubo_scratch.borrow_mut();
+            let mut ref_encoder =
+                gpu.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("scene-reflection-encoder"),
+                    });
+            let mut ref_draws: Vec<&PreparedModelSubmesh> = Vec::new();
+            for node in &self.nodes {
+                let SceneNode::Model3D(m3d) = node else {
+                    continue;
+                };
+                if !m3d.reflected || m3d.alpha <= 1e-4 {
+                    continue;
+                }
+                let local = Mat4::mul(
+                    Mat4::translate(m3d.origin[0], m3d.origin[1], m3d.origin[2]),
+                    Mat4::mul(
+                        Mat4::rotate_euler_xyz(m3d.angles[0], m3d.angles[1], m3d.angles[2]),
+                        Mat4::scale(m3d.scale[0], m3d.scale[1], m3d.scale[2]),
+                    ),
+                );
+                let model = Mat4::mul(mirror_y, Mat4::mul(m3d.parent_transform, local));
+                let normal_mat3 = model.normal_mat3_std140();
+                let world_mvp = Mat4::mul(ref_vp, model);
+                for sub in &m3d.submeshes {
+                    let ctx = UniformEvalContext {
+                        mvp: world_mvp,
+                        effect_mvp: world_mvp,
+                        model,
+                        normal_mat3,
+                        vp: ref_vp,
+                        eye_position: act_eye,
+                        color: m3d.color,
+                        brightness: m3d.brightness,
+                        alpha: m3d.alpha,
+                        time_sec,
+                        viewport: [ref_rt.texture_size.0 as f32, ref_rt.texture_size.1 as f32],
+                        pointer: [mouse_x, 1.0 - mouse_y],
+                        textures: &sub.pass.textures,
+                        constants: &sub.pass.constants,
+                        scripted_constants: &[],
+                        ambient_color: self.ambient_color,
+                        skylight_color: self.skylight_color,
+                        fog_distance_color: self.fog_distance_color,
+                        fog_distance_params: self.fog_distance_params,
+                        tex0_translation: [0.0, 0.0],
+                        tex0_rotation: [1.0, 0.0, 0.0, 1.0],
+                        lights: &self.lights,
+                        bones_std140: None,
+                        audio: &audio_snap_ref,
+                    };
+                    if let Some(ubo) = &sub.pass.vs_ubo {
+                        pack_uniform_buffer_into(
+                            &sub.pass.vs_uniforms.uniforms,
+                            sub.pass.vs_uniforms.buffer_size,
+                            &ctx,
+                            &mut ref_ubo_buf,
+                        );
+                        upload_ubo_if_changed(
+                            gpu.queue(),
+                            ubo,
+                            &sub.pass.last_vs_ubo,
+                            &ref_ubo_buf,
+                        );
+                    }
+                    if let Some(ubo) = &sub.pass.fs_ubo {
+                        pack_uniform_buffer_into(
+                            &sub.pass.fs_uniforms.uniforms,
+                            sub.pass.fs_uniforms.buffer_size,
+                            &ctx,
+                            &mut ref_ubo_buf,
+                        );
+                        upload_ubo_if_changed(
+                            gpu.queue(),
+                            ubo,
+                            &sub.pass.last_fs_ubo,
+                            &ref_ubo_buf,
+                        );
+                    }
+                    ref_draws.push(sub);
+                }
+            }
+            drop(ref_ubo_buf);
+            {
+                let mut rp = ref_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-reflection-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ref_rt.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(self.clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &ref_depth.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                for sub in &ref_draws {
+                    rp.set_pipeline(&sub.pass.pipeline);
+                    rp.set_bind_group(0, &sub.pass.vs_bind_group, &[]);
+                    rp.set_bind_group(1, &sub.pass.fs_bind_group, &[]);
+                    rp.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                    rp.set_index_buffer(sub.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    rp.draw_indexed(0..sub.index_count, 0, 0..1);
+                }
+            }
+            gpu.queue().submit(std::iter::once(ref_encoder.finish()));
+        }
 
         let mut encoder = gpu
             .device()
@@ -5474,6 +5871,20 @@ fn pack_uniform_buffer_into(
                 for i in 0..slots {
                     let pos = ctx.lights.get(i).map_or([0.0, 0.0, 1000.0], |l| l.position);
                     write_f32s(buf, off + i * 16, &pos);
+                }
+            }
+            "g_LightsColorRadius" => {
+                let slots = (u.size as usize / 16).min(4);
+                for i in 0..slots {
+                    let val = ctx.lights.get(i).map_or([0.0, 0.0, 0.0, 1.0], |l| {
+                        [
+                            l.color[0] * l.intensity,
+                            l.color[1] * l.intensity,
+                            l.color[2] * l.intensity,
+                            l.radius.max(0.01),
+                        ]
+                    });
+                    write_f32s(buf, off + i * 16, &val);
                 }
             }
             "g_LightsColorPremultiplied" => {

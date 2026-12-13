@@ -30,9 +30,10 @@ pub use project::{
     WallpaperType,
 };
 pub use scene::{
-    BoundPropertyValue, DynamicValue, EffectPassOverride, OrthogonalProjection, SceneCamera,
-    SceneDocument, SceneEffect, SceneGeneral, SceneObject, SceneObjectKind, UserPropertyBinding,
-    parse_vec2_str, parse_vec3_str,
+    BoundPropertyValue, CameraPathKeyframe, CameraPathTrack, CameraPathsFile, DynamicValue,
+    EffectPassOverride, OrthogonalProjection, SceneCamera, SceneDocument, SceneEffect,
+    SceneGeneral, SceneObject, SceneObjectKind, UserPropertyBinding, parse_vec2_str,
+    parse_vec3_str,
 };
 pub use steam::{
     WALLPAPER_ENGINE_APP_ID, WallpaperEnginePaths, auto_detect_wallpaper_engine_paths,

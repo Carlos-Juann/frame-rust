@@ -593,12 +593,35 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
         })
         .collect();
 
+    let default_value = match raw_type.as_str() {
+        "bool" => match &prop.value {
+            Value::Bool(b) => Value::Bool(*b),
+            Value::String(s) => Value::Bool(matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )),
+            Value::Number(n) => Value::Bool(n.as_f64().is_some_and(|v| v != 0.0)),
+            other => other.clone(),
+        },
+        "slider" => match &prop.value {
+            Value::Number(_) => prop.value.clone(),
+            Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map_or_else(|| prop.value.clone(), Value::Number),
+            other => other.clone(),
+        },
+        _ => prop.value.clone(),
+    };
+
     Some(UiPropertyItem {
         key: key.to_string(),
         label,
         prop_type: raw_type,
         order: prop.order,
-        default_value: prop.value.clone(),
+        default_value,
         min: prop.min,
         max: prop.max,
         step,

@@ -148,10 +148,26 @@ impl WallpaperProject {
         serde_json::from_str(json).map_err(|source| ProjectError::Parse { path: None, source })
     }
 
-    /// Returns the typed [`WallpaperType`] parsed case-insensitively.
+    /// Returns the typed [`WallpaperType`] parsed case-insensitively, inferring from `file`
+    /// extension when legacy Wallpaper Engine `project.json` files omit `"type"` (e.g. `techno`).
     #[must_use]
     pub fn wallpaper_type(&self) -> WallpaperType {
-        WallpaperType::parse(&self.raw_type)
+        let parsed = WallpaperType::parse(&self.raw_type);
+        if matches!(parsed, WallpaperType::Other(ref s) if s.trim().is_empty()) {
+            let ext = Path::new(self.file.trim())
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return match ext.as_str() {
+                "json" | "pkg" => WallpaperType::Scene,
+                "html" | "htm" => WallpaperType::Web,
+                "mp4" | "mkv" | "webm" | "mov" | "avi" | "gif" => WallpaperType::Video,
+                "exe" => WallpaperType::Application,
+                _ => parsed,
+            };
+        }
+        parsed
     }
 
     /// Returns merged user properties (preferring `general.properties` over legacy root `properties`).
@@ -280,5 +296,12 @@ mod tests {
             proj.resolve_entry_path(Path::new("C:/wallpapers/123"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn infers_wallpaper_type_from_file_extension_when_type_is_omitted() {
+        let raw = r#"{ "title": "Techno", "file": "techno.json" }"#;
+        let proj = WallpaperProject::parse_str(raw).expect("valid legacy project.json");
+        assert_eq!(proj.wallpaper_type(), WallpaperType::Scene);
     }
 }

@@ -80,16 +80,19 @@ pub const TEX_FLAG_CLAMP_UVS: u32 = 0x02;
 pub const TEX_FLAG_IS_GIF: u32 = 0x04;
 /// Placeholder texture flag.
 pub const TEX_FLAG_PLACEHOLDER: u32 = 0x08;
-/// Video-backed texture flag.
-pub const TEX_FLAG_IS_VIDEO_TEXTURE: u32 = 0x10;
+/// Disable mipmap generation (`"nomip": true` in `.tex-json`).
+pub const TEX_FLAG_NO_MIP: u32 = 0x10;
+/// Video-backed texture flag (`"isvideotexture"`).
+pub const TEX_FLAG_IS_VIDEO_TEXTURE: u32 = 0x20;
 /// sRGB color space hint flag.
-pub const TEX_FLAG_SRGB: u32 = 0x20;
+pub const TEX_FLAG_SRGB: u32 = 0x40;
 /// 3D / volumetric texture flag.
-pub const TEX_FLAG_IS_3D: u32 = 0x40;
+pub const TEX_FLAG_IS_3D: u32 = 0x80;
 const ALL_KNOWN_TEX_FLAGS: u32 = TEX_FLAG_NO_INTERPOLATION
     | TEX_FLAG_CLAMP_UVS
     | TEX_FLAG_IS_GIF
     | TEX_FLAG_PLACEHOLDER
+    | TEX_FLAG_NO_MIP
     | TEX_FLAG_IS_VIDEO_TEXTURE
     | TEX_FLAG_SRGB
     | TEX_FLAG_IS_3D;
@@ -416,7 +419,7 @@ impl TexFile {
     /// Decodes image `image_index` (top mipmap level 0) into tightly packed RGBA8 pixels,
     /// cropping power-of-two GPU padding back to `image_width x image_height` when applicable.
     pub fn decode_image_to_rgba(&self, image_index: usize) -> Result<DecodedRgbaImage> {
-        if self.is_video_mp4 || self.header.is_video_flag() {
+        if self.is_video_mp4 || (self.header.is_video_flag() && self.free_image_format < 0) {
             return Err(PkgError::EmbeddedVideoTexture);
         }
 
