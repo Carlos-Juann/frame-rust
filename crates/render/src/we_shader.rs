@@ -351,7 +351,9 @@ fn reflect_ubo_layout(module: &naga::Module, uniforms: &mut [ReflectedUniform]) 
         {
             for member in members {
                 if let Some(m_name) = member.name.as_deref()
-                    && let Some(u) = uniforms.iter_mut().find(|u| u.name == m_name)
+                    && let Some(u) = uniforms.iter_mut().find(|u| {
+                        u.name == m_name || m_name.strip_prefix("_we_ubo_") == Some(u.name.as_str())
+                    })
                 {
                     u.offset = member.offset;
                     u.size = module.types[member.ty].inner.size(module.to_ctx());
@@ -963,7 +965,7 @@ fn rewrite_to_glsl_450(
     let mut uniforms = Vec::new();
     let mut samplers = Vec::new();
     let mut next_binding: u32 = 1;
-    let mut next_attr_loc: u32 = 5;
+    let mut next_attr_loc: u32 = 7;
     let mut next_varying_loc: u32 = 0;
     let mut local_varying_map: BTreeMap<String, u32> =
         varying_locations.cloned().unwrap_or_default();
@@ -1046,6 +1048,8 @@ fn rewrite_to_glsl_450(
                 "a_Normal" => 2,
                 "a_BlendIndices" => 3,
                 "a_BlendWeights" => 4,
+                "a_TexCoordVec4" => 5,
+                "a_Tangent4" => 6,
                 _ => {
                     let l = next_attr_loc;
                     next_attr_loc += 1;
@@ -1142,30 +1146,87 @@ fn rewrite_to_glsl_450(
             "layout(location = 0) out vec4 _we_FragColor;\n#define gl_FragColor _we_FragColor\n",
         );
     }
+    let mut body = String::with_capacity(src.len());
+    for line in body_lines {
+        body.push_str(&line);
+        body.push('\n');
+    }
+
+    // Detect scalar uniform arrays (e.g. `uniform float g_AudioSpectrum16Left[16]`) passed by value
+    // as bare arguments to helper functions (e.g. WE's official `CreateAudioResponse(g_AudioSpectrum16Left, ...)`).
+    // In GLSL 450 std140 UBOs, arrays have stride 16 whereas function parameters `float a[16]` have
+    // stride 4, causing `naga`'s GLSL frontend to reject the call. Unpack those arrays into a
+    // private global array at the top of `main()` while keeping the UBO layout untouched.
+    let mut unpacked_scalar_arrays: Vec<(String, String, usize)> = Vec::new();
+    for u in &uniforms {
+        if matches!(u.glsl_type.as_str(), "float" | "int" | "uint")
+            && let Some(arr) = u.array_suffix.as_deref()
+            && let Ok(len) = arr
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .parse::<usize>()
+            && len > 0
+            && has_bare_array_identifier(&body, &u.name)
+        {
+            unpacked_scalar_arrays.push((u.name.clone(), u.glsl_type.clone(), len));
+        }
+    }
+    let unpacked_set: HashSet<&str> = unpacked_scalar_arrays
+        .iter()
+        .map(|(n, _, _)| n.as_str())
+        .collect();
+
     if !uniforms.is_empty() {
         glsl.push_str(&format!(
             "layout(std140, set = {bind_group}, binding = 0) uniform _WeUniforms {{\n"
         ));
         for u in &uniforms {
             let suffix = u.array_suffix.as_deref().unwrap_or("");
-            glsl.push_str(&format!("    {} {}{};\n", u.glsl_type, u.name, suffix));
+            if unpacked_set.contains(u.name.as_str()) {
+                glsl.push_str(&format!(
+                    "    {} _we_ubo_{}{};\n",
+                    u.glsl_type, u.name, suffix
+                ));
+            } else {
+                glsl.push_str(&format!("    {} {}{};\n", u.glsl_type, u.name, suffix));
+            }
         }
         glsl.push_str("};\n");
+        for (name, ty, len) in &unpacked_scalar_arrays {
+            glsl.push_str(&format!("{ty} {name}[{len}];\n"));
+        }
     }
     glsl.push_str(&sampler_decls);
-    let mut body = String::with_capacity(src.len());
-    for line in body_lines {
-        body.push_str(&line);
-        body.push('\n');
-    }
-    let sampler_kinds: HashMap<&str, bool> = samplers
+
+    // Collect `#define <alias> <sampler>` macros (e.g. `#define g_NormalMapSampler g_Texture1`
+    // in WE's stock `generic.frag`) so `texSample2D(g_NormalMapSampler, ...)` expands cleanly to
+    // `texture(sampler2D(g_Texture1, g_Texture1_sampler), ...)`.
+    let mut sampler_kinds: HashMap<String, (String, bool)> = samplers
         .iter()
-        .map(|s| (s.name.as_str(), s.is_cube))
+        .map(|s| (s.name.clone(), (s.name.clone(), s.is_cube)))
         .collect();
-    let rewritten_body = rewrite_hlsl_compat(
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#define ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(alias), Some(target)) = (parts.next(), parts.next())
+                && parts.next().is_none()
+                && !alias.contains('(')
+                && let Some((canon, is_cube)) = sampler_kinds.get(target).cloned()
+            {
+                sampler_kinds.insert(alias.to_string(), (canon, is_cube));
+            }
+        }
+    }
+
+    let mut rewritten_body = rewrite_hlsl_compat(
         &rewrite_reserved_identifiers(&rewrite_tex_sample_calls(&body, &sampler_kinds)),
         &final_combos,
     );
+    if !unpacked_scalar_arrays.is_empty() {
+        rewritten_body =
+            inject_scalar_array_unpack_in_main(&rewritten_body, &unpacked_scalar_arrays);
+    }
     glsl.push_str(&rewritten_body);
 
     RewrittenGlsl {
@@ -1216,7 +1277,7 @@ fn rewrite_reserved_identifiers(src: &str) -> String {
 
 /// Rewrites `texSample2D*` / `texSample2DCube` calls without C `##` token pasting,
 /// which `naga`'s GLSL preprocessor (`pp-rs`) does not support.
-fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<&str, bool>) -> String {
+fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<String, (String, bool)>) -> String {
     const CALLS: &[(&str, &str)] = &[
         ("texSample2DBackBuffer", "texture"),
         ("texSample2DGrad", "textureGrad"),
@@ -1281,13 +1342,13 @@ fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<&str, bool>) -> S
                 let first_arg = src[arg_start..comma].trim();
                 out.push_str(glsl_fn);
                 out.push('(');
-                if let Some(&is_cube) = sampler_kinds.get(first_arg) {
-                    let ctor = if is_cube { "samplerCube" } else { "sampler2D" };
+                if let Some((canon, is_cube)) = sampler_kinds.get(first_arg) {
+                    let ctor = if *is_cube { "samplerCube" } else { "sampler2D" };
                     out.push_str(ctor);
                     out.push('(');
-                    out.push_str(first_arg);
+                    out.push_str(canon);
                     out.push_str(", ");
-                    out.push_str(first_arg);
+                    out.push_str(canon);
                     out.push_str("_sampler)");
                 } else {
                     out.push_str(first_arg);
@@ -1403,6 +1464,7 @@ fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
         line = rewrite_combo_ternary_in_line(&line, combos);
         line = rewrite_float_texture_init(&line);
         line = rewrite_int_for_loop_float_bounds(&line);
+        line = rewrite_uint_modulo_in_line(&line);
         out.push_str(&line);
         out.push_str(comment);
         out.push('\n');
@@ -1630,12 +1692,138 @@ fn rewrite_bool_arith_in_line(code: &str) -> String {
     out
 }
 
+/// Rewrites HLSL-style modulo expressions inside `uint <var> = <lhs> % <rhs>;` declarations
+/// (e.g. `uint barFreq1 = frequency % RESOLUTION;` and `uint barFreq2 = (barFreq1 + 1) % RESOLUTION;`
+/// in Workshop audio visualizers like `Simple_Audio_Bars`) into strict GLSL 450 `uint` arithmetic.
+fn rewrite_uint_modulo_in_line(code: &str) -> String {
+    let trimmed = code.trim_start();
+    let indent_len = code.len() - trimmed.len();
+    let indent = &code[..indent_len];
+    let Some(rest) = trimmed.strip_prefix("uint ") else {
+        return code.to_string();
+    };
+    let Some(eq_idx) = rest.find('=') else {
+        return code.to_string();
+    };
+    let lhs_decl = rest[..eq_idx].trim();
+    if lhs_decl.is_empty() || !lhs_decl.bytes().all(is_ident_byte) {
+        return code.to_string();
+    }
+    let rhs_with_semi = rest[eq_idx + 1..].trim();
+    let Some(rhs) = rhs_with_semi.strip_suffix(';') else {
+        return code.to_string();
+    };
+    let mut depth = 0usize;
+    let mut mod_idx = None;
+    for (idx, b) in rhs.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'%' if depth == 0 => {
+                mod_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(pct) = mod_idx else {
+        return code.to_string();
+    };
+    let left_expr = rewrite_bare_int_literals_to_uint(rhs[..pct].trim());
+    let right_expr = rewrite_bare_int_literals_to_uint(rhs[pct + 1..].trim());
+    format!("{indent}uint {lhs_decl} = uint({left_expr}) % uint({right_expr});")
+}
+
+fn rewrite_bare_int_literals_to_uint(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.'))
+        {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let is_float_or_suffixed = i < bytes.len()
+                && matches!(bytes[i], b'.' | b'e' | b'E' | b'u' | b'U' | b'f' | b'F');
+            if is_float_or_suffixed {
+                out.push_str(&expr[start..i]);
+            } else {
+                out.push_str("uint(");
+                out.push_str(&expr[start..i]);
+                out.push(')');
+            }
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Returns `true` if `ident` appears in `src` as a standalone identifier NOT immediately
+/// followed by `[` (e.g. passed by value to a helper function like `CreateAudioResponse(arr, ...)`).
+fn has_bare_array_identifier(src: &str, ident: &str) -> bool {
+    let bytes = src.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let after = i + needle.len();
+            let next_ok = after == bytes.len() || !is_ident_byte(bytes[after]);
+            if prev_ok && next_ok {
+                let mut k = after;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k >= bytes.len() || bytes[k] != b'[' {
+                    return true;
+                }
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Injects scalar array copy loops at the start of `void main() {` for unpacked std140 arrays.
+fn inject_scalar_array_unpack_in_main(src: &str, arrays: &[(String, String, usize)]) -> String {
+    let Some(main_pos) = src.find("void main") else {
+        return src.to_string();
+    };
+    let Some(rel_brace) = src[main_pos..].find('{') else {
+        return src.to_string();
+    };
+    let insert_at = main_pos + rel_brace + 1;
+    let mut init_code = String::new();
+    init_code.push('\n');
+    for (idx, (name, _, len)) in arrays.iter().enumerate() {
+        init_code.push_str(&format!(
+            "    for (int _we_ai{idx} = 0; _we_ai{idx} < {len}; ++_we_ai{idx}) {{ {name}[_we_ai{idx}] = _we_ubo_{name}[_we_ai{idx}]; }}\n"
+        ));
+    }
+    let mut out = String::with_capacity(src.len() + init_code.len());
+    out.push_str(&src[..insert_at]);
+    out.push_str(&init_code);
+    out.push_str(&src[insert_at..]);
+    out
+}
+
 /// Rewrites scalar/vec2 uniform arrays inside `_WeUniforms` from `array<f32, N>`
 /// (illegal in WGSL `var<uniform>` due to the 16-byte uniform array stride rule)
 /// into `array<vec4<f32>, N>` (exact same `std140` 16-byte element stride!) and
 /// appends `.x` (or `.xy`) to indexed reads of those members.
 fn patch_wgsl_uniform_scalar_arrays(wgsl: &str, uniforms: &[ReflectedUniform]) -> String {
-    let mut scalar_arrays: Vec<(&str, &str, &str)> = Vec::new(); // (name, wgsl_elem_type, swizzle)
+    let mut scalar_arrays: Vec<(String, &str, &str)> = Vec::new(); // (field_name, wgsl_elem_type, swizzle)
     for u in uniforms {
         if u.array_suffix.is_none() {
             continue;
@@ -1648,7 +1836,8 @@ fn patch_wgsl_uniform_scalar_arrays(wgsl: &str, uniforms: &[ReflectedUniform]) -
             _ => None,
         };
         if let Some((from_ty, _to_ty, swizzle)) = info {
-            scalar_arrays.push((u.name.as_str(), from_ty, swizzle));
+            scalar_arrays.push((u.name.clone(), from_ty, swizzle));
+            scalar_arrays.push((format!("_we_ubo_{}", u.name), from_ty, swizzle));
         }
     }
     if scalar_arrays.is_empty() {
@@ -1676,11 +1865,17 @@ fn patch_wgsl_uniform_scalar_arrays(wgsl: &str, uniforms: &[ReflectedUniform]) -
             "u32" => "vec4<u32>",
             _ => "vec4<f32>",
         };
-        // 1. Patch member declaration in `struct _WeUniforms`:
-        //    `name: array<f32, 64>` -> `name: array<vec4<f32>, 64>`
-        let decl_needle = format!("{name}: array<{from_ty},");
-        let decl_repl = format!("{name}: array<{to_ty},");
-        out = out.replace(&decl_needle, &decl_repl);
+        // 1. Patch member declaration ONLY inside `struct _WeUniforms { ... }` (never `var<private>`):
+        //    `    name: array<f32, 64>` -> `    name: array<vec4<f32>, 64>`
+        if let Some(struct_start) = out.find("struct _WeUniforms")
+            && let Some(rel_end) = out[struct_start..].find('}')
+        {
+            let struct_end = struct_start + rel_end;
+            let decl_needle = format!(" {name}: array<{from_ty},");
+            let decl_repl = format!(" {name}: array<{to_ty},");
+            let patched_struct = out[struct_start..struct_end].replace(&decl_needle, &decl_repl);
+            out.replace_range(struct_start..struct_end, &patched_struct);
+        }
 
         // 2. Patch indexed reads: `<uniform_var>.<name>[...]` -> `<uniform_var>.<name>[...].x`
         let access_needle = format!("{uniform_var}.{name}[");
@@ -1876,6 +2071,88 @@ void main() {
             fs.wgsl.contains("].x"),
             "expected .x swizzle on uniform array read in WGSL:\n{}",
             fs.wgsl
+        );
+    }
+
+    #[test]
+    fn resolves_sampler_define_aliases_unpacks_audio_array_args_and_rewrites_uint_modulo() {
+        // 1. Sampler `#define` alias (WE stock `generic.frag` pattern).
+        let frag_alias = r#"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+#define g_NormalMapSampler g_Texture1
+varying vec2 v_TexCoord;
+void main() {
+    vec4 a = texSample2D(g_Texture0, v_TexCoord);
+    vec4 n = texSample2D(g_NormalMapSampler, v_TexCoord);
+    gl_FragColor = vec4(a.rgb * n.rgb, 1.0);
+}
+"#;
+        let fs_alias = translate_we_shader(
+            frag_alias,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("sampler #define alias translates cleanly");
+        assert!(fs_alias.wgsl.contains("@fragment"));
+
+        // 2. Scalar uniform array passed by value to a helper function (WE stock `pulse.vert`).
+        let vert_audio = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform float g_AudioSpectrum16Left[16];
+uniform float g_AudioSpectrum16Right[16];
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying float v_Pulse;
+float CreateAudioResponse(float l[16], float r[16]) {
+    return (l[0] + r[0]) * 0.5;
+}
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_Pulse = CreateAudioResponse(g_AudioSpectrum16Left, g_AudioSpectrum16Right);
+}
+"#;
+        let vs_audio = translate_we_shader(
+            vert_audio,
+            WeShaderStage::Vertex,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("audio array passed to helper function translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&vs_audio.wgsl).is_ok(),
+            "unpacked audio WGSL must parse cleanly:\n{}",
+            vs_audio.wgsl
+        );
+
+        // 3. HLSL-style `uint x = float_expr % N` (Workshop `Simple_Audio_Bars` pattern).
+        let frag_mod = r#"
+#define RESOLUTION 16
+uniform float g_AudioSpectrum16Left[16];
+varying vec2 v_TexCoord;
+void main() {
+    float frequency = floor(v_TexCoord.x * 16.0);
+    uint barFreq1 = frequency % RESOLUTION;
+    uint barFreq2 = (barFreq1 + 1) % RESOLUTION;
+    float v = (g_AudioSpectrum16Left[barFreq1] + g_AudioSpectrum16Left[barFreq2]) * 0.5;
+    gl_FragColor = vec4(vec3(v), 1.0);
+}
+"#;
+        let fs_mod = translate_we_shader(
+            frag_mod,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("HLSL uint modulo translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_mod.wgsl).is_ok(),
+            "uint modulo WGSL must parse cleanly:\n{}",
+            fs_mod.wgsl
         );
     }
 }

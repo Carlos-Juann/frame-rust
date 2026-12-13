@@ -349,6 +349,7 @@ globalThis.__weRegisterLayer = function(d) {
         __visible: d.visible,
         __color: new Vec3(d.color[0], d.color[1], d.color[2]),
         __text: d.text,
+        __texFrame: null,
         get origin() { return this.__origin.copy(); },
         set origin(v) { this.__origin = new Vec3(v); markDirty(); },
         get scale() { return this.__scale.copy(); },
@@ -368,6 +369,24 @@ globalThis.__weRegisterLayer = function(d) {
         pause() {},
         isPlaying() { return false; },
         getMaterial() { return {}; },
+        getTextureAnimation() {
+            const self = this;
+            return {
+                setFrame(idx) {
+                    const n = Math.max(0, Math.floor(Number(idx) || 0));
+                    if (self.__texFrame !== n) {
+                        self.__texFrame = n;
+                        markDirty();
+                    }
+                },
+                getFrame() { return self.__texFrame == null ? 0 : self.__texFrame; },
+                play() {},
+                pause() {},
+                stop() {},
+                isPlaying() { return self.__texFrame == null; },
+                frameCount: 1,
+            };
+        },
         getLayer(n) { return globalThis.__weScene.getLayer(n); },
     };
     globalThis.__weLayers[name] = layer;
@@ -392,6 +411,7 @@ globalThis.__weTakeLayerMutations = function() {
             visible: l.__visible,
             color: [l.__color.x, l.__color.y, l.__color.z],
             text: l.__text,
+            texFrame: l.__texFrame,
         });
     }
     globalThis.__weMutatedLayers = Object.create(null);
@@ -590,6 +610,30 @@ globalThis.__weDispatchCursorUp = function(wx, wy, wz) {
     }
 };
 
+globalThis.__weDispatchCursorMove = function(wx, wy, wz) {
+    const ev = {
+        worldPosition: new Vec3(wx, wy, wz),
+        rawPosition: new Vec2(wx, wy),
+    };
+    for (let i = 0; i < globalThis.__weScripts.length; i++) {
+        const rec = globalThis.__weScripts[i];
+        if (!rec) continue;
+        if (rec.cursorMove) {
+            try { rec.cursorMove(ev); } catch (_) {}
+        }
+    }
+};
+
+globalThis.__weHasCursorHandlers = function() {
+    for (let i = 0; i < globalThis.__weScripts.length; i++) {
+        const rec = globalThis.__weScripts[i];
+        if (rec && (rec.cursorDown || rec.cursorUp || rec.cursorClick || rec.cursorMove)) {
+            return true;
+        }
+    }
+    return false;
+};
+
 globalThis.__weEvalInit = function(id, initialVal) {
     const rec = globalThis.__weScripts[id];
     if (!rec) return initialVal;
@@ -675,6 +719,7 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              cursorDown: typeof cursorDown === 'function' ? cursorDown : null,\n\
              cursorUp: typeof cursorUp === 'function' ? cursorUp : null,\n\
              cursorClick: typeof cursorClick === 'function' ? cursorClick : null,\n\
+             cursorMove: typeof cursorMove === 'function' ? cursorMove : null,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
              applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,\n\

@@ -423,16 +423,34 @@ fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBu
 
 fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
     if path.is_dir() {
-        if let Ok(proj) = WallpaperProject::load_from_dir(path)
-            && !proj.raw_type.is_empty()
-        {
-            return Ok(proj.wallpaper_type());
+        let project_json = path.join("project.json");
+        if project_json.is_file() {
+            match WallpaperProject::load_from_dir(path) {
+                Ok(proj) => {
+                    let ty = proj.wallpaper_type();
+                    if !matches!(ty, WallpaperType::Other(_)) {
+                        return Ok(ty);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: failed to parse `{}` ({err}); falling back to directory heuristics",
+                        project_json.display()
+                    );
+                }
+            }
         }
         if path.join("scene.pkg").is_file() || path.join("scene.json").is_file() {
             return Ok(WallpaperType::Scene);
         }
         if path.join("index.html").is_file() {
             return Ok(WallpaperType::Web);
+        }
+        if project_json.is_file() {
+            return Err(format!(
+                "cannot detect wallpaper type in directory `{}` (project.json has no recognized `type` or `file` extension)",
+                path.display()
+            ));
         }
         return Err(format!(
             "cannot detect wallpaper type in directory `{}` (missing project.json)",

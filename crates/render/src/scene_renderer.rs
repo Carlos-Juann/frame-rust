@@ -101,6 +101,32 @@ void main() {
 }
 "#;
 
+/// Clean-room shader that captures the underlying `scene_rt` sub-rectangle directly behind
+/// a local `config.passthrough == true` composition layer (`models/util/composelayer.json`).
+const LOCAL_COMPOSE_CAPTURE_VERT_WE: &str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    v_ScreenCoord = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix).xyw;
+    vec2 ndc = vec2(a_TexCoord.x * 2.0 - 1.0, (1.0 - a_TexCoord.y) * 2.0 - 1.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#;
+
+const LOCAL_COMPOSE_CAPTURE_FRAG_WE: &str = r#"
+uniform sampler2D g_Texture0;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    vec2 ndc = v_ScreenCoord.xy / v_ScreenCoord.z;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    gl_FragColor = vec4(texSample2D(g_Texture0, uv).rgb, 1.0);
+}
+"#;
+
 /// Built-in fallback clean-room WE sprite shader used when a scene references a shader
 /// unavailable on disk (e.g., synthetic tests without a local Steam WE installation).
 const FALLBACK_SPRITE_VERT_WE: &str = r#"
@@ -277,6 +303,7 @@ struct SceneVertex {
     blend_indices: [u32; 4],
     blend_weights: [f32; 4],
     tangent: [f32; 4],
+    uv4: [f32; 4],
 }
 
 impl SceneVertex {
@@ -290,6 +317,7 @@ impl SceneVertex {
                 "a_BlendIndices" => (wgpu::VertexFormat::Uint32x4, 48),
                 "a_BlendWeights" => (wgpu::VertexFormat::Float32x4, 64),
                 "a_Tangent4" => (wgpu::VertexFormat::Float32x4, 80),
+                "a_TexCoordVec4" => (wgpu::VertexFormat::Float32x4, 96),
                 _ => (wgpu::VertexFormat::Float32x4, 32),
             };
             attrs.push(wgpu::VertexAttribute {
@@ -754,6 +782,8 @@ enum PassGeometry {
     PuppetMesh,
     /// Layer's aligned quad (with `local_ortho` for offscreen or world `vp * model` for SceneOutput).
     LayerQuad,
+    /// Local passthrough compose capture (`layer.vertex_buffer` with `world_mvp` sampling `scene_rt` into `ping_a`).
+    LocalComposeCapture,
     /// Fullscreen clip-space NDC quad (`[-1..+1, -1..+1, 0]`).
     NdcQuad,
 }
@@ -796,6 +826,8 @@ struct SpriteSheetAnim {
     frames: Vec<frame_pkg::TexSpriteFrame>,
     total_duration: f32,
     page_sizes: Vec<(u32, u32)>,
+    /// Optional explicit frame index set by SceneScript `getTextureAnimation().setFrame(idx)`.
+    frame_override: Cell<Option<usize>>,
     /// Keep all atlas page GPU textures alive for per-page bind groups.
     _page_textures: Vec<Arc<GpuTexture>>,
 }
@@ -805,25 +837,30 @@ impl SpriteSheetAnim {
         if self.frames.is_empty() {
             return ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], 0);
         }
-        let t = if self.total_duration > 1e-5 {
-            time_sec.rem_euclid(self.total_duration)
+        let chosen = if let Some(forced) = self.frame_override.get() {
+            &self.frames[forced.min(self.frames.len() - 1)]
         } else {
-            0.0
-        };
-        let mut acc = 0.0f32;
-        let mut chosen = &self.frames[0];
-        for f in &self.frames {
-            let dt = if f.frame_time > 1e-4 {
-                f.frame_time
+            let t = if self.total_duration > 1e-5 {
+                time_sec.rem_euclid(self.total_duration)
             } else {
-                1.0 / 30.0
+                0.0
             };
-            acc += dt;
-            if t < acc {
-                chosen = f;
-                break;
+            let mut acc = 0.0f32;
+            let mut picked = &self.frames[0];
+            for f in &self.frames {
+                let dt = if f.frame_time > 1e-4 {
+                    f.frame_time
+                } else {
+                    1.0 / 30.0
+                };
+                acc += dt;
+                if t < acc {
+                    picked = f;
+                    break;
+                }
             }
-        }
+            picked
+        };
         let page_idx = (chosen.image_id as usize).min(self.page_sizes.len().saturating_sub(1));
         let (pw, ph) = self.page_sizes.get(page_idx).copied().unwrap_or((1, 1));
         let tw = pw.max(1) as f32;
@@ -932,8 +969,8 @@ struct PreparedLayer {
     skip_when_silent: bool,
     /// If `Some(rt)`, copy the current `scene_rt` into `rt` before executing this layer's passes.
     capture_scene_into: Option<Arc<GpuTexture>>,
-    /// If `Some(rt)`, clear `rt` to transparent before executing this non-fullscreen compose layer's passes.
-    clear_rt_before_passes: Option<Arc<GpuTexture>>,
+    /// If `Some((rt, color))`, clear `rt` to `color` before executing this non-fullscreen compose layer's passes.
+    clear_rt_before_passes: Option<(Arc<GpuTexture>, wgpu::Color)>,
     vertex_buffer: wgpu::Buffer,
     /// Optional `.mdl` puppet mesh vertex/index buffers and skeletal rig evaluator (Stage S5).
     puppet_vb: Option<wgpu::Buffer>,
@@ -1364,7 +1401,16 @@ impl SceneRenderer {
                         .and_then(|d| dynamic_to_bool(d, &user_props))
                         .unwrap_or(true)
                 });
-                is_fullscreen_compose_object(obj, ortho_w, ortho_h) && has_visible_effects
+                let is_passthrough_local_compose = is_compose_object(obj)
+                    && obj
+                        .config
+                        .as_ref()
+                        .and_then(|c| c.get("passthrough"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                (is_fullscreen_compose_object(obj, ortho_w, ortho_h)
+                    || is_passthrough_local_compose)
+                    && has_visible_effects
             });
 
         let (scene_rt, scene_draw_format) = if needs_scene_rt {
@@ -1601,6 +1647,7 @@ impl SceneRenderer {
                     visible: initial_visible,
                     color,
                     text: String::new(),
+                    tex_frame: None,
                 };
 
                 let mut submeshes = Vec::new();
@@ -1652,6 +1699,12 @@ impl SceneRenderer {
                             blend_indices: v.blend_indices,
                             blend_weights: v.blend_weights,
                             tangent: v.tangent,
+                            uv4: [
+                                v.tex_coord[0] * uv_scale[0],
+                                v.tex_coord[1] * uv_scale[1],
+                                v.tex_coord_extra[0],
+                                v.tex_coord_extra[1],
+                            ],
                         })
                         .collect();
 
@@ -2175,6 +2228,7 @@ impl SceneRenderer {
                                 frames: sheet.frames.clone(),
                                 total_duration: total_duration.max(1.0 / 30.0),
                                 page_sizes,
+                                frame_override: Cell::new(None),
                                 _page_textures: pages,
                             });
                             continue;
@@ -2335,7 +2389,7 @@ impl SceneRenderer {
 
             let mut prepared_passes: Vec<CompiledPass> = Vec::new();
             let mut capture_scene_into: Option<Arc<GpuTexture>> = None;
-            let mut clear_rt_before_passes: Option<Arc<GpuTexture>> = None;
+            let mut clear_rt_before_passes: Option<(Arc<GpuTexture>, wgpu::Color)> = None;
             let mut puppet_effect_output_rt: Option<Arc<GpuTexture>> = None;
 
             // If this is the very last visible drawable node and is an unconditional fullscreen
@@ -2382,6 +2436,7 @@ impl SceneRenderer {
                     visible: true,
                     color,
                     text: String::new(),
+                    tex_frame: None,
                 };
                 let (eff_final_target, eff_final_format) = if direct_swapchain_final {
                     (PassTarget::FinalSwapchain, target_format)
@@ -2418,7 +2473,7 @@ impl SceneRenderer {
                     eff_final_target,
                     eff_final_format,
                     eff_scene_depth,
-                    mat_pass.blending.as_deref(),
+                    effective_we_blending(obj.color_blend_mode, mat_pass.blending.as_deref()),
                     is_fullscreen_compose,
                     has_puppet,
                     &user_props,
@@ -2445,9 +2500,44 @@ impl SceneRenderer {
                             capture_scene_into = Some(Arc::clone(&ping_a));
                         }
                     } else if is_compose {
-                        // Local non-fullscreen compose layer (e.g., `Simple_Audio_Bars`): guarantee
-                        // `ping_a` (`g_Texture0` / `previous`) is transparent with exact `rt_w × rt_h`.
-                        clear_rt_before_passes = Some(Arc::clone(&ping_a));
+                        let is_passthrough = obj
+                            .config
+                            .as_ref()
+                            .and_then(|c| c.get("passthrough"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_passthrough
+                            && let Some(srt) = scene_rt.as_ref()
+                            && let Ok((vs_meta, fs_meta)) = translate_we_shader_pair(
+                                LOCAL_COMPOSE_CAPTURE_VERT_WE,
+                                LOCAL_COMPOSE_CAPTURE_FRAG_WE,
+                                &BTreeMap::new(),
+                                |_| None,
+                            )
+                            && let Ok(cap_pass) = build_compiled_pass(
+                                gpu.device(),
+                                &format!("compose-cap-{}", obj.name),
+                                vs_meta,
+                                fs_meta,
+                                vec![Arc::clone(srt)],
+                                &[],
+                                BTreeMap::new(),
+                                Vec::new(),
+                                OFFSCREEN_FORMAT,
+                                wgpu::BlendState::REPLACE,
+                                None,
+                                Some("nocull"),
+                                PassGeometry::LocalComposeCapture,
+                                PassTarget::Offscreen(Arc::clone(&ping_a)),
+                                None,
+                                &fallback_white,
+                            )
+                        {
+                            prepared_passes.push(cap_pass);
+                        } else {
+                            clear_rt_before_passes =
+                                Some((Arc::clone(&ping_a), wgpu::Color::TRANSPARENT));
+                        }
                     } else if !used_direct_input {
                         // Draw base layer (unskinned atlas quad) into `ping_a` first.
                         let base_pass = compile_material_pass(
@@ -2506,6 +2596,12 @@ impl SceneRenderer {
                         blend_indices: v.blend_indices,
                         blend_weights: v.blend_weights,
                         tangent: v.tangent,
+                        uv4: [
+                            v.tex_coord[0] * uv_scale[0],
+                            v.tex_coord[1] * uv_scale[1],
+                            v.tex_coord_extra[0],
+                            v.tex_coord_extra[1],
+                        ],
                     })
                     .collect();
 
@@ -2555,7 +2651,10 @@ impl SceneRenderer {
                     }
                 }
 
-                let blend = blend_state_from_we(mat_pass.blending.as_deref());
+                let blend = blend_state_from_we(effective_we_blending(
+                    obj.color_blend_mode,
+                    mat_pass.blending.as_deref(),
+                ));
                 let puppet_pass = compile_material_pass(
                     gpu,
                     assets,
@@ -2581,7 +2680,10 @@ impl SceneRenderer {
                 stats.puppets_loaded += 1;
             } else if prepared_passes.is_empty() {
                 // Non-puppet layer with 0 compiled effect passes: draw base quad straight to SceneOutput.
-                let blend = blend_state_from_we(mat_pass.blending.as_deref());
+                let blend = blend_state_from_we(effective_we_blending(
+                    obj.color_blend_mode,
+                    mat_pass.blending.as_deref(),
+                ));
                 let layer_depth = if obj.fullscreen == Some(true)
                     || model_def.as_ref().and_then(|m| m.fullscreen) == Some(true)
                     || is_fullscreen_compose
@@ -2852,6 +2954,15 @@ impl SceneRenderer {
         self.uses_media
     }
 
+    /// Returns `true` if any compiled SceneScript exports cursor interaction callbacks
+    /// (`cursorDown`, `cursorUp`, `cursorClick`, or `cursorMove`).
+    #[must_use]
+    pub fn has_cursor_scripts(&self) -> bool {
+        self.script_engine
+            .as_ref()
+            .is_some_and(|se| se.borrow().has_cursor_handlers())
+    }
+
     /// Drains any one-shot sound layer names triggered by SceneScript `layer.play()` calls.
     pub fn take_sound_triggers(&self) -> Vec<String> {
         std::mem::take(&mut *self.pending_sound_triggers.borrow_mut())
@@ -2880,8 +2991,8 @@ impl SceneRenderer {
                 0.0,
             ],
             SceneCameraMode::Perspective { center, .. } => [
-                center[0] + (norm_x - 0.5) * 400.0,
-                center[1] + (0.5 - norm_y) * 225.0,
+                center[0] + (norm_x - 0.5) * self.ortho_width,
+                center[1] + (0.5 - norm_y) * self.ortho_height,
                 center[2],
             ],
         }
@@ -2910,6 +3021,25 @@ impl SceneRenderer {
             let world = self.cursor_world_pos(norm_x, norm_y);
             let mut se = se_cell.borrow_mut();
             se.dispatch_cursor_up(world);
+            let ops = se.take_scene_ops();
+            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
+            self.pending_sound_triggers
+                .borrow_mut()
+                .extend(ops.sound_triggers);
+            let muts = se.take_layer_mutations();
+            apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
+        }
+    }
+
+    /// Dispatches desktop cursor movement (`cursorMove`) to interactive SceneScript handlers.
+    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
+        if let Some(se_cell) = &self.script_engine {
+            let world = self.cursor_world_pos(norm_x, norm_y);
+            let mut se = se_cell.borrow_mut();
+            if !se.has_cursor_handlers() {
+                return;
+            }
+            se.dispatch_cursor_move(world);
             let ops = se.take_scene_ops();
             self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
             self.pending_sound_triggers
@@ -3666,7 +3796,7 @@ impl SceneRenderer {
                                     rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
                                 }
                             }
-                            PassGeometry::LayerQuad => {
+                            PassGeometry::LayerQuad | PassGeometry::LocalComposeCapture => {
                                 rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
                                 rpass.draw(0..6, 0..1);
                             }
@@ -4091,8 +4221,8 @@ impl SceneRenderer {
                 );
             }
 
-            // Local non-fullscreen compose layer clear: ensure `ping_a` (`previous`) is transparent.
-            if let Some(rt) = &layer.clear_rt_before_passes {
+            // Local non-fullscreen compose layer clear before executing its effect chain.
+            if let Some((rt, clear_col)) = &layer.clear_rt_before_passes {
                 flush_scene_draws(
                     &mut pending_draws,
                     &mut encoder,
@@ -4107,7 +4237,7 @@ impl SceneRenderer {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: wgpu::LoadOp::Clear(*clear_col),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -4181,13 +4311,19 @@ impl SceneRenderer {
                             layer.local_ortho,
                             [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
                         ),
+                        (PassTarget::Offscreen(rt), PassGeometry::LocalComposeCapture) => (
+                            world_mvp,
+                            [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
+                        ),
                         (PassTarget::Offscreen(rt), PassGeometry::NdcQuad) => (
                             Mat4::identity(),
                             [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
                         ),
                         (
                             PassTarget::SceneOutput,
-                            PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
+                            PassGeometry::LayerQuad
+                            | PassGeometry::LocalComposeCapture
+                            | PassGeometry::PuppetMesh,
                         ) => (
                             if layer.fullscreen
                                 && matches!(self.camera_mode, SceneCameraMode::Perspective { .. })
@@ -4203,7 +4339,9 @@ impl SceneRenderer {
                         }
                         (
                             PassTarget::FinalSwapchain,
-                            PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
+                            PassGeometry::LayerQuad
+                            | PassGeometry::LocalComposeCapture
+                            | PassGeometry::PuppetMesh,
                         ) => (layer.local_ortho, [final_vw, final_vh]),
                         (PassTarget::FinalSwapchain, PassGeometry::NdcQuad) => {
                             (Mat4::identity(), [final_vw, final_vh])
@@ -4320,7 +4458,7 @@ impl SceneRenderer {
                                         rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
                                     }
                                 }
-                                PassGeometry::LayerQuad => {
+                                PassGeometry::LayerQuad | PassGeometry::LocalComposeCapture => {
                                     rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
                                     rpass.draw(0..6, 0..1);
                                 }
@@ -4338,7 +4476,10 @@ impl SceneRenderer {
                                 &mut depth_cleared,
                                 self.clear_color,
                             );
-                            let offscreen_load = if cpass.geometry == PassGeometry::NdcQuad {
+                            let offscreen_load = if matches!(
+                                cpass.geometry,
+                                PassGeometry::NdcQuad | PassGeometry::LocalComposeCapture
+                            ) {
                                 // SAFETY: `PassGeometry::NdcQuad` covers 100% of the offscreen RT
                                 // (`[-1..+1]`) with `BlendState::REPLACE`, overwriting every pixel
                                 // without reading previous attachment contents.
@@ -4379,7 +4520,7 @@ impl SceneRenderer {
                                         rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
                                     }
                                 }
-                                PassGeometry::LayerQuad => {
+                                PassGeometry::LayerQuad | PassGeometry::LocalComposeCapture => {
                                     rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
                                     rpass.draw(0..6, 0..1);
                                 }
@@ -4919,6 +5060,7 @@ fn load_dynamic_asset_template(
                         frames: sheet.frames.clone(),
                         total_duration,
                         page_sizes,
+                        frame_override: Cell::new(None),
                         _page_textures: pages,
                     });
                     mat_pass
@@ -5067,6 +5209,9 @@ fn apply_layer_mutations(
                     ]);
                     layer.alpha.set(m.alpha);
                     layer.color.set(m.color);
+                    if let (Some(frame), Some(ss)) = (m.tex_frame, &layer.spritesheet) {
+                        ss.frame_override.set(Some(frame));
+                    }
                     if let Some(s) = &layer.scripts.visible {
                         s.current.set(m.visible);
                     }
@@ -5227,6 +5372,7 @@ fn ensure_script_engine<'a>(
                         visible,
                         color,
                         text,
+                        tex_frame: None,
                     });
                 }
                 *e = Some(se);
@@ -5272,6 +5418,7 @@ fn compile_layer_scripts(
         visible: initial_visible,
         color,
         text: initial_text.to_string(),
+        tex_frame: None,
     };
 
     if let Some((src, sp)) = obj.visible.as_ref().and_then(DynamicValue::script_binding)
@@ -5924,7 +6071,9 @@ fn build_layer_effect_passes(
                 pass_format,
                 pass_blend,
                 pass_depth,
-                mat_pass.cullmode.as_deref(),
+                // 2D image/compose layers can be horizontally or vertically mirrored via negative
+                // `scale` (e.g. `scale.x < 0`), flipping triangle winding — never backface-cull them.
+                Some("nocull"),
                 geometry,
                 pass_target,
                 pending_copy.take(),
@@ -6068,28 +6217,37 @@ fn compile_model3d_submesh_pass(
     combos.insert("MORPHING".to_string(), 0);
     combos.insert("BLENDMODE".to_string(), 0);
 
-    // Activate normal mapping & PBR component masks when the corresponding texture slots are bound.
-    if mat_pass
-        .textures
-        .get(1)
-        .and_then(|t| t.as_deref())
-        .is_some()
-    {
-        combos.entry("NORMALMAP".to_string()).or_insert(1);
-    }
-    if mat_pass
-        .textures
-        .get(2)
-        .and_then(|t| t.as_deref())
-        .is_some()
-    {
-        combos.entry("PBRMASKS".to_string()).or_insert(1);
-        if mat_pass.constantshadervalues.contains_key("emissivecolor")
-            || mat_pass
-                .constantshadervalues
-                .contains_key("emissivebrightness")
+    // Activate normal mapping & PBR component masks when the corresponding texture slots are bound
+    // on modern `generic4`/`generic3`/`generic2` materials. Legacy `generic` explicitly declares its
+    // own `NORMALMAP`/`LIGHTMAP` combos (where slot 1 can be a lightmap instead of a normalmap).
+    let is_legacy_generic = mat_pass
+        .shader
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("generic"));
+    let has_lightmap = combos.get("LIGHTMAP").copied().unwrap_or(0) != 0;
+    if !is_legacy_generic && !has_lightmap {
+        if mat_pass
+            .textures
+            .get(1)
+            .and_then(|t| t.as_deref())
+            .is_some()
         {
-            combos.entry("EMISSIVE_MAP".to_string()).or_insert(1);
+            combos.entry("NORMALMAP".to_string()).or_insert(1);
+        }
+        if mat_pass
+            .textures
+            .get(2)
+            .and_then(|t| t.as_deref())
+            .is_some()
+        {
+            combos.entry("PBRMASKS".to_string()).or_insert(1);
+            if mat_pass.constantshadervalues.contains_key("emissivecolor")
+                || mat_pass
+                    .constantshadervalues
+                    .contains_key("emissivebrightness")
+            {
+                combos.entry("EMISSIVE_MAP".to_string()).or_insert(1);
+            }
         }
     }
     for (slot, tex) in sub_textures.iter().enumerate() {
@@ -6214,12 +6372,6 @@ fn compile_model3d_submesh_pass(
         .as_deref()
         .unwrap_or("normal")
         .to_ascii_lowercase();
-    let is_generic_3d = mat_pass.shader.as_deref().is_some_and(|s| {
-        s.eq_ignore_ascii_case("generic")
-            || s.eq_ignore_ascii_case("generic2")
-            || s.eq_ignore_ascii_case("generic3")
-            || s.eq_ignore_ascii_case("generic4")
-    });
     let opaque_preserve_alpha = wgpu::BlendState {
         color: wgpu::BlendComponent::REPLACE,
         alpha: wgpu::BlendComponent {
@@ -6229,11 +6381,10 @@ fn compile_model3d_submesh_pass(
         },
     };
     let blend = match blending_lc.as_str() {
-        "opaque" | "none" => opaque_preserve_alpha,
-        // Custom 3D shaders (e.g. `car` with `SPECULARALPHA=1`) store specular/reflection masks in
-        // alpha when blending is `normal`/unspecified; preserve opaque destination alpha so DWM/PNG
-        // compositing never fades solid 3D geometry. Stock `generic*` keeps alpha-blending for foliage cards.
-        "normal" if !is_generic_3d => opaque_preserve_alpha,
+        // In Wallpaper Engine 3D materials, omitted or `"normal"` blending is OPAQUE (alpha often
+        // stores roughness/detail/specular masks such as `DETAILINALPHA=1` in `arsenal`). Only
+        // explicit `"translucent"`, `"additive"`, `"screen"`, etc. alpha-blend.
+        "normal" | "opaque" | "none" => opaque_preserve_alpha,
         other => blend_state_from_we(Some(other)),
     };
     let depth_compare = match mat_pass.depthtest.as_deref() {
@@ -7676,6 +7827,7 @@ fn build_quad_from_bounds(
         blend_indices,
         blend_weights,
         tangent,
+        uv4: [0.0, 0.0, 0.0, 0.0],
     };
     let tr = SceneVertex {
         pos: [x1, y1, 0.0],
@@ -7685,6 +7837,7 @@ fn build_quad_from_bounds(
         blend_indices,
         blend_weights,
         tangent,
+        uv4: [u1, 0.0, u1, 0.0],
     };
     let br = SceneVertex {
         pos: [x1, y0, 0.0],
@@ -7694,6 +7847,7 @@ fn build_quad_from_bounds(
         blend_indices,
         blend_weights,
         tangent,
+        uv4: [u1, v1, u1, v1],
     };
     let bl = SceneVertex {
         pos: [x0, y0, 0.0],
@@ -7703,12 +7857,29 @@ fn build_quad_from_bounds(
         blend_indices,
         blend_weights,
         tangent,
+        uv4: [0.0, v1, 0.0, v1],
     };
     [tl, bl, br, tl, br, tr]
 }
 
 fn build_ndc_quad() -> [SceneVertex; 6] {
     build_quad_from_bounds(-1.0, 1.0, -1.0, 1.0, [1.0, 1.0])
+}
+
+/// Maps Wallpaper Engine's scene object `colorBlendMode` integer (matching `common_blending.h`)
+/// to a hardware blend mode override when non-Normal.
+fn effective_we_blending(
+    color_blend_mode: Option<i32>,
+    mat_blending: Option<&str>,
+) -> Option<&str> {
+    match color_blend_mode {
+        Some(1 | 5) => Some("darken"),
+        Some(2) => Some("multiply"),
+        Some(6 | 10) => Some("lighten"),
+        Some(7) => Some("screen"),
+        Some(8 | 9) => Some("additive"),
+        _ => mat_blending,
+    }
 }
 
 fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
@@ -7742,6 +7913,22 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
                 src_factor: wgpu::BlendFactor::One,
                 dst_factor: wgpu::BlendFactor::OneMinusSrc,
                 operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
+        "lighten" => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
+        "darken" => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
             },
             alpha: wgpu::BlendComponent::OVER,
         },
@@ -8877,6 +9064,7 @@ void main() {
             ],
             total_duration: 1.0,
             page_sizes: vec![(1024, 512), (1024, 512)],
+            frame_override: Cell::new(None),
             _page_textures: Vec::new(),
         };
 

@@ -542,6 +542,9 @@ pub struct SceneObject {
     /// Solid color layer flag.
     #[serde(default)]
     pub solid: Option<bool>,
+    /// Optional layer config block (e.g. `{"passthrough": true}` on composition layers).
+    #[serde(default)]
+    pub config: Option<Value>,
     /// Copy framebuffer background before effects.
     #[serde(default)]
     pub copybackground: Option<bool>,

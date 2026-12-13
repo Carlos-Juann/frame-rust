@@ -86,6 +86,8 @@ pub struct ScriptLayerInfo {
     pub color: [f32; 3],
     /// Optional layer text (`thisLayer.text`).
     pub text: String,
+    /// Optional explicit spritesheet frame set via `thisLayer.getTextureAnimation().setFrame(idx)`.
+    pub tex_frame: Option<usize>,
 }
 
 impl Default for ScriptLayerInfo {
@@ -99,6 +101,7 @@ impl Default for ScriptLayerInfo {
             visible: true,
             color: [1.0; 3],
             text: String::new(),
+            tex_frame: None,
         }
     }
 }
@@ -155,6 +158,7 @@ pub struct SceneScriptEngine {
     scripts: Vec<CompiledScriptMeta>,
     uses_audio: bool,
     uses_media: bool,
+    has_cursor_handlers: bool,
 }
 
 impl SceneScriptEngine {
@@ -194,6 +198,7 @@ impl SceneScriptEngine {
             scripts: Vec::new(),
             uses_audio: false,
             uses_media: false,
+            has_cursor_handlers: false,
         };
 
         engine.with_timeout(|ctx| {
@@ -225,6 +230,13 @@ impl SceneScriptEngine {
     #[must_use]
     pub const fn uses_media(&self) -> bool {
         self.uses_media
+    }
+
+    /// Returns `true` if any compiled SceneScript exports cursor interaction callbacks
+    /// (`cursorDown`, `cursorUp`, `cursorClick`, or `cursorMove`).
+    #[must_use]
+    pub const fn has_cursor_handlers(&self) -> bool {
+        self.has_cursor_handlers
     }
 
     /// Registers or refreshes a scene layer's metadata in `thisScene.getLayer(name)`.
@@ -269,6 +281,27 @@ impl SceneScriptEngine {
             let dispatch: Function = ctx
                 .globals()
                 .get("__weDispatchCursorUp")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            dispatch
+                .call::<_, ()>((
+                    f64::from(world_pos[0]),
+                    f64::from(world_pos[1]),
+                    f64::from(world_pos[2]),
+                ))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            Ok(())
+        });
+    }
+
+    /// Dispatches a desktop cursor movement event (`cursorMove`) in scene world coordinates.
+    pub fn dispatch_cursor_move(&mut self, world_pos: [f32; 3]) {
+        if !self.has_cursor_handlers {
+            return;
+        }
+        let _ = self.with_timeout(|ctx| {
+            let dispatch: Function = ctx
+                .globals()
+                .get("__weDispatchCursorMove")
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             dispatch
                 .call::<_, ()>((
@@ -339,6 +372,10 @@ impl SceneScriptEngine {
                         .and_then(JsonValue::as_str)
                         .unwrap_or("")
                         .to_string(),
+                    tex_frame: item
+                        .get("texFrame")
+                        .and_then(JsonValue::as_u64)
+                        .map(|n| n as usize),
                 },
             );
         }
@@ -559,6 +596,18 @@ impl SceneScriptEngine {
             })
         {
             self.uses_media = has_media;
+        }
+        if !self.has_cursor_handlers
+            && let Ok(has_cursor) = self.with_timeout(|ctx| {
+                let f: Function = ctx
+                    .globals()
+                    .get("__weHasCursorHandlers")
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+                f.call::<_, bool>(())
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+            })
+        {
+            self.has_cursor_handlers = has_cursor;
         }
 
         Ok((ScriptHandle(id), after_init))
@@ -1290,5 +1339,39 @@ export function update() {
             "expected jump sprite to rise upward, got {:?}",
             after_tick["vita_jump"].origin
         );
+        assert!(engine.has_cursor_handlers());
+    }
+
+    #[test]
+    fn texture_animation_set_frame_reports_tex_frame_mutation() {
+        let script = r#"
+'use strict';
+export function update(value) {
+    thisLayer.getTextureAnimation().setFrame(1);
+    return value;
+}
+"#;
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("engine init");
+        let info = ScriptLayerInfo {
+            name: "number.am.pm".into(),
+            visible: true,
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&info);
+        let (handle, _) = engine
+            .compile_property(
+                "number.am.pm.visible",
+                script,
+                None,
+                &props,
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("compile setFrame script");
+        assert!(!engine.has_cursor_handlers());
+        let _ = engine.update_bool(handle, true);
+        let muts = engine.take_layer_mutations();
+        assert_eq!(muts["number.am.pm"].tex_frame, Some(1));
     }
 }

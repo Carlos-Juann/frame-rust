@@ -472,8 +472,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut paused_ticks = 0u64;
     let mut next_frame = Instant::now();
     let mut prev_lbutton_down = false;
+    let mut prev_cursor_xy: Option<(i32, i32)> = None;
+    // Enable hardware-latched Raw Input button capture on-demand ONLY for interactive scenes
+    // with `cursorDown`/`cursorClick`/`cursorUp`/`cursorMove` handlers (zero overhead on static scenes).
+    if !synthetic && bundle.renderer.has_cursor_scripts() {
+        let _ = host.enable_raw_mouse_input_now();
+    }
     // Clear any latched primary-button state from before the wallpaper started.
     let _ = frame_desktop_host::poll_left_mouse_button();
+    let _ = host.take_raw_left_button_events();
 
     'run_loop: while !stop_flag.load(Ordering::Acquire) {
         if let Some(limit) = max_seconds
@@ -612,15 +619,27 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             bundle.renderer.dispatch_media(&snap);
         }
         let cursor = host.sample_cursor_now().cloned();
+        let (raw_downs, raw_ups) = host.take_raw_left_button_events();
         let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
         if let Some(ref c) = cursor
             && c.over_desktop
         {
-            if (lbutton_down && !prev_lbutton_down) || (!prev_lbutton_down && lbutton_pressed) {
+            let triggered_down = raw_downs > 0
+                || (lbutton_down && !prev_lbutton_down)
+                || (!prev_lbutton_down && lbutton_pressed);
+            let triggered_up = raw_ups > 0 || (!lbutton_down && prev_lbutton_down);
+            if triggered_down {
                 bundle
                     .renderer
                     .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
-            } else if !lbutton_down && prev_lbutton_down {
+            }
+            if prev_cursor_xy != Some(c.local_px) {
+                bundle
+                    .renderer
+                    .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
+                prev_cursor_xy = Some(c.local_px);
+            }
+            if triggered_up {
                 bundle
                     .renderer
                     .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);

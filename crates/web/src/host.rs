@@ -8,7 +8,7 @@ use frame_scene::WallpaperProject;
 use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 use crate::error::{Result, WebError};
 use crate::protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, serve_local_asset};
@@ -59,11 +59,20 @@ pub struct WebWallpaperConfig {
 
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
 pub struct WebWallpaperView {
+    // Field declaration order matters: drop `webview` before `_web_context`.
     webview: WebView,
+    _web_context: WebContext,
     paused: bool,
     ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>>,
     directory_bindings: BTreeMap<String, PathBuf>,
     random_counter: usize,
+}
+
+fn web_wallpaper_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("webview-wallpaper")
 }
 
 impl WebWallpaperView {
@@ -102,7 +111,11 @@ impl WebWallpaperView {
             size: PhysicalSize::new(config.width.max(1), config.height.max(1)).into(),
         };
 
-        let mut builder = WebViewBuilder::new()
+        let data_dir = web_wallpaper_data_dir();
+        let _ = std::fs::create_dir_all(&data_dir);
+        let mut web_context = WebContext::new(Some(data_dir));
+
+        let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(bounds)
             .with_background_color((0, 0, 0, 255))
             .with_autoplay(true)
@@ -151,6 +164,7 @@ impl WebWallpaperView {
 
         Ok(Self {
             webview,
+            _web_context: web_context,
             paused: false,
             ipc_inbox,
             directory_bindings: BTreeMap::new(),

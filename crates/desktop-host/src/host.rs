@@ -26,7 +26,9 @@ use crate::embed::{
     DesktopEmbedTarget, SurfaceCompositionHint, probe_and_prepare_desktop, refresh_desktop_surface,
 };
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
-use crate::input::{CursorSnapshot, register_raw_mouse_input, sample_cursor_snapshot};
+use crate::input::{
+    CursorSnapshot, decode_raw_mouse_buttons, register_raw_mouse_input, sample_cursor_snapshot,
+};
 use crate::monitor::{
     MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,
     enumerate_monitors,
@@ -48,6 +50,8 @@ struct ObserverFlags {
     display_changed: AtomicBool,
     explorer_restarted: AtomicBool,
     cursor_dirty: AtomicBool,
+    raw_lbutton_downs: AtomicU32,
+    raw_lbutton_ups: AtomicU32,
     power_changed: AtomicBool,
     session_locked: AtomicBool,
     quit_requested: AtomicBool,
@@ -60,6 +64,8 @@ impl ObserverFlags {
             display_changed: AtomicBool::new(false),
             explorer_restarted: AtomicBool::new(false),
             cursor_dirty: AtomicBool::new(false),
+            raw_lbutton_downs: AtomicU32::new(0),
+            raw_lbutton_ups: AtomicU32::new(0),
             power_changed: AtomicBool::new(false),
             session_locked: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
@@ -251,6 +257,21 @@ impl DesktopHost {
         let monitors: Vec<MonitorInfo> = self.windows.iter().map(|w| w.monitor().clone()).collect();
         self.last_cursor = sample_cursor_snapshot(&monitors);
         self.last_cursor.as_ref()
+    }
+
+    /// Enables asynchronous background Raw Input (`RIDEV_INPUTSINK`) on the observer window
+    /// after initialization (used on-demand only for interactive wallpapers with cursor handlers).
+    pub fn enable_raw_mouse_input_now(&self) -> Result<()> {
+        register_raw_mouse_input(self.observer_hwnd.raw())
+    }
+
+    /// Drains hardware-latched primary mouse button `(downs, ups)` captured via `WM_INPUT`
+    /// since the previous call so fast desktop clicks are never dropped or stolen by other apps.
+    #[must_use]
+    pub fn take_raw_left_button_events(&self) -> (u32, u32) {
+        let downs = self.flags.raw_lbutton_downs.swap(0, Ordering::AcqRel);
+        let ups = self.flags.raw_lbutton_ups.swap(0, Ordering::AcqRel);
+        (downs, ups)
     }
 
     /// Sleeps efficiently in the OS kernel until either a Win32 message arrives
@@ -489,6 +510,13 @@ unsafe extern "system" fn observer_wnd_proc(
                 }
                 WM_INPUT => {
                     flags.cursor_dirty.store(true, Ordering::Release);
+                    let (left_down, left_up) = decode_raw_mouse_buttons(lparam);
+                    if left_down {
+                        flags.raw_lbutton_downs.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if left_up {
+                        flags.raw_lbutton_ups.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 WM_POWERBROADCAST => {
                     flags.power_changed.store(true, Ordering::Release);

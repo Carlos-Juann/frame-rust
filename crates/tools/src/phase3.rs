@@ -13,6 +13,7 @@ use frame_audio::{
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
+    enable_per_monitor_dpi_awareness,
 };
 use frame_scene::WallpaperType;
 use frame_web::{
@@ -47,7 +48,8 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let synthetic = has_flag(flag_args, "--synthetic");
     let devtools = has_flag(flag_args, "--devtools");
 
-    let composition_hint = match parse_str_flag(flag_args, "--child-style").unwrap_or("layered") {
+    let _ = enable_per_monitor_dpi_awareness();
+    let composition_hint = match parse_str_flag(flag_args, "--child-style").unwrap_or("dcomp") {
         "dcomp" => SurfaceCompositionHint::DirectCompositionChild,
         "layered" => SurfaceCompositionHint::LayeredChild,
         other => {
@@ -92,10 +94,12 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     }
 
     let stop = install_ctrlc_flag()?;
+    // Never enable 1000 Hz `WM_INPUT` on the WebView2 STA thread; sample cursor on the paced
+    // tick below so WebView2 COM messages never trigger an unbounded `evaluate_script` storm.
     let mut host = DesktopHost::new(DesktopHostConfig {
         composition_hint,
         pause_policy,
-        enable_raw_mouse_input: true,
+        enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
     })
@@ -293,6 +297,12 @@ fn run_web_event_loop(
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
+    // Cap JS IPC ticks (cursor/audio/media) to <= 30 Hz regardless of how frequently WebView2's
+    // internal Chromium COM messages wake the Win32 message queue — prevents IPC feedback storms
+    // while letting Chromium's own `requestAnimationFrame` run natively at display refresh.
+    let ipc_hz = target_fps.clamp(1, 30);
+    let tick_interval = Duration::from_secs_f64(1.0 / f64::from(ipc_hz));
+    let mut next_tick = Instant::now();
     let audio_enabled = project.is_none_or(|p| p.general.supportsaudioprocessing);
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
@@ -300,71 +310,112 @@ fn run_web_event_loop(
     let mut media_rev = 0u64;
     let mut sent_media_status = false;
     let mut sent_silent_audio = true;
+    let mut last_cursor_sent: Option<(String, i32, i32)> = None;
 
-    while !stop.load(Ordering::Acquire) {
+    'web_loop: while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
             && start.elapsed() >= Duration::from_secs(secs)
         {
             break;
         }
 
-        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
-        if check_pause {
-            last_pause_check = Instant::now();
-        }
-
-        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
-        if events.quit_requested {
-            break;
-        }
-
-        if !events.topology_diff.is_empty() {
-            for removed in &events.topology_diff.removed {
-                views.remove(removed);
+        // Pump Win32 & WebView2 STA messages until `next_tick` without firing JS IPC early.
+        let events = loop {
+            if stop.load(Ordering::Acquire) {
+                break 'web_loop;
             }
-            for updated in &events.topology_diff.updated {
-                if let Some(v) = views.get(&updated.device_name) {
-                    let _ = v.resize(updated.bounds.width(), updated.bounds.height());
+            if let Some(secs) = max_seconds
+                && start.elapsed() >= Duration::from_secs(secs)
+            {
+                break 'web_loop;
+            }
+
+            let now = Instant::now();
+            let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+            if check_pause {
+                last_pause_check = now;
+            }
+
+            let ev = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+            if ev.quit_requested {
+                break 'web_loop;
+            }
+
+            if !ev.topology_diff.is_empty() {
+                for removed in &ev.topology_diff.removed {
+                    views.remove(removed);
+                }
+                for updated in &ev.topology_diff.updated {
+                    if let Some(v) = views.get(&updated.device_name) {
+                        let _ = v.resize(updated.bounds.width(), updated.bounds.height());
+                    }
+                }
+                for added in &ev.topology_diff.added {
+                    if let Some(win) = host
+                        .windows()
+                        .iter()
+                        .find(|w| w.monitor().device_name == added.device_name)
+                    {
+                        let cfg = WebWallpaperConfig {
+                            root_dir: root_dir.to_path_buf(),
+                            entry_file: entry_file.to_string(),
+                            width: added.bounds.width(),
+                            height: added.bounds.height(),
+                            target_fps,
+                            language: "en-us".to_string(),
+                            project: project.cloned(),
+                            devtools,
+                            muted,
+                        };
+                        let view = WebWallpaperView::build_for_window(win, cfg)
+                            .map_err(|e| e.to_string())?;
+                        views.insert(added.device_name.clone(), view);
+                    }
                 }
             }
-            for added in &events.topology_diff.added {
-                if let Some(win) = host
-                    .windows()
-                    .iter()
-                    .find(|w| w.monitor().device_name == added.device_name)
-                {
-                    let cfg = WebWallpaperConfig {
-                        root_dir: root_dir.to_path_buf(),
-                        entry_file: entry_file.to_string(),
-                        width: added.bounds.width(),
-                        height: added.bounds.height(),
-                        target_fps,
-                        language: "en-us".to_string(),
-                        project: project.cloned(),
-                        devtools,
-                        muted,
-                    };
-                    let view =
-                        WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
-                    views.insert(added.device_name.clone(), view);
+
+            for (name, view) in views.iter_mut() {
+                let _ = view.pump_ipc();
+                let should_pause = ev.pause_states.get(name).is_some_and(|r| r.is_paused());
+                if let Err(err) = view.set_paused(should_pause) {
+                    eprintln!("Web pause warning on {name}: {err}");
                 }
             }
-        }
 
-        for (name, view) in views.iter_mut() {
-            let _ = view.pump_ipc();
-            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
-            if let Err(err) = view.set_paused(should_pause) {
-                eprintln!("Web pause warning on {name}: {err}");
+            if ev.all_monitors_paused() {
+                host.wait_for_events(250);
+                next_tick = Instant::now();
+                continue;
             }
-        }
 
-        if let Some(cursor) = &events.cursor
+            if now >= next_tick {
+                break ev;
+            }
+            let wait_ms = (next_tick - now).as_millis().min(250) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            } else {
+                std::thread::yield_now();
+            }
+        };
+
+        let now = Instant::now();
+        next_tick = (next_tick + tick_interval).max(now);
+
+        if let Some(cursor) = host.sample_cursor_now()
             && cursor.over_desktop
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
-            let _ = view.forward_mouse_move(cursor.local_px.0, cursor.local_px.1);
+            let cur_key = (
+                cursor.monitor_device.clone(),
+                cursor.local_px.0,
+                cursor.local_px.1,
+            );
+            if last_cursor_sent.as_ref() != Some(&cur_key) {
+                let _ = view.forward_mouse_move(cursor.local_px.0, cursor.local_px.1);
+                last_cursor_sent = Some(cur_key);
+            }
         }
 
         if let Some(ref audio) = audio_capture
@@ -411,12 +462,6 @@ fn run_web_event_loop(
             }
             sent_media_status = true;
         }
-
-        host.wait_for_events(if events.all_monitors_paused() {
-            250
-        } else {
-            33
-        });
     }
     if let Some(ref mut smtc) = smtc_monitor {
         smtc.stop();

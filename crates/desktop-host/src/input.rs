@@ -3,10 +3,16 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetCursorPos, WindowFromPoint};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_LEFT_BUTTON_UP, WindowFromPoint,
+};
 
 use crate::error::{Result, win32_err};
 use crate::monitor::MonitorInfo;
@@ -103,20 +109,72 @@ pub fn poll_left_mouse_button() -> (bool, bool) {
     (is_down, was_pressed)
 }
 
+/// Decodes primary mouse button down/up transitions from a `WM_INPUT` message (`LPARAM`).
+///
+/// Returns `(left_down, left_up)` without allocating or blocking the Win32 input queue.
+#[must_use]
+pub fn decode_raw_mouse_buttons(lparam: LPARAM) -> (bool, bool) {
+    let mut raw = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let hraw = HRAWINPUT(lparam.0 as *mut _);
+    // SAFETY: `raw` is a properly aligned stack buffer large enough for `RAWINPUT`, and `hraw`
+    // is the `HRAWINPUT` handle delivered with `WM_INPUT`.
+    let written = unsafe {
+        GetRawInputData(
+            hraw,
+            RID_INPUT,
+            Some(std::ptr::from_mut(&mut raw).cast()),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if written == u32::MAX || written == 0 || raw.header.dwType != RIM_TYPEMOUSE.0 {
+        return (false, false);
+    }
+    // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE.0` guarantees the `mouse` union field is active,
+    // and `usButtonFlags` is valid for standard `RAWMOUSE` packets.
+    let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+    let left_down = (u32::from(btn_flags) & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
+    let left_up = (u32::from(btn_flags) & RI_MOUSE_LEFT_BUTTON_UP) != 0;
+    (left_down, left_up)
+}
+
+fn read_hwnd_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is valid writable UTF-16 memory for `GetClassNameW`.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn is_desktop_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "SysListView32"
+            | "SHELLDLL_DefView"
+            | "WorkerW"
+            | "Progman"
+            | "DirectUIHWND"
+            | "FolderView"
+    ) || cls.starts_with("FrameRustWallpaperWindow")
+}
+
 fn is_point_over_desktop(pt: POINT) -> bool {
     // SAFETY: `WindowFromPoint` returns the window under `pt` (or null).
     let hwnd = unsafe { WindowFromPoint(pt) };
     if hwnd.0.is_null() {
         return false;
     }
-    let mut buf = [0u16; 128];
-    // SAFETY: `buf` is valid writable UTF-16 memory.
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    let cls = String::from_utf16_lossy(&buf[..len]);
-    matches!(
-        cls.as_str(),
-        "SysListView32" | "SHELLDLL_DefView" | "WorkerW" | "Progman" | "DirectUIHWND"
-    )
+    if is_desktop_class(&read_hwnd_class(hwnd)) {
+        return true;
+    }
+    // On Windows 11 24H2, desktop shell surfaces can introduce child windows nested inside
+    // `Progman` or `WorkerW`; verify the top-level ancestor as well.
+    // SAFETY: `hwnd` is a non-null window handle returned by `WindowFromPoint`.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if !root.0.is_null() && root != hwnd {
+        return is_desktop_class(&read_hwnd_class(root));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -158,5 +216,17 @@ mod tests {
             .expect("should hit primary monitor");
         assert_eq!(right_snap.monitor_device, "PRIMARY");
         assert!(!right_snap.over_desktop);
+    }
+
+    #[test]
+    fn recognizes_win10_win11_24h2_and_embedded_wallpaper_desktop_classes() {
+        assert!(is_desktop_class("SysListView32"));
+        assert!(is_desktop_class("SHELLDLL_DefView"));
+        assert!(is_desktop_class("Progman"));
+        assert!(is_desktop_class("WorkerW"));
+        assert!(is_desktop_class("FolderView"));
+        assert!(is_desktop_class("FrameRustWallpaperWindow_1"));
+        assert!(!is_desktop_class("Chrome_WidgetWin_1"));
+        assert!(!is_desktop_class("Notepad"));
     }
 }

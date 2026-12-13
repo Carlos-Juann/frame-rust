@@ -320,7 +320,8 @@ impl GpuContext {
             width: width.max(1),
             height: height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 1,
+            // Double-buffered flip-model latency prevents DWM/DirectComposition tearing on rapid motion.
+            desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
         })
@@ -363,8 +364,8 @@ impl GpuContext {
             height: height.max(1),
             // Fifo is VSync-paced and guarantees low GPU/power usage on desktop wallpapers.
             present_mode: wgpu::PresentMode::Fifo,
-            // Latency 1 minimizes swapchain frame buffering and VRAM footprint.
-            desired_maximum_frame_latency: 1,
+            // Double-buffered flip-model latency avoids mid-frame tearing on DirectComposition visuals.
+            desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
         })
