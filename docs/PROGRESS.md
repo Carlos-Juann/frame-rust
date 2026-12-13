@@ -1,9 +1,13 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: `v1.0.3` Reliability & Update UX (Custom `.pkg` Template Scenes, MP4 `IMF2DBuffer` Pitch Fix, Audio-Bar Float Subscript, Worker Error Diagnostics, Native Update Modal + Live Download Progress Bar)** — Complete!
+- **Milestone: `v1.0.4` Systemic Engine Hardening (Multi-Pass `Text` Effects Pipeline, Tolerant `flex` JSON Deserialization, 32/32 Scene Parity at `fallback=0`)** — Complete!
 
 ## Completed
+- **`v1.0.4` Systemic Engine Upgrades**:
+  - **Universal Multi-Pass `Text` Layer Effects**: Added fixed-size `Arc<GpuTexture>` backing to `TextQuadRenderer` (`new_for_effects`, in-place `queue.write_texture` dirty updates) and routed effect-bearing `Text` objects (`obj.effects` non-empty) through `PreparedLayer` + `build_layer_effect_passes`, unlocking `perspective`, `fade`, `blur`, `glow`, `scroll`, and custom Workshop shader effects on every `Text` layer (`3843147764`: `15/15` WE shaders, `fallback=0`, `10/14` effect passes, `0` skipped).
+  - **Empty `"solid": true` Transform Group Handling**: Skipped transform-only parent group nodes (`solid: true` with no `image`, `sprite`, `size`, or active effects), eliminating phantom fallback quads (`32/32` installed Workshop + WE preset scenes now compile with `0` skipped effects and `0` fallback shaders).
+  - **Tolerant `frame-scene::flex` Deserializers**: Added `crates/scene/src/flex.rs` (`opt_f32`, `opt_u32`, `opt_i32`, `opt_bool`, `vec_or_null`, `vec_string_or_single`) across `SceneDocument`, `SceneGeneral`, and `SceneObject` so WE editor/Workshop JSON type drift (strings, bound property objects, `0`/`1` ints, `null` arrays) never crashes scene loading.
 - **`v1.0.3` Reliability & Polish**:
   - **Custom-Named `.pkg` Scene Support (`3852890802`)**: Updated `SceneAssetSource::open`, `phase5.rs`, `app.rs`, and `window.rs` to resolve `<project.file stem>.pkg` (e.g. `gifscene.pkg` for GIF template scenes) and any `*.pkg` archive in the wallpaper directory instead of hardcoding `scene.pkg`.
   - **Media Foundation 2D Pitch Fix (`3843147764`)**: Upgraded `VideoTexturePlayer` (`crates/render/src/video_tex.rs`) to lock native `IMF2DBuffer::Lock2D` row pitch before `ConvertToContiguousBuffer` and re-query `MF_MT_DEFAULT_STRIDE` on `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED`, fixing horizontal smear on non-16-aligned embedded MP4 video textures (`3000×1800`).

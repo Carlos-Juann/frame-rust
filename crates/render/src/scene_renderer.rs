@@ -983,6 +983,8 @@ struct PreparedLayer {
     puppet_rig: Option<PuppetRig>,
     /// Optional `TEXS` animated spritesheet frames & multi-page atlas metadata.
     spritesheet: Option<SpriteSheetAnim>,
+    /// Optional live `Text` rasterizer backing an effect-bearing `Text` layer (`obj.effects` non-empty).
+    text_source: Option<(TextQuadRenderer, RefCell<Option<String>>)>,
     scripts: LayerScripts,
     passes: Vec<CompiledPass>,
 }
@@ -2049,6 +2051,157 @@ impl SceneRenderer {
                     .map(|s| s.current.borrow().clone())
                     .unwrap_or(initial_text);
 
+                let visible_text_effects: Vec<&frame_scene::SceneEffect> = obj
+                    .effects
+                    .iter()
+                    .filter(|eff| {
+                        !eff.file.is_empty()
+                            && eff
+                                .visible
+                                .as_ref()
+                                .and_then(|d| dynamic_to_bool(d, &user_props))
+                                .unwrap_or(true)
+                    })
+                    .collect();
+
+                if !visible_text_effects.is_empty() {
+                    match TextQuadRenderer::new_for_effects(
+                        gpu,
+                        scene_draw_format,
+                        make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
+                        assets,
+                        obj,
+                        effective_text.clone(),
+                        &user_props,
+                    ) {
+                        Ok(renderer) => {
+                            let text_tex = renderer.gpu_texture();
+                            let (x0, x1, y0, y1) = renderer.quad_bounds();
+                            let (rt_w, rt_h) = cap_rt_dimensions_to(
+                                text_tex.texture_size.0,
+                                text_tex.texture_size.1,
+                                rt_max_dim,
+                            );
+                            let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                            let ping_b = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 1);
+                            let eff_layer_info = ScriptLayerInfo {
+                                name: obj.name.clone(),
+                                origin,
+                                scale,
+                                angles,
+                                alpha,
+                                visible: init_vis,
+                                color,
+                                text: effective_text,
+                                tex_frame: None,
+                            };
+                            let (eff_passes, _final_rt, _used_direct) = build_layer_effect_passes(
+                                gpu,
+                                assets,
+                                &obj.name,
+                                &visible_text_effects,
+                                &ping_a,
+                                &ping_b,
+                                Some(&text_tex),
+                                &mut rt_pool,
+                                rt_max_dim,
+                                scene_rt.as_ref(),
+                                (rt_w, rt_h),
+                                PassTarget::SceneOutput,
+                                scene_draw_format,
+                                make_depth_stencil(
+                                    has_depth,
+                                    false,
+                                    wgpu::CompareFunction::LessEqual,
+                                ),
+                                Some("translucent"),
+                                false,
+                                false,
+                                &user_props,
+                                &doc.objects,
+                                (ortho_w, ortho_h),
+                                &eff_layer_info,
+                                &mut script_engine,
+                                &mut tex_cache,
+                                &fallback_white,
+                                max_uncompressed_tex_dim,
+                                &mut stats,
+                            );
+                            if !eff_passes.is_empty() {
+                                let quad_verts = build_quad_from_bounds(x0, x1, y0, y1, [1.0, 1.0]);
+                                let vertex_buffer =
+                                    gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                                        label: Some(&format!("text-eff-vb-{}", obj.name)),
+                                        size: (quad_verts.len() * size_of::<SceneVertex>()) as u64,
+                                        usage: wgpu::BufferUsages::VERTEX
+                                            | wgpu::BufferUsages::COPY_DST,
+                                        mapped_at_creation: false,
+                                    });
+                                gpu.queue().write_buffer(
+                                    &vertex_buffer,
+                                    0,
+                                    SceneVertex::slice_as_bytes(&quad_verts),
+                                );
+                                let local_ortho = Mat4::ortho_wgpu(x0, x1, y0, y1, -10.0, 10.0);
+                                stats.texts_loaded += 1;
+                                node_doc_indices.push(doc_layer_idx);
+                                nodes.push(SceneNode::Image(Box::new(PreparedLayer {
+                                    name: obj.name.clone(),
+                                    visible: Cell::new(init_vis),
+                                    origin: Cell::new(origin),
+                                    scale: Cell::new(scale),
+                                    angles: Cell::new(angles),
+                                    parent_transform,
+                                    local_ortho,
+                                    parallax_depth,
+                                    color: Cell::new(color),
+                                    brightness,
+                                    alpha: Cell::new(alpha),
+                                    fullscreen: false,
+                                    is_billboard_sprite: false,
+                                    camera_relative: obj.camerarelative.unwrap_or(false),
+                                    skip_when_silent: false,
+                                    capture_scene_into: None,
+                                    clear_rt_before_passes: None,
+                                    vertex_buffer,
+                                    puppet_vb: None,
+                                    puppet_ib: None,
+                                    puppet_index_count: 0,
+                                    puppet_rig: None,
+                                    spritesheet: None,
+                                    text_source: Some((renderer, RefCell::new(None))),
+                                    scripts,
+                                    passes: eff_passes,
+                                })));
+                                continue;
+                            }
+                            // If all effects failed to compile, fall back gracefully to plain Text draw.
+                            stats.texts_loaded += 1;
+                            node_doc_indices.push(doc_layer_idx);
+                            nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
+                                name: obj.name.clone(),
+                                visible: Cell::new(init_vis),
+                                origin: Cell::new(origin),
+                                scale: Cell::new(scale),
+                                angles: Cell::new(angles),
+                                parent_transform,
+                                parallax_depth,
+                                color: Cell::new(color),
+                                brightness,
+                                alpha: Cell::new(alpha),
+                                runtime_text: RefCell::new(None),
+                                renderer,
+                                scripts,
+                            })));
+                        }
+                        Err(err) => {
+                            skipped_layers
+                                .push(format!("[{idx}] {:?} (Text load failed: {err})", obj.name));
+                        }
+                    }
+                    continue;
+                }
+
                 match TextQuadRenderer::new(
                     gpu,
                     scene_draw_format,
@@ -2199,6 +2352,17 @@ impl SceneRenderer {
                             .unwrap_or(true)
                 })
                 .collect();
+
+            // Empty `"solid": true` group containers (no `image`, no `sprite`, no `size`, no
+            // active effects) are transform-only parent folders in WE, not visible white quads.
+            if obj.solid == Some(true)
+                && obj.image.is_none()
+                && obj.sprite.is_none()
+                && obj.size.is_none()
+                && visible_effects.is_empty()
+            {
+                continue;
+            }
 
             // True compose/fullscreen/project layers with zero visible effects must be skipped
             // (never draw a blank fallback quad over the scene). Non-compose custom background
@@ -2832,6 +2996,7 @@ impl SceneRenderer {
                 puppet_index_count,
                 puppet_rig,
                 spritesheet: spritesheet_anim,
+                text_source: None,
                 scripts,
                 passes: prepared_passes,
             })));
@@ -3316,6 +3481,14 @@ impl SceneRenderer {
                     for (_, s) in &layer.scripts.puppet_blends {
                         let v = se.update_f32(s.handle, s.current.get());
                         s.current.set(v);
+                    }
+                    if let Some(s) = &layer.scripts.text
+                        && let Some((_, rt)) = &layer.text_source
+                    {
+                        let cur = s.current.borrow().clone();
+                        let v = se.update_string(s.handle, &cur);
+                        *s.current.borrow_mut() = v.clone();
+                        *rt.borrow_mut() = Some(v);
                     }
                 }
             }
@@ -4314,6 +4487,16 @@ impl SceneRenderer {
             let layer_alpha = layer.alpha.get();
             if !layer_visible || (!layer.fullscreen && layer_alpha <= 1e-4) {
                 continue;
+            }
+            if let Some((text_renderer, runtime_text)) = &layer.text_source {
+                let rt = runtime_text.borrow();
+                let has_pixels = match rt.as_deref() {
+                    Some(s) => text_renderer.sync_text_if_changed(gpu, s),
+                    None => text_renderer.sync_text_if_changed(gpu, text_renderer.initial_text()),
+                };
+                if !has_pixels {
+                    continue;
+                }
             }
             let layer_color = layer.color.get();
             let layer_origin = layer.origin.get();
@@ -5414,6 +5597,12 @@ fn apply_layer_mutations(
                     layer.color.set(m.color);
                     if let (Some(frame), Some(ss)) = (m.tex_frame, &layer.spritesheet) {
                         ss.frame_override.set(Some(frame));
+                    }
+                    if let Some((_, rt)) = &layer.text_source {
+                        *rt.borrow_mut() = Some(m.text.clone());
+                    }
+                    if let Some(s) = &layer.scripts.text {
+                        *s.current.borrow_mut() = m.text.clone();
                     }
                     if let Some(s) = &layer.scripts.visible {
                         s.current.set(m.visible);

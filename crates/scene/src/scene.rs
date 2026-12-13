@@ -192,10 +192,10 @@ pub struct SceneDocument {
     #[serde(default)]
     pub general: SceneGeneral,
     /// Ordered scene object nodes (layers, particles, lights, text, sound).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_or_null")]
     pub objects: Vec<SceneObject>,
     /// Optional scene format version integer.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub version: Option<u32>,
     /// Any unmodeled top-level fields in `scene.json`.
     #[serde(flatten)]
@@ -203,9 +203,9 @@ pub struct SceneDocument {
 }
 
 impl SceneDocument {
-    /// Parses a `scene.json` string.
+    /// Parses a `scene.json` string (stripping any leading UTF-8 BOM).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        serde_json::from_str(json.trim_start_matches('\u{feff}'))
     }
 
     /// Traverses the entire parsed scene and returns every unrecognized JSON field path.
@@ -318,7 +318,7 @@ pub struct SceneGeneral {
     #[serde(default)]
     pub clearcolor: Option<DynamicValue>,
     /// Whether to clear the backbuffer before drawing.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub clearenabled: Option<bool>,
     /// Enable bloom post-processing.
     #[serde(default)]
@@ -348,7 +348,7 @@ pub struct SceneGeneral {
     #[serde(default)]
     pub bloomhdrthreshold: Option<DynamicValue>,
     /// Enable camera fade-in.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub camerafade: Option<bool>,
     /// Enable mouse parallax.
     #[serde(default)]
@@ -363,7 +363,7 @@ pub struct SceneGeneral {
     #[serde(default)]
     pub cameraparallaxmouseinfluence: Option<DynamicValue>,
     /// Editor camera preview flag.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub camerapreview: Option<bool>,
     /// Camera shake enabled.
     #[serde(default)]
@@ -378,43 +378,43 @@ pub struct SceneGeneral {
     #[serde(default)]
     pub camerashakespeed: Option<DynamicValue>,
     /// Perspective field of view.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fov: Option<f32>,
     /// Perspective field of view override for perspective layers/particles in orthogonal scenes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub perspectiveoverridefov: Option<f32>,
     /// Near clip plane.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub nearz: Option<f32>,
     /// Far clip plane.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub farz: Option<f32>,
     /// Orthographic canvas dimensions.
     #[serde(default)]
     pub orthogonalprojection: Option<OrthogonalProjection>,
     /// Global scene zoom factor.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub zoom: Option<f32>,
     /// HDR rendering toggle.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub hdr: Option<bool>,
     /// Enable distance fog in 3D scenes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub fogdistance: Option<bool>,
     /// Distance fog RGB color string.
     #[serde(default)]
     pub fogdistancecolor: Option<DynamicValue>,
     /// Distance fog start distance from camera.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fogdistancestart: Option<f32>,
     /// Distance fog end distance from camera.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fogdistanceend: Option<f32>,
     /// Distance fog density at start distance (`0.0..1.0`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fogdistancestartdensity: Option<f32>,
     /// Distance fog density at end distance (`0.0..1.0`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fogdistanceenddensity: Option<f32>,
     /// Any unmodeled `general` fields.
     #[serde(flatten)]
@@ -477,10 +477,10 @@ pub struct SceneObject {
     #[serde(default)]
     pub camera: Option<String>,
     /// Camera vertical field-of-view in degrees (on `Camera` objects).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fov: Option<f32>,
     /// Camera zoom factor (on `Camera` objects).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub zoom: Option<f32>,
     /// Optional camera path JSON file path (on `Camera` objects, e.g. `"scripts/camera_paths_34.json"`).
     #[serde(default)]
@@ -489,13 +489,13 @@ pub struct SceneObject {
     #[serde(default)]
     pub queuemode: Option<String>,
     /// Whether this 3D mesh renders into planar floor reflections (`_rt_Reflection`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub reflected: Option<bool>,
     /// Particle JSON path (`particles/*.json`).
     #[serde(default)]
     pub particle: Option<String>,
     /// Sound asset paths.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_string_or_single")]
     pub sound: Vec<String>,
     /// Text payload for text layers.
     #[serde(default)]
@@ -537,40 +537,44 @@ pub struct SceneObject {
     #[serde(default)]
     pub brightness: Option<DynamicValue>,
     /// Color blend mode index.
-    #[serde(rename = "colorBlendMode", default)]
+    #[serde(
+        rename = "colorBlendMode",
+        default,
+        deserialize_with = "crate::flex::opt_i32"
+    )]
     pub color_blend_mode: Option<i32>,
     /// Solid color layer flag.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub solid: Option<bool>,
     /// Optional layer config block (e.g. `{"passthrough": true}` on composition layers).
     #[serde(default)]
     pub config: Option<Value>,
     /// Copy framebuffer background before effects.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub copybackground: Option<bool>,
     /// Fullscreen layer flag.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub fullscreen: Option<bool>,
     /// Perspective projection flag.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub perspective: Option<bool>,
     /// Depth/locking flags from editor.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub locktransforms: Option<bool>,
     /// Attached multi-pass shader effects.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_or_null")]
     pub effects: Vec<SceneEffect>,
     /// Optional particle instance overrides.
     #[serde(default)]
     pub instanceoverride: Option<Value>,
     /// Optional animation layers (puppet rigs).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_or_null")]
     pub animationlayers: Vec<Value>,
     /// Sound playback mode (`loop`, `random`, `single`, ...).
     #[serde(default)]
     pub playbackmode: Option<String>,
     /// Whether this sound layer stays silent at load until triggered via `layer.play()`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub startsilent: Option<bool>,
     /// Sound volume.
     #[serde(default)]
@@ -582,13 +586,13 @@ pub struct SceneObject {
     #[serde(default)]
     pub intensity: Option<DynamicValue>,
     /// Whether this light or 3D model casts real-time shadows.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub castshadow: Option<bool>,
     /// Direct material JSON path for a billboard sprite object (e.g. `"materials/sprites/sunsprite.json"`).
     #[serde(default)]
     pub sprite: Option<String>,
     /// Whether this sprite/object's `origin` is offset relative to the active camera eye position.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub camerarelative: Option<bool>,
     /// Text font path (e.g. `"fonts/8bitOperatorPlus8-Regular.ttf"`).
     #[serde(default)]
@@ -606,7 +610,7 @@ pub struct SceneObject {
     #[serde(default)]
     pub padding: Option<Value>,
     /// Whether the text layer fills an opaque background rectangle.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub opaquebackground: Option<bool>,
     /// Text background RGB color.
     #[serde(default)]
@@ -618,19 +622,19 @@ pub struct SceneObject {
     #[serde(default)]
     pub anchor: Option<String>,
     /// Text word-wrap width limit toggle.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub limitwidth: Option<bool>,
     /// Text maximum width in pixels when `limitwidth` is enabled.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub maxwidth: Option<f32>,
     /// Text row count limit toggle.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub limitrows: Option<bool>,
     /// Maximum rendered rows when `limitrows` is enabled.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub maxrows: Option<u32>,
     /// Whether truncated rows append an ellipsis.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub limituseellipsis: Option<bool>,
     /// Any unmodeled object fields (never silently discarded!).
     #[serde(flatten)]

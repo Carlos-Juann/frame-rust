@@ -2,6 +2,7 @@
 //! particle systems, puppet rigs, and Steam library resolution.
 
 pub mod config;
+pub mod flex;
 pub mod library;
 pub mod material;
 pub mod particle;

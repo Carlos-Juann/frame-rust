@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::Arc;
 
 use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
@@ -19,6 +20,7 @@ use wgpu::util::DeviceExt;
 
 use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
+use crate::texture::GpuTexture;
 
 const TEXT_QUAD_WGSL: &str = r#"
 struct TextUniforms {
@@ -154,7 +156,7 @@ pub struct TextLayerConfig {
 struct TextGpuResources {
     tex_width: u32,
     tex_height: u32,
-    texture: wgpu::Texture,
+    gpu_texture: Arc<GpuTexture>,
     vertex_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -164,6 +166,7 @@ pub struct TextQuadRenderer {
     font: Font,
     config: TextLayerConfig,
     label: String,
+    fixed_size: bool,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
@@ -183,6 +186,53 @@ impl TextQuadRenderer {
         obj: &SceneObject,
         initial_text: String,
         user_props: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<Self, String> {
+        Self::new_with_fixed_size(
+            gpu,
+            target_format,
+            depth_stencil,
+            assets,
+            obj,
+            initial_text,
+            user_props,
+            false,
+        )
+    }
+
+    /// Creates a `TextQuadRenderer` with a fixed-size `Arc<GpuTexture>` (never reallocated at
+    /// runtime) so compiled multi-pass effect bind groups can sample live updated text in-place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_effects(
+        gpu: &GpuContext,
+        target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+        assets: &SceneAssetSource,
+        obj: &SceneObject,
+        initial_text: String,
+        user_props: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<Self, String> {
+        Self::new_with_fixed_size(
+            gpu,
+            target_format,
+            depth_stencil,
+            assets,
+            obj,
+            initial_text,
+            user_props,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_fixed_size(
+        gpu: &GpuContext,
+        target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+        assets: &SceneAssetSource,
+        obj: &SceneObject,
+        initial_text: String,
+        user_props: &std::collections::BTreeMap<String, Value>,
+        fixed_size: bool,
     ) -> Result<Self, String> {
         let font_bytes = load_font_bytes(assets, obj.font.as_deref())?;
         let font = Font::from_bytes(font_bytes, FontSettings::default())
@@ -278,15 +328,25 @@ impl TextQuadRenderer {
         let line_h = font
             .horizontal_line_metrics(px_size)
             .map_or(px_size * 1.25, |m| m.new_line_size.max(px_size));
-        let target_w = if let Some(mw) = config.max_width {
-            mw.max(config.box_size[0])
+        let (target_w, target_h) = if fixed_size {
+            // For effect-bearing Text layers, honor WE's exact authored box + bleed padding so
+            // UV-space effects (`perspective`, `fade`, `blur`, `glow`) align 1:1 with the editor.
+            (
+                (config.box_size[0] + config.padding * 2.0).max(px_size * 2.0),
+                (config.box_size[1] + config.padding * 2.0).max(line_h + 8.0),
+            )
         } else {
-            (config.box_size[0] * 1.25).max(px_size * 2.0)
-        };
-        let target_h = if let Some(mr) = config.max_rows {
-            (line_h * mr as f32 + 12.0).max(config.box_size[1])
-        } else {
-            config.box_size[1].max(line_h + 8.0)
+            let tw = if let Some(mw) = config.max_width {
+                mw.max(config.box_size[0])
+            } else {
+                (config.box_size[0] * 1.25).max(px_size * 2.0)
+            };
+            let th = if let Some(mr) = config.max_rows {
+                (line_h * mr as f32 + 12.0).max(config.box_size[1])
+            } else {
+                config.box_size[1].max(line_h + 8.0)
+            };
+            (tw, th)
         };
         let tex_width = (target_w.ceil() as u32).clamp(16, 4096);
         let tex_height = (target_h.ceil() as u32).clamp(16, 2048);
@@ -427,6 +487,7 @@ impl TextQuadRenderer {
             font,
             config,
             label: obj.name.clone(),
+            fixed_size,
             bgl,
             sampler,
             uniform_buffer,
@@ -447,6 +508,31 @@ impl TextQuadRenderer {
         &self.config.initial_text
     }
 
+    /// Returns a shared handle to the backing `GpuTexture` (stable when created with `new_for_effects`).
+    #[must_use]
+    pub fn gpu_texture(&self) -> Arc<GpuTexture> {
+        Arc::clone(&self.gpu_res.borrow().gpu_texture)
+    }
+
+    /// Returns the aligned local-space quad bounds `(x0, x1, y0, y1)` matching this layer's alignment.
+    #[must_use]
+    pub fn quad_bounds(&self) -> (f32, f32, f32, f32) {
+        let res = self.gpu_res.borrow();
+        let qw = res.tex_width as f32;
+        let qh = res.tex_height as f32;
+        let (x0, x1) = match self.config.align_h {
+            TextAlignH::Left => (0.0, qw),
+            TextAlignH::Right => (-qw, 0.0),
+            TextAlignH::Center => (-qw * 0.5, qw * 0.5),
+        };
+        let (y0, y1) = match self.config.align_v {
+            TextAlignV::Bottom => (0.0, qh),
+            TextAlignV::Top => (-qh, 0.0),
+            TextAlignV::Center => (-qh * 0.5, qh * 0.5),
+        };
+        (x0, x1, y0, y1)
+    }
+
     /// Re-rasterizes glyphs and uploads the GPU texture ONLY when `text` differs from the
     /// previously uploaded string. Returns `true` if there is visible content to draw.
     pub fn sync_text_if_changed(&self, gpu: &GpuContext, text: &str) -> bool {
@@ -456,12 +542,12 @@ impl TextQuadRenderer {
             return !is_empty;
         }
 
-        // When `limitwidth: false`, grow the backing texture if a dynamic script (e.g. `HI 00000`
-        // or a long SMTC song title) widens the text beyond the placeholder `scene.json` box so
+        // When `limitwidth: false` (and not locked to a fixed effect texture), grow the backing
+        // texture if a dynamic script widens the text beyond the placeholder `scene.json` box so
         // `fontdue` never wraps it onto a clipped second line.
         {
             let mut res = self.gpu_res.borrow_mut();
-            if self.config.max_width.is_none() && !text.is_empty() {
+            if !self.fixed_size && self.config.max_width.is_none() && !text.is_empty() {
                 let (req_w, req_h) = measure_unwrapped_text(&self.font, &self.config, text);
                 let needed_w = (req_w.ceil() as u32 + 16).clamp(16, 4096);
                 let needed_h = (req_h.ceil() as u32 + 12).clamp(16, 2048);
@@ -494,7 +580,7 @@ impl TextQuadRenderer {
 
             gpu.queue().write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &res.texture,
+                    texture: &res.gpu_texture.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -594,6 +680,26 @@ fn build_text_gpu_resources(
         texture_binding_view_dimension: None,
     });
     let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let gpu_sampler = gpu.device().create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(&format!("text-eff-sampler-{name}")),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+    let gpu_texture = Arc::new(GpuTexture {
+        texture,
+        view: tex_view,
+        sampler: gpu_sampler,
+        texture_size: (tex_width, tex_height),
+        image_size: (tex_width, tex_height),
+        uv_scale: [1.0, 1.0],
+        is_bc_compressed: false,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        we_format_id: 0,
+    });
 
     let qw = tex_width as f32;
     let qh = tex_height as f32;
@@ -650,7 +756,7 @@ fn build_text_gpu_resources(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&tex_view),
+                resource: wgpu::BindingResource::TextureView(&gpu_texture.view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -661,7 +767,7 @@ fn build_text_gpu_resources(
     TextGpuResources {
         tex_width,
         tex_height,
-        texture,
+        gpu_texture,
         vertex_buffer,
         bind_group,
     }
