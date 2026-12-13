@@ -263,6 +263,52 @@ globalThis.__weTimers = [];
 globalThis.__weNextTimerId = 1;
 globalThis.__weAudioBuffers = [];
 globalThis.__weScripts = [];
+globalThis.__weLayers = {};
+globalThis.__weLayerList = [];
+
+globalThis.MediaPlaybackEvent = {
+    PLAYBACK_STOPPED: 0,
+    PLAYBACK_PLAYING: 1,
+    PLAYBACK_PAUSED: 2,
+};
+
+globalThis.__weScene = {
+    getLayer(name) {
+        if (typeof name !== 'string') return null;
+        return globalThis.__weLayers[name] || null;
+    },
+    enumerateLayers() {
+        return globalThis.__weLayerList.slice();
+    },
+};
+
+globalThis.__weRegisterLayer = function(d) {
+    const existing = globalThis.__weLayers[d.name];
+    if (existing) {
+        existing.origin.x = d.origin[0]; existing.origin.y = d.origin[1]; existing.origin.z = d.origin[2];
+        existing.scale.x = d.scale[0]; existing.scale.y = d.scale[1]; existing.scale.z = d.scale[2];
+        existing.angles.x = d.angles[0]; existing.angles.y = d.angles[1]; existing.angles.z = d.angles[2];
+        existing.alpha = d.alpha;
+        existing.visible = d.visible;
+        existing.color.x = d.color[0]; existing.color.y = d.color[1]; existing.color.z = d.color[2];
+        existing.text = d.text;
+        return existing;
+    }
+    const layer = {
+        name: d.name,
+        origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
+        scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),
+        angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),
+        alpha: d.alpha,
+        visible: d.visible,
+        color: new Vec3(d.color[0], d.color[1], d.color[2]),
+        text: d.text,
+        getLayer(n) { return globalThis.__weScene.getLayer(n); },
+    };
+    globalThis.__weLayers[d.name] = layer;
+    globalThis.__weLayerList.push(layer);
+    return layer;
+};
 
 globalThis.engine = {
     frametime: 1.0 / 60.0,
@@ -378,6 +424,35 @@ globalThis.__weUpdateAudioBuffers = function(left64, right64) {
 
 globalThis.__weHasAudioBuffers = function() {
     return globalThis.__weAudioBuffers.length > 0;
+};
+
+globalThis.__weHasMediaListeners = function() {
+    for (let i = 0; i < globalThis.__weScripts.length; i++) {
+        const rec = globalThis.__weScripts[i];
+        if (rec && (rec.mediaPropertiesChanged || rec.mediaPlaybackChanged)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+globalThis.__weDispatchMedia = function(propsEvent, playbackState) {
+    const playbackEvent = {
+        state: playbackState,
+        isPlaying() { return playbackState === 1; },
+        isPaused() { return playbackState === 2; },
+        isStopped() { return playbackState === 0; },
+    };
+    for (let i = 0; i < globalThis.__weScripts.length; i++) {
+        const rec = globalThis.__weScripts[i];
+        if (!rec) continue;
+        if (rec.mediaPropertiesChanged) {
+            try { rec.mediaPropertiesChanged(propsEvent); } catch (_) {}
+        }
+        if (rec.mediaPlaybackChanged) {
+            try { rec.mediaPlaybackChanged(playbackEvent); } catch (_) {}
+        }
+    }
 };
 
 globalThis.__weEvalInit = function(id, initialVal) {

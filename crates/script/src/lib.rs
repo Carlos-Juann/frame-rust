@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use frame_audio::AudioSpectrumSnapshot;
+use frame_audio::{AudioSpectrumSnapshot, MediaMetadataSnapshot};
 use rquickjs::{Context, Function, Object, Runtime, Value as JsValue};
 use serde_json::Value as JsonValue;
 
@@ -120,6 +120,7 @@ pub struct SceneScriptEngine {
     deadline_ns: Arc<AtomicU64>,
     scripts: Vec<CompiledScriptMeta>,
     uses_audio: bool,
+    uses_media: bool,
 }
 
 impl SceneScriptEngine {
@@ -158,6 +159,7 @@ impl SceneScriptEngine {
             deadline_ns,
             scripts: Vec::new(),
             uses_audio: false,
+            uses_media: false,
         };
 
         engine.with_timeout(|ctx| {
@@ -182,6 +184,62 @@ impl SceneScriptEngine {
     #[must_use]
     pub const fn uses_audio(&self) -> bool {
         self.uses_audio
+    }
+
+    /// Returns `true` if any compiled SceneScript exports `mediaPropertiesChanged`
+    /// or `mediaPlaybackChanged`.
+    #[must_use]
+    pub const fn uses_media(&self) -> bool {
+        self.uses_media
+    }
+
+    /// Registers or refreshes a scene layer's metadata in `thisScene.getLayer(name)`.
+    pub fn register_layer_snapshot(&mut self, info: &ScriptLayerInfo) {
+        let layer_json = layer_info_to_json(info);
+        let _ = self.with_timeout(|ctx| {
+            let reg: Function = ctx
+                .globals()
+                .get("__weRegisterLayer")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            let data: JsValue = ctx
+                .eval(format!("({layer_json})"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            reg.call::<_, JsValue>((data,))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            Ok(())
+        });
+    }
+
+    /// Dispatches live Windows SMTC media metadata and playback state to all scripts
+    /// exporting `mediaPropertiesChanged` / `mediaPlaybackChanged`.
+    pub fn dispatch_media(&mut self, snap: &MediaMetadataSnapshot) {
+        if !self.uses_media {
+            return;
+        }
+        let props_json = serde_json::json!({
+            "title": snap.title,
+            "artist": snap.artist,
+            "subTitle": snap.sub_title,
+            "albumTitle": snap.album_title,
+            "albumArtist": snap.album_artist,
+            "genres": "",
+            "contentType": "music",
+        })
+        .to_string();
+        let state_u32 = snap.state.as_we_u32();
+        let _ = self.with_timeout(|ctx| {
+            let dispatch: Function = ctx
+                .globals()
+                .get("__weDispatchMedia")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            let props_obj: JsValue = ctx
+                .eval(format!("({props_json})"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            dispatch
+                .call::<_, ()>((props_obj, state_u32))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            Ok(())
+        });
     }
 
     /// Compiles one SceneScript property into an isolated scope, injects resolved
@@ -215,33 +273,19 @@ impl SceneScriptEngine {
                     })?;
 
             let this_layer: JsValue = ctx
-                .eval(format!(
-                    "(function() {{\
-                        const d = {layer_json};\
-                        return {{\
-                            name: d.name,\
-                            origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),\
-                            scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),\
-                            angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),\
-                            alpha: d.alpha,\
-                            visible: d.visible,\
-                            color: new Vec3(d.color[0], d.color[1], d.color[2]),\
-                            text: d.text,\
-                            getLayer() {{ return null; }},\
-                        }};\
-                    }})()"
-                ))
+                .eval(format!("globalThis.__weRegisterLayer({layer_json})"))
                 .map_err(|e| ScriptError::Compile {
                     label: label.to_string(),
                     message: format!("thisLayer init: {}", format_js_error(&ctx, e)),
                 })?;
 
-            let this_scene: JsValue = ctx
-                .eval("({ getLayer() { return null; }, enumerateLayers() { return []; } })")
-                .map_err(|e| ScriptError::Compile {
-                    label: label.to_string(),
-                    message: format_js_error(&ctx, e),
-                })?;
+            let this_scene: JsValue =
+                ctx.globals()
+                    .get("__weScene")
+                    .map_err(|e| ScriptError::Compile {
+                        label: label.to_string(),
+                        message: format_js_error(&ctx, e),
+                    })?;
 
             let record: JsValue = factory
                 .call((this_layer.clone(), this_scene, this_layer, overrides_val))
@@ -289,7 +333,7 @@ impl SceneScriptEngine {
             faulted: false,
         });
 
-        // Refresh audio registration flag after instantiating this script.
+        // Refresh audio & media listener flags after instantiating this script.
         if !self.uses_audio
             && let Ok(has_audio) = self.with_timeout(|ctx| {
                 let f: Function = ctx
@@ -301,6 +345,18 @@ impl SceneScriptEngine {
             })
         {
             self.uses_audio = has_audio;
+        }
+        if !self.uses_media
+            && let Ok(has_media) = self.with_timeout(|ctx| {
+                let f: Function = ctx
+                    .globals()
+                    .get("__weHasMediaListeners")
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+                f.call::<_, bool>(())
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+            })
+        {
+            self.uses_media = has_media;
         }
 
         Ok((ScriptHandle(id), after_init))
@@ -887,5 +943,67 @@ export function update(value) {
         let v2 = engine.update_f32(handle, 0.75);
         assert!((v2 - 0.75).abs() < 1e-6);
         assert!(t1.elapsed() < Duration::from_millis(5));
+    }
+
+    #[test]
+    fn media_listeners_and_get_layer_cross_references_work_live() {
+        use frame_audio::MediaPlaybackState;
+
+        let artist_script = r#"
+'use strict';
+export let __workshopId = '2877039332';
+var mediaData = "";
+export function update(value) { return mediaData; }
+export function mediaPropertiesChanged(event) { mediaData = event.artist; }
+"#;
+        let sibling_script = r#"
+'use strict';
+export function update(v) {
+    const other = thisScene.getLayer('Artist Name');
+    return other ? other.alpha : -1;
+}
+"#;
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("engine init");
+        let artist_info = ScriptLayerInfo {
+            name: "Artist Name".into(),
+            alpha: 0.42,
+            ..Default::default()
+        };
+        let (h_artist, _) = engine
+            .compile_property(
+                "Artist Name.text",
+                artist_script,
+                None,
+                &props,
+                &ScriptValue::String("Artist Name".into()),
+                &artist_info,
+            )
+            .expect("compile artist");
+        let (h_sib, _) = engine
+            .compile_property(
+                "Sibling.alpha",
+                sibling_script,
+                None,
+                &props,
+                &ScriptValue::Float(1.0),
+                &ScriptLayerInfo {
+                    name: "Sibling".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("compile sibling");
+
+        assert!(engine.uses_media());
+        assert_eq!(engine.update_string(h_artist, "Artist Name"), "");
+
+        engine.dispatch_media(&MediaMetadataSnapshot {
+            title: "Suburbs".into(),
+            artist: "ChillLofi".into(),
+            state: MediaPlaybackState::Playing,
+            ..Default::default()
+        });
+        assert_eq!(engine.update_string(h_artist, ""), "ChillLofi");
+        assert!((engine.update_f32(h_sib, 1.0) - 0.42).abs() < 1e-4);
     }
 }
