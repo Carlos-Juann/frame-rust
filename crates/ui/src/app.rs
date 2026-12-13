@@ -21,11 +21,13 @@ use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
     build_monitor_items, resolve_existing_dir,
 };
-use crate::protocol::{PreviewRegistry, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request};
+use crate::protocol::{
+    APP_LOGO_PNG, PreviewRegistry, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
+};
 use crate::supervisor::WallpaperSupervisor;
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
-    read_windows_accent_palette, wait_for_ui_messages,
+    pick_wallpaper_file_dialog, read_windows_accent_palette, wait_for_ui_messages,
 };
 
 /// Startup configuration for [`UiApp`].
@@ -228,7 +230,7 @@ impl UiApp {
         let settings = AppSettings::load_or_default(&config_path)?;
         let previews = PreviewRegistry::default();
         let supervisor = WallpaperSupervisor::new();
-        let tray = SystemTrayIcon::new_with_ui("frame-rust").ok();
+        let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(APP_LOGO_PNG)).ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let accent = read_windows_accent_palette();
 
@@ -690,6 +692,69 @@ impl UiApp {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "ok".into(),
                         message: format!("Selected {}", chosen.display()),
+                    }));
+                }
+            }
+            UiRequest::ImportWallpaperFile => {
+                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                if let Some(chosen) = pick_wallpaper_file_dialog(owner) {
+                    // If user picked `project.json` or `scene.pkg` inside a wallpaper folder, import the parent folder.
+                    let import_target =
+                        if chosen
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.eq_ignore_ascii_case("project.json")
+                                    || n.eq_ignore_ascii_case("scene.pkg")
+                                    || n.eq_ignore_ascii_case("scene.json")
+                            })
+                        {
+                            chosen
+                                .parent()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or(chosen)
+                        } else {
+                            chosen
+                        };
+                    let name = import_target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("wallpaper")
+                        .to_string();
+                    self.settings.add_imported_wallpaper(import_target);
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!("Imported {name}"),
+                    }));
+                }
+            }
+            UiRequest::ImportWallpaperFolder => {
+                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                if let Some(chosen) = pick_folder_dialog(owner, "Import Wallpaper Folder") {
+                    let name = chosen
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("folder")
+                        .to_string();
+                    self.settings.add_imported_wallpaper(chosen);
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!("Imported folder {name}"),
+                    }));
+                }
+            }
+            UiRequest::RemoveImported { path } => {
+                let wp_path = PathBuf::from(&path);
+                if self.settings.remove_imported_wallpaper(&wp_path) {
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: "Removed imported wallpaper from library".into(),
                     }));
                 }
             }

@@ -24,21 +24,25 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    SIGDN_FILESYSPATH,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+    IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDI_APPLICATION, IsIconic, LoadCursorW, LoadIconW,
-    MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    QS_ALLINPUT, RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE,
-    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HICON,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IsIconic, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadIconW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
+
+use crate::protocol::APP_LOGO_PNG;
 
 static NEXT_UI_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -81,11 +85,36 @@ struct UiWindowState {
     live_resize: RefCell<Option<ResizeCallback>>,
 }
 
+/// RAII wrapper around a Win32 `HICON` created from embedded PNG bytes.
+struct OwnedIcon(HICON);
+
+impl OwnedIcon {
+    fn from_png(png: &[u8], size: i32) -> Option<Self> {
+        // SAFETY: Windows Vista+ decodes PNG buffers passed to `CreateIconFromResourceEx`.
+        unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR) }
+            .ok()
+            .map(Self)
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` was created via `CreateIconFromResourceEx` and owned exclusively here.
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
 /// Top-level native Windows window hosting the `frame-ui` WebView2 interface.
 pub struct UiWindow {
     hwnd: HWND,
     hinstance: HINSTANCE,
     class_name_wide: Vec<u16>,
+    _icon_big: Option<OwnedIcon>,
+    _icon_small: Option<OwnedIcon>,
     state: Box<UiWindowState>,
 }
 
@@ -101,19 +130,23 @@ impl UiWindow {
         let class_name_wide = encode_wide(&format!("FrameRustUiWindow_{class_id}"));
         let title_wide = encode_wide(title);
 
-        // SAFETY: Standard Win32 cursor, icon, and solid `#202020` Windows 11 dark brush.
-        let (cursor, icon, bg_brush) = unsafe {
+        let icon_big = OwnedIcon::from_png(APP_LOGO_PNG, 48);
+        let icon_small = OwnedIcon::from_png(APP_LOGO_PNG, 16);
+
+        // SAFETY: Standard Win32 cursor, fallback icon, and solid `#202020` Windows 11 dark brush.
+        let (cursor, fallback_icon, bg_brush) = unsafe {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
             let bg = CreateSolidBrush(COLORREF(0x0020_2020));
             (cursor, icon, bg)
         };
+        let class_icon = icon_big.as_ref().map_or(fallback_icon, |i| i.0);
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(ui_wnd_proc),
             hInstance: hinstance,
             hCursor: cursor,
-            hIcon: icon,
+            hIcon: class_icon,
             hbrBackground: bg_brush,
             lpszClassName: PCWSTR::from_raw(class_name_wide.as_ptr()),
             ..Default::default()
@@ -170,6 +203,30 @@ impl UiWindow {
 
         apply_windows11_frame_styling(hwnd);
 
+        // Attach high-DPI custom logo icons to both titlebar (`ICON_SMALL`) and taskbar/Alt-Tab (`ICON_BIG`).
+        if let Some(ref big) = icon_big {
+            // SAFETY: `hwnd` is live and `big.0` lives inside `UiWindow` for its entire lifetime.
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big.0.0 as isize)),
+                );
+            }
+        }
+        if let Some(ref small) = icon_small {
+            // SAFETY: `hwnd` is live and `small.0` lives inside `UiWindow` for its entire lifetime.
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0.0 as isize)),
+                );
+            }
+        }
+
         // SAFETY: Show and focus the newly created window.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -180,6 +237,8 @@ impl UiWindow {
             hwnd,
             hinstance,
             class_name_wide,
+            _icon_big: icon_big,
+            _icon_small: icon_small,
             state,
         };
         let (cw, ch) = win.client_size();
@@ -298,6 +357,65 @@ pub fn wait_for_ui_messages(timeout_ms: u32) {
     // SAFETY: `MsgWaitForMultipleObjectsEx` with 0 kernel handles safely sleeps on the thread message queue.
     unsafe {
         let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+/// Opens a native Windows File Explorer dialog (`IFileOpenDialog`) filtered to wallpaper files
+/// (videos, GIFs, images, HTML web wallpapers, applications, and `.pkg` scenes).
+#[must_use]
+pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
+    let title_wide = encode_wide("Import Wallpaper File");
+    let f_all_n = encode_wide("All Supported Wallpapers");
+    let f_all_s = encode_wide(
+        "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json",
+    );
+    let f_vid_n = encode_wide("Video & GIF (*.mp4, *.mkv, *.webm, *.gif)");
+    let f_vid_s = encode_wide("*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif");
+    let f_img_n = encode_wide("Images (*.png, *.jpg, *.webp)");
+    let f_img_s = encode_wide("*.png;*.jpg;*.jpeg;*.webp;*.bmp");
+    let f_web_n = encode_wide("Web & Application (*.html, *.exe)");
+    let f_web_s = encode_wide("*.html;*.htm;*.exe");
+    let f_scn_n = encode_wide("Wallpaper Engine Scene (project.json, scene.pkg)");
+    let f_scn_s = encode_wide("project.json;scene.pkg;scene.json");
+
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_all_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_all_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_vid_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_vid_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_img_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_img_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_web_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_web_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_scn_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_scn_s.as_ptr()),
+        },
+    ];
+
+    // SAFETY: Caller runs on an STA COM-initialized UI thread; all UTF-16 buffers outlive `SetFileTypes`.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ =
+            dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetTitle(PCWSTR::from_raw(title_wide.as_ptr()));
+        let _ = dialog.SetFileTypes(&filters);
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw_pwstr.to_string().ok();
+        CoTaskMemFree(Some(raw_pwstr.0.cast()));
+        path_str.map(PathBuf::from)
     }
 }
 
@@ -546,5 +664,7 @@ mod tests {
         assert!(p.subtle.starts_with("rgba("));
         let sys = read_windows_accent_palette();
         assert!(sys.base.starts_with('#'));
+        let icon = OwnedIcon::from_png(APP_LOGO_PNG, 32);
+        assert!(icon.is_some());
     }
 }

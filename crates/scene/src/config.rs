@@ -53,6 +53,10 @@ pub struct AppSettings {
     pub we_assets_override: Option<PathBuf>,
     /// Additional user wallpaper folders scanned alongside Steam Workshop.
     pub extra_library_dirs: Vec<PathBuf>,
+    /// Standalone external wallpaper files/folders imported directly by the user
+    /// (`.mp4`, `.mkv`, `.webm`, `.gif`, `.png`, `.jpg`, `.html`, `.exe`, `scene.pkg`).
+    #[serde(default)]
+    pub imported_wallpapers: Vec<PathBuf>,
     /// Per-monitor wallpaper assignments keyed by Windows display device name
     /// (e.g. `\\.\DISPLAY1`) or `"default"` fallback.
     pub monitors: BTreeMap<String, MonitorWallpaperAssignment>,
@@ -77,6 +81,7 @@ impl Default for AppSettings {
             favorites: Vec::new(),
             we_assets_override: None,
             extra_library_dirs: Vec::new(),
+            imported_wallpapers: Vec::new(),
             monitors: BTreeMap::new(),
             wallpaper_properties: BTreeMap::new(),
         }
@@ -225,6 +230,29 @@ impl AppSettings {
     pub fn is_favorite(&self, wallpaper_path: &Path) -> bool {
         let key = normalize_wallpaper_key(wallpaper_path);
         self.favorites.iter().any(|k| k == &key)
+    }
+
+    /// Adds a standalone external wallpaper file or folder to `imported_wallpapers` (deduplicated).
+    pub fn add_imported_wallpaper(&mut self, path: PathBuf) -> bool {
+        let key = normalize_wallpaper_key(&path);
+        if self
+            .imported_wallpapers
+            .iter()
+            .any(|p| normalize_wallpaper_key(p) == key)
+        {
+            return false;
+        }
+        self.imported_wallpapers.push(path);
+        true
+    }
+
+    /// Removes an imported external wallpaper entry by path.
+    pub fn remove_imported_wallpaper(&mut self, path: &Path) -> bool {
+        let key = normalize_wallpaper_key(path);
+        let before = self.imported_wallpapers.len();
+        self.imported_wallpapers
+            .retain(|p| normalize_wallpaper_key(p) != key);
+        self.imported_wallpapers.len() != before
     }
 
     fn sanitize(&mut self) {

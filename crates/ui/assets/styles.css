@@ -3,25 +3,23 @@
   --mica-base: #202020;
   --layer-surface: #272727;
   --card-fill: rgba(255, 255, 255, 0.0512);
-  --card-fill-solid: #2d2d2d;
-  --card-hover: rgba(255, 255, 255, 0.0837);
   --control-fill: rgba(255, 255, 255, 0.0605);
-  --control-hover: rgba(255, 255, 255, 0.09);
+  --control-hover: rgba(255, 255, 255, 0.092);
   --control-pressed: rgba(255, 255, 255, 0.042);
   --input-fill: rgba(255, 255, 255, 0.055);
   --input-focus: #1e1e1e;
 
   --stroke-subtle: rgba(255, 255, 255, 0.072);
-  --stroke-card: rgba(255, 255, 255, 0.085);
-  --stroke-top: rgba(255, 255, 255, 0.125);
-  --stroke-strong: rgba(255, 255, 255, 0.16);
+  --stroke-card: rgba(255, 255, 255, 0.088);
+  --stroke-top: rgba(255, 255, 255, 0.13);
+  --stroke-strong: rgba(255, 255, 255, 0.17);
   --stroke-input-bottom: rgba(255, 255, 255, 0.54);
 
   --text-primary: #ffffff;
   --text-secondary: rgba(255, 255, 255, 0.78);
   --text-tertiary: rgba(255, 255, 255, 0.54);
 
-  /* Overridden live by the user's real Windows 10/11 system accent color from DWM */
+  /* Updated live from Windows DWM system accent color */
   --accent: #60cdff;
   --accent-hover: #7ad6ff;
   --accent-subtle: rgba(96, 205, 255, 0.15);
@@ -55,91 +53,72 @@ html, body {
   user-select: none;
 }
 
-/* ── WinUI 3 Shell: Left NavigationView Rail + Rounded Content Frame ─────── */
+/* ── WinUI 3 Top-Navigation Shell ────────────────────────────────────────── */
 
 .win11-shell {
   display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100vh;
   background: var(--mica-base);
 }
 
-.nav-rail {
-  width: 212px;
+.win11-topbar {
+  height: 48px;
   flex-shrink: 0;
   display: flex;
-  flex-direction: column;
-  padding: 8px 6px 10px 6px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  gap: 14px;
   background: var(--mica-base);
-  transition: width 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.nav-rail.is-collapsed {
-  width: 52px;
-}
-
-.nav-rail.is-collapsed .rail-brand,
-.nav-rail.is-collapsed .rail-label,
-.nav-rail.is-collapsed .rail-badge,
-.nav-rail.is-collapsed .rail-live-card {
-  display: none;
-}
-
-.rail-top {
+.topbar-left, .topbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 2px 2px 10px 2px;
+  gap: 10px;
+  min-width: 0;
 }
 
-.rail-toggle {
-  width: 38px;
-  height: 34px;
-  flex-shrink: 0;
-  display: inline-flex;
+.brand {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
+  gap: 9px;
+  padding-right: 12px;
+  margin-right: 2px;
+  border-right: 1px solid var(--stroke-subtle);
+}
+
+.brand-logo {
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
-  color: var(--text-secondary);
-  cursor: pointer;
+  display: block;
+  object-fit: cover;
 }
 
-.rail-toggle:hover {
-  background: var(--control-fill);
-  color: var(--text-primary);
-}
-
-.rail-brand-title {
+.brand-name {
   font-family: var(--font-display);
   font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--text-primary);
-  white-space: nowrap;
 }
 
-.rail-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.rail-bottom {
-  margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.rail-item {
-  position: relative;
+.top-nav {
   display: flex;
   align-items: center;
-  gap: 12px;
-  height: 36px;
-  padding: 0 11px;
+  gap: 4px;
+}
+
+.nav-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
   background: transparent;
   border: none;
   border-radius: 5px;
@@ -148,79 +127,54 @@ html, body {
   font-size: 13.5px;
   font-weight: 400;
   cursor: pointer;
-  text-align: left;
   transition: background 90ms ease, color 90ms ease;
 }
 
-.rail-item:hover {
+.nav-tab:hover {
   background: var(--control-fill);
   color: var(--text-primary);
 }
 
-.rail-item.is-active {
-  background: var(--control-hover);
+.nav-tab.is-active {
   color: var(--text-primary);
   font-weight: 500;
 }
 
-/* Signature Windows 11 3px Vertical Accent Pill Indicator */
-.rail-item.is-active::before {
+/* Signature Windows 11 Top-Nav bottom rounded accent pill */
+.nav-tab.is-active::after {
   content: "";
   position: absolute;
-  left: 0;
-  top: 10px;
-  bottom: 10px;
-  width: 3px;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2.5px;
   border-radius: 99px;
   background: var(--accent);
 }
 
-.rail-icon {
-  flex-shrink: 0;
-  opacity: 0.92;
-}
-
-.rail-item.is-active .rail-icon {
-  color: var(--accent);
-}
-
-.rail-label {
-  flex: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rail-badge {
+.nav-count {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
 
-/* Live Wallpaper Mini-Controller in Rail Footer */
-.rail-live-card {
-  margin: 0 2px;
-  padding: 10px;
-  background: var(--card-fill);
-  border: 1px solid var(--stroke-card);
-  border-top-color: var(--stroke-top);
-  border-radius: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.rail-live-head {
+.live-pill {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--card-fill);
+  border: 1px solid var(--stroke-subtle);
+  border-radius: 5px;
+  max-width: 280px;
   min-width: 0;
 }
 
 .status-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -230,53 +184,70 @@ html, body {
 .status-dot.is-stopped { background: var(--text-tertiary); }
 .status-dot.is-error { background: var(--status-error); }
 
-.rail-live-title {
+.live-title {
   font-size: 12.5px;
-  font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.rail-live-stats {
+.live-meta {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 
-.rail-live-controls {
+.transport-group {
   display: flex;
-  gap: 5px;
-  padding-top: 2px;
+  align-items: center;
+  gap: 4px;
 }
 
-.rail-live-controls .win-icon-btn {
-  flex: 1;
+.import-wrap {
+  position: relative;
 }
 
-/* Elevated Layer 1 Surface (Windows 11 Rounded Top-Left Sheet) */
+.import-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 9999;
+  min-width: 280px;
+  padding: 4px;
+  background: rgba(44, 44, 44, 0.96);
+  backdrop-filter: blur(24px);
+  border: 1px solid var(--stroke-strong);
+  border-radius: 7px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.import-menu[hidden] { display: none; }
+
+/* Elevated Windows 11 Layer 1 Content Frame */
 .content-frame {
   flex: 1;
-  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--layer-surface);
   border-top: 1px solid var(--stroke-subtle);
-  border-left: 1px solid var(--stroke-subtle);
-  border-top-left-radius: 8px;
   overflow: hidden;
 }
 
-/* ── Authentic WinUI 3 Controls ──────────────────────────────────────────── */
+/* ── WinUI 3 Controls ────────────────────────────────────────────────────── */
 
 .win-btn, .win-btn-accent {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 32px;
+  height: 31px;
   padding: 0 13px;
   border-radius: 4px;
   font-family: var(--font-ui);
@@ -293,14 +264,8 @@ html, body {
   color: var(--text-primary);
 }
 
-.win-btn:hover:not(:disabled) {
-  background: var(--control-hover);
-}
-
-.win-btn:active:not(:disabled) {
-  background: var(--control-pressed);
-  color: var(--text-secondary);
-}
+.win-btn:hover:not(:disabled) { background: var(--control-hover); }
+.win-btn:active:not(:disabled) { background: var(--control-pressed); color: var(--text-secondary); }
 
 .win-btn-accent {
   background: var(--accent);
@@ -310,27 +275,17 @@ html, body {
   font-weight: 600;
 }
 
-.win-btn-accent:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
+.win-btn-accent:hover:not(:disabled) { background: var(--accent-hover); }
+.win-btn:disabled, .win-btn-accent:disabled, .win-icon-btn:disabled { opacity: 0.36; cursor: default; }
 
-.win-btn:disabled, .win-btn-accent:disabled, .win-icon-btn:disabled {
-  opacity: 0.36;
-  cursor: default;
-}
-
-.btn-sm {
-  height: 29px;
-  padding: 0 11px;
-  font-size: 12.5px;
-}
+.btn-sm { height: 29px; padding: 0 11px; font-size: 12.5px; }
 
 .win-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 30px;
-  min-width: 32px;
+  width: 30px;
   background: var(--control-fill);
   border: 1px solid var(--stroke-card);
   border-top-color: var(--stroke-top);
@@ -351,12 +306,11 @@ html, body {
   color: var(--accent);
 }
 
-/* WinUI 3 SearchBox / TextBox with bottom accent focus bar */
 .win-search {
   position: relative;
   flex: 1;
-  min-width: 200px;
-  max-width: 360px;
+  min-width: 190px;
+  max-width: 340px;
 }
 
 .search-icon {
@@ -370,7 +324,7 @@ html, body {
 
 .win-search input, .win-input {
   width: 100%;
-  height: 32px;
+  height: 31px;
   background: var(--input-fill);
   border: 1px solid var(--stroke-card);
   border-bottom: 1px solid var(--stroke-input-bottom);
@@ -384,14 +338,8 @@ html, body {
   transition: background 90ms ease, border-color 90ms ease;
 }
 
-.win-search input {
-  padding: 0 28px 0 32px;
-}
-
-.win-search input:hover, .win-input:hover {
-  background: var(--control-hover);
-}
-
+.win-search input { padding: 0 28px 0 32px; }
+.win-search input:hover, .win-input:hover { background: var(--control-hover); }
 .win-search input:focus, .win-input:focus {
   background: var(--input-focus);
   border-bottom: 2px solid var(--accent);
@@ -412,19 +360,12 @@ html, body {
   cursor: pointer;
 }
 
-.search-clear:hover {
-  background: var(--control-hover);
-  color: var(--text-primary);
-}
+.search-clear:hover { background: var(--control-hover); color: var(--text-primary); }
 
-.num-input {
-  width: 68px;
-  font-family: var(--font-mono);
-  text-align: right;
-}
+.num-input { width: 68px; font-family: var(--font-mono); text-align: right; }
 
 .win-select {
-  height: 32px;
+  height: 31px;
   background: var(--control-fill);
   border: 1px solid var(--stroke-card);
   border-top-color: var(--stroke-top);
@@ -437,14 +378,8 @@ html, body {
   cursor: pointer;
 }
 
-.win-select:hover {
-  background: var(--control-hover);
-}
-
-.win-select option {
-  background: #2b2b2b;
-  color: #ffffff;
-}
+.win-select:hover { background: var(--control-hover); }
+.win-select option { background: #2b2b2b; color: #ffffff; }
 
 .win-pivot, .density-group {
   display: inline-flex;
@@ -457,7 +392,7 @@ html, body {
 }
 
 .win-seg {
-  height: 26px;
+  height: 25px;
   padding: 0 10px;
   background: transparent;
   border: none;
@@ -470,7 +405,6 @@ html, body {
 }
 
 .win-seg:hover { color: var(--text-primary); }
-
 .win-seg.is-active {
   background: var(--control-hover);
   color: var(--text-primary);
@@ -478,7 +412,7 @@ html, body {
 }
 
 .win-chip {
-  height: 32px;
+  height: 31px;
   padding: 0 11px;
   background: var(--control-fill);
   border: 1px solid var(--stroke-card);
@@ -490,12 +424,13 @@ html, body {
 }
 
 .win-chip:hover { color: var(--text-primary); background: var(--control-hover); }
-
 .win-chip.is-active {
   background: var(--accent-subtle);
   border-color: var(--accent);
   color: var(--accent);
 }
+
+.toolbar-spacer { flex: 1; }
 
 /* Authentic Windows 11 Pill ToggleSwitch */
 .win-toggle {
@@ -508,11 +443,7 @@ html, body {
   cursor: pointer;
 }
 
-.win-toggle input {
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
+.win-toggle input { opacity: 0; width: 0; height: 0; }
 
 .win-toggle-track {
   position: absolute;
@@ -535,15 +466,11 @@ html, body {
   transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), width 90ms ease, background 120ms ease;
 }
 
-.win-toggle:hover .win-toggle-track::before {
-  width: 13.5px;
-}
-
+.win-toggle:hover .win-toggle-track::before { width: 13.5px; }
 .win-toggle input:checked + .win-toggle-track {
   background: var(--accent);
   border-color: var(--accent);
 }
-
 .win-toggle input:checked + .win-toggle-track::before {
   transform: translateX(20px);
   background: var(--text-on-accent);
@@ -575,38 +502,19 @@ html, body {
   border-radius: 50%;
   background: #454545;
   border: 4px solid #454545;
-  box-shadow:
-    inset 0 0 0 10px var(--accent),
-    0 1px 4px rgba(0, 0, 0, 0.45);
+  box-shadow: inset 0 0 0 10px var(--accent), 0 1px 4px rgba(0, 0, 0, 0.45);
   transition: border-width 90ms ease;
 }
 
-.win-slider:hover::-webkit-slider-thumb {
-  border-width: 3px;
-}
-
-.win-slider:active::-webkit-slider-thumb {
-  border-width: 5px;
-}
+.win-slider:hover::-webkit-slider-thumb { border-width: 3px; }
+.win-slider:active::-webkit-slider-thumb { border-width: 5px; }
 
 /* ── Views ───────────────────────────────────────────────────────────────── */
 
-.view {
-  display: none;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
+.view { display: none; flex: 1; min-height: 0; overflow: hidden; }
+.view.is-active { display: flex; }
 
-.view.is-active {
-  display: flex;
-}
-
-/* ── Library + Right Inspector ───────────────────────────────────────────── */
-
-.view-library {
-  flex-direction: row;
-}
+.view-library { flex-direction: row; }
 
 .library-pane {
   flex: 1;
@@ -615,72 +523,31 @@ html, body {
   min-width: 0;
 }
 
-.pane-header {
-  padding: 16px 18px 12px 18px;
-  border-bottom: 1px solid var(--stroke-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.pane-title-row, .page-head-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.page-title {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.page-subtitle {
-  margin: 2px 0 0 0;
-  font-size: 12.5px;
-  color: var(--text-tertiary);
-}
-
-.page-subtitle code {
-  font-family: var(--font-mono);
-  color: var(--text-secondary);
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .command-bar {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--stroke-subtle);
   flex-wrap: wrap;
 }
 
 .grid-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 14px 18px 18px 18px;
+  padding: 14px 16px 18px 16px;
 }
 
-.wallpaper-grid {
-  display: grid;
-  gap: 12px;
-}
+.wallpaper-grid { display: grid; gap: 11px; }
+.wallpaper-grid.is-compact { grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); }
+.wallpaper-grid.is-medium  { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
+.wallpaper-grid.is-large   { grid-template-columns: repeat(auto-fill, minmax(276px, 1fr)); }
 
-.wallpaper-grid.is-compact { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); }
-.wallpaper-grid.is-medium  { grid-template-columns: repeat(auto-fill, minmax(206px, 1fr)); }
-.wallpaper-grid.is-large   { grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); }
-
+/* Clean, Badge-Free Full-Bleed Wallpaper Tiles */
 .wp-card {
   position: relative;
   aspect-ratio: 16 / 9;
-  background: #1d1d1d;
+  background: #1c1c1c;
   border: 1px solid var(--stroke-card);
   border-radius: 6px;
   overflow: hidden;
@@ -709,58 +576,19 @@ html, body {
   width: 100%;
   height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   background: #1f1f1f;
   color: var(--text-tertiary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-}
-
-.wp-card-top {
-  position: absolute;
-  top: 7px;
-  left: 7px;
-  right: 7px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.wp-card-badges {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  pointer-events: none;
-}
-
-.type-pill {
-  padding: 2px 6px;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  background: rgba(20, 20, 20, 0.78);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: var(--text-primary);
-  border-radius: 4px;
-}
-
-.active-pill {
-  padding: 2px 6px;
-  font-size: 10.5px;
-  font-weight: 600;
-  background: rgba(18, 34, 20, 0.84);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(108, 203, 95, 0.55);
-  color: var(--status-live);
-  border-radius: 4px;
+  font-size: 11.5px;
 }
 
 .card-fav-btn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
   width: 26px;
   height: 26px;
   display: inline-flex;
@@ -773,7 +601,7 @@ html, body {
   color: var(--text-secondary);
   cursor: pointer;
   opacity: 0;
-  transition: opacity 90ms ease, color 90ms ease, background 90ms ease;
+  transition: opacity 90ms ease, color 90ms ease;
 }
 
 .wp-card:hover .card-fav-btn,
@@ -796,9 +624,24 @@ html, body {
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 24px 9px 7px 9px;
-  background: linear-gradient(to top, rgba(16, 16, 16, 0.92) 0%, rgba(16, 16, 16, 0.48) 62%, transparent 100%);
+  padding: 22px 9px 7px 9px;
+  background: linear-gradient(to top, rgba(14, 14, 14, 0.90) 0%, rgba(14, 14, 14, 0.45) 62%, transparent 100%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
   pointer-events: none;
+}
+
+.card-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-live);
+  flex-shrink: 0;
+}
+
+.card-live-dot.is-paused {
+  background: var(--status-paused);
 }
 
 .wp-card-title {
@@ -826,9 +669,9 @@ html, body {
 /* ── Right Inspector Pane ────────────────────────────────────────────────── */
 
 .inspector {
-  width: 364px;
+  width: 358px;
   flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.02);
+  background: rgba(255, 255, 255, 0.018);
   border-left: 1px solid var(--stroke-subtle);
   display: flex;
   flex-direction: column;
@@ -852,8 +695,8 @@ html, body {
 .inspector-body {
   display: flex;
   flex-direction: column;
-  padding: 16px;
-  gap: 14px;
+  padding: 15px;
+  gap: 13px;
 }
 
 .insp-preview-wrap {
@@ -866,12 +709,7 @@ html, body {
   overflow: hidden;
 }
 
-.insp-preview {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
+.insp-preview { width: 100%; height: 100%; object-fit: cover; display: block; }
 
 .insp-preview-fallback {
   width: 100%;
@@ -882,20 +720,6 @@ html, body {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
-}
-
-.insp-type-tag {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  padding: 2px 7px;
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  background: rgba(20, 20, 20, 0.8);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 4px;
 }
 
 .insp-fav-btn {
@@ -923,17 +747,12 @@ html, body {
 .insp-title {
   margin: 0 0 6px 0;
   font-family: var(--font-display);
-  font-size: 16.5px;
+  font-size: 16px;
   font-weight: 600;
   word-break: break-word;
 }
 
-.insp-meta-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
+.insp-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 
 .meta-chip {
   font-size: 11.5px;
@@ -965,65 +784,19 @@ html, body {
   gap: 10px;
 }
 
-.monitor-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
+.monitor-row { display: flex; align-items: center; gap: 10px; }
+.monitor-row label { font-size: 12.5px; color: var(--text-secondary); }
+.monitor-row .win-select { flex: 1; }
 
-.monitor-row label {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
+.action-buttons { display: flex; gap: 6px; }
+.action-buttons .win-btn-accent { flex: 1; }
 
-.monitor-row .win-select {
-  flex: 1;
-}
-
-.action-buttons {
-  display: flex;
-  gap: 6px;
-}
-
-.action-buttons .win-btn-accent {
-  flex: 1;
-}
-
-.props-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.props-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.section-heading {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.props-count {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-tertiary);
-}
-
-.props-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.prop-empty {
-  font-size: 12.5px;
-  color: var(--text-tertiary);
-  padding: 4px 0;
-}
+.props-section { display: flex; flex-direction: column; gap: 10px; }
+.props-header { display: flex; align-items: center; justify-content: space-between; }
+.section-heading { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.props-count { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-tertiary); }
+.props-list { display: flex; flex-direction: column; gap: 7px; }
+.prop-empty { font-size: 12.5px; color: var(--text-tertiary); padding: 4px 0; }
 
 .prop-heading {
   margin-top: 8px;
@@ -1045,23 +818,9 @@ html, body {
   border-radius: 5px;
 }
 
-.prop-row.is-stacked {
-  grid-template-columns: 1fr;
-  gap: 7px;
-}
-
-.prop-label {
-  font-size: 12.5px;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.prop-slider-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
+.prop-row.is-stacked { grid-template-columns: 1fr; gap: 7px; }
+.prop-label { font-size: 12.5px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; }
+.prop-slider-wrap { display: flex; align-items: center; gap: 10px; }
 
 .mono-val {
   font-family: var(--font-mono);
@@ -1072,12 +831,7 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
-.color-ctrl {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
+.color-ctrl { display: inline-flex; align-items: center; gap: 8px; }
 .color-ctrl input[type="color"] {
   width: 30px;
   height: 24px;
@@ -1088,15 +842,8 @@ html, body {
   cursor: pointer;
 }
 
-.props-footer {
-  display: flex;
-  gap: 8px;
-  padding-top: 6px;
-}
-
-.props-footer .win-btn-accent {
-  flex: 1;
-}
+.props-footer { display: flex; gap: 8px; padding-top: 6px; }
+.props-footer .win-btn-accent { flex: 1; }
 
 /* ── Scrollable Pages (Displays & Settings) ──────────────────────────────── */
 
@@ -1115,9 +862,13 @@ html, body {
   gap: 16px;
 }
 
-.settings-narrow {
-  max-width: 840px;
-}
+.settings-narrow { max-width: 840px; }
+
+.page-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.page-title { margin: 0; font-family: var(--font-display); font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+.page-subtitle { margin: 2px 0 0 0; font-size: 12.5px; color: var(--text-tertiary); }
+.page-subtitle code { font-family: var(--font-mono); color: var(--text-secondary); }
+.header-actions { display: flex; align-items: center; gap: 8px; }
 
 .win-card {
   background: var(--card-fill);
@@ -1148,34 +899,13 @@ html, body {
   cursor: pointer;
 }
 
-.monitor-rect.is-primary {
-  border-color: var(--accent);
-}
-
-.monitor-rect img {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0.45;
-}
-
-.monitor-rect-info {
-  position: relative;
-  padding: 8px 10px;
-  background: linear-gradient(to top, rgba(16, 16, 16, 0.9), transparent);
-}
-
+.monitor-rect.is-primary { border-color: var(--accent); }
+.monitor-rect img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0.45; }
+.monitor-rect-info { position: relative; padding: 8px 10px; background: linear-gradient(to top, rgba(16, 16, 16, 0.9), transparent); }
 .monitor-rect-label { font-size: 13px; font-weight: 600; }
 .monitor-rect-res { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); }
 
-.displays-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 10px;
-}
-
+.displays-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 .display-info-card {
   background: var(--card-fill);
   border: 1px solid var(--stroke-card);
@@ -1185,38 +915,12 @@ html, body {
   flex-direction: column;
   gap: 6px;
 }
+.display-info-head { display: flex; align-items: center; justify-content: space-between; }
+.display-kv { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--text-secondary); }
+.display-kv code { font-family: var(--font-mono); color: var(--text-primary); }
 
-.display-info-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.display-kv {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
-
-.display-kv code {
-  font-family: var(--font-mono);
-  color: var(--text-primary);
-}
-
-/* Windows 11 Settings Stacked Cards */
-.settings-group-label {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-  margin-top: 6px;
-}
-
-.settings-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
+.settings-group-label { font-size: 13.5px; font-weight: 600; color: var(--text-primary); margin-top: 6px; }
+.settings-stack { display: flex; flex-direction: column; gap: 4px; }
 
 .win-setting-card {
   display: flex;
@@ -1230,60 +934,16 @@ html, body {
   border-radius: 6px;
 }
 
-.win-setting-card.is-column {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
-}
+.win-setting-card.is-column { flex-direction: column; align-items: stretch; gap: 10px; }
+.setting-row-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.setting-lead { display: flex; align-items: center; gap: 14px; }
+.setting-ico { color: var(--text-secondary); flex-shrink: 0; }
+.setting-title { font-size: 13.5px; color: var(--text-primary); }
+.setting-desc { font-size: 12px; color: var(--text-tertiary); }
+.fps-control, .range-inline { display: flex; align-items: center; gap: 10px; }
+.range-inline { min-width: 190px; }
 
-.setting-row-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-}
-
-.setting-lead {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.setting-ico {
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-.setting-title {
-  font-size: 13.5px;
-  font-weight: 400;
-  color: var(--text-primary);
-}
-
-.setting-desc {
-  font-size: 12px;
-  color: var(--text-tertiary);
-}
-
-.fps-control, .range-inline {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.range-inline {
-  min-width: 190px;
-}
-
-.dir-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
+.dir-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .dir-item {
   display: flex;
   align-items: center;
@@ -1297,14 +957,7 @@ html, body {
   color: var(--text-secondary);
 }
 
-.dir-remove {
-  background: transparent;
-  border: none;
-  color: var(--text-tertiary);
-  cursor: pointer;
-  font-size: 15px;
-}
-
+.dir-remove { background: transparent; border: none; color: var(--text-tertiary); cursor: pointer; font-size: 15px; }
 .dir-remove:hover { color: var(--status-error); }
 
 /* ── Bottom Status Strip ─────────────────────────────────────────────────── */
@@ -1313,7 +966,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 28px;
+  height: 26px;
   padding: 0 16px;
   background: rgba(0, 0, 0, 0.16);
   border-top: 1px solid var(--stroke-subtle);
@@ -1333,7 +986,7 @@ html, body {
   z-index: 9999;
   min-width: 196px;
   padding: 4px;
-  background: rgba(44, 44, 44, 0.94);
+  background: rgba(44, 44, 44, 0.96);
   backdrop-filter: blur(24px);
   border: 1px solid var(--stroke-strong);
   border-radius: 7px;
@@ -1361,17 +1014,11 @@ html, body {
   cursor: pointer;
 }
 
-.ctx-item:hover {
-  background: var(--control-hover);
-}
+.ctx-item[hidden] { display: none; }
+.ctx-item:hover { background: var(--control-hover); }
+.ctx-item.is-danger { color: var(--status-error); }
+.ctx-sep { height: 1px; margin: 3px 6px; background: var(--stroke-subtle); }
 
-.ctx-sep {
-  height: 1px;
-  margin: 3px 6px;
-  background: var(--stroke-subtle);
-}
-
-/* Native-feeling thin Windows 11 scrollbars */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
@@ -1386,7 +1033,7 @@ html, body {
   background-clip: content-box;
 }
 
-@media (max-width: 1020px) {
-  .inspector { width: 316px; }
-  .nav-rail { width: 176px; }
+@media (max-width: 980px) {
+  .inspector { width: 312px; }
+  .live-pill { max-width: 180px; }
 }

@@ -155,6 +155,7 @@ impl VideoPlayer {
             ("input-cursor", "no"),
             ("cursor-autohide", "no"),
             ("keep-open", "yes"),
+            ("image-display-duration", "inf"),
             ("idle", "yes"),
             ("interpolation", "no"),
             // Small demuxer cache keeps local looping wallpaper RAM footprint tiny.

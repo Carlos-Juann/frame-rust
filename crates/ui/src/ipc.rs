@@ -91,6 +91,15 @@ pub enum UiRequest {
         /// `"weAssets"` or `"extraDir"`.
         target: String,
     },
+    /// Open native Windows File Picker to import an external video, image, web, app, or scene file.
+    ImportWallpaperFile,
+    /// Open native Windows Folder Picker to import a local wallpaper project folder.
+    ImportWallpaperFolder,
+    /// Remove a previously imported external wallpaper from the library.
+    RemoveImported {
+        /// Imported wallpaper file or folder path.
+        path: String,
+    },
     /// Open a folder in Windows Explorer (`explorer.exe`).
     OpenFolder {
         /// Folder path on disk.
@@ -180,6 +189,8 @@ pub struct UiWallpaperItem {
     pub media_integration: bool,
     /// Whether this wallpaper is pinned to Favorites.
     pub is_favorite: bool,
+    /// Whether this wallpaper was manually imported by the user (can be removed from library).
+    pub is_imported: bool,
     /// Content rating or description text if present.
     pub description: Option<String>,
     /// Ordered `project.json` user property definitions.
@@ -272,25 +283,175 @@ impl From<&AppSettings> for UiSettingsDto {
     }
 }
 
-/// Builds the UI library items and preview allow-list map from a [`LibraryScanResult`].
+/// Builds the UI library items and preview allow-list map from a [`LibraryScanResult`]
+/// plus any standalone user-imported external files/folders in [`AppSettings::imported_wallpapers`].
 #[must_use]
 pub fn build_library_items(
     scan: &LibraryScanResult,
     settings: &AppSettings,
 ) -> (Vec<UiWallpaperItem>, HashMap<String, PathBuf>) {
-    let mut items = Vec::with_capacity(scan.entries.len());
+    let mut items = Vec::with_capacity(scan.entries.len() + settings.imported_wallpapers.len());
     let mut previews = HashMap::new();
+    let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for (idx, entry) in scan.entries.iter().enumerate() {
-        let key = format!("wp_{idx}");
+    for entry in &scan.entries {
+        let key = format!("wp_{}", items.len());
         let preview_url = entry.preview_path.as_ref().map(|p| {
             previews.insert(key.clone(), p.clone());
             format!("https://frameui.localhost/preview/{key}")
         });
-        items.push(wallpaper_entry_to_ui(&key, entry, preview_url, settings));
+        let item = wallpaper_entry_to_ui(&key, entry, preview_url, settings);
+        seen_norm.insert(item.norm_key.clone());
+        items.push(item);
+    }
+
+    for imp in &settings.imported_wallpapers {
+        if !imp.exists() {
+            continue;
+        }
+        let norm_key = normalize_wallpaper_key(imp);
+        if seen_norm.contains(&norm_key) {
+            continue;
+        }
+        seen_norm.insert(norm_key.clone());
+        let key = format!("wp_{}", items.len());
+        if let Some(item) = imported_path_to_ui(&key, imp, &norm_key, &mut previews, settings) {
+            items.push(item);
+        }
     }
 
     (items, previews)
+}
+
+fn imported_path_to_ui(
+    key: &str,
+    path: &Path,
+    norm_key: &str,
+    previews: &mut HashMap<String, PathBuf>,
+    settings: &AppSettings,
+) -> Option<UiWallpaperItem> {
+    if path.is_dir() {
+        let project = frame_scene::WallpaperProject::load_from_dir(path).ok();
+        let title = project
+            .as_ref()
+            .map(|p| p.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Imported Wallpaper".to_string());
+        let wallpaper_type = project
+            .as_ref()
+            .map(|p| match p.wallpaper_type() {
+                frame_scene::WallpaperType::Scene => "Scene",
+                frame_scene::WallpaperType::Video => "Video",
+                frame_scene::WallpaperType::Web => "Web",
+                frame_scene::WallpaperType::Application => "Application",
+                _ => "Scene",
+            })
+            .unwrap_or_else(|| {
+                if path.join("index.html").is_file() {
+                    "Web"
+                } else {
+                    "Scene"
+                }
+            })
+            .to_string();
+        let preview_path = project
+            .as_ref()
+            .and_then(|p| p.preview.as_deref())
+            .map(|rel| path.join(rel))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                ["preview.gif", "preview.jpg", "preview.png"]
+                    .iter()
+                    .map(|f| path.join(f))
+                    .find(|p| p.is_file())
+            });
+        let preview_url = preview_path.map(|p| {
+            previews.insert(key.to_string(), p);
+            format!("https://frameui.localhost/preview/{key}")
+        });
+        let mut properties: Vec<UiPropertyItem> = project
+            .as_ref()
+            .map(|p| {
+                p.general
+                    .properties
+                    .iter()
+                    .filter_map(|(k, pr)| property_to_ui(k, pr))
+                    .collect()
+            })
+            .unwrap_or_default();
+        properties.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
+
+        return Some(UiWallpaperItem {
+            key: key.to_string(),
+            id: format!("local:{}", title.to_ascii_lowercase().replace(' ', "_")),
+            title,
+            wallpaper_type,
+            source: "Imported".to_string(),
+            path: path.to_string_lossy().into_owned(),
+            norm_key: norm_key.to_string(),
+            preview_url,
+            audio_reactive: project
+                .as_ref()
+                .is_some_and(|p| p.general.supportsaudioprocessing),
+            media_integration: project
+                .as_ref()
+                .is_some_and(|p| p.general.supportsmultimedia),
+            is_favorite: settings.is_favorite(path),
+            is_imported: true,
+            description: None,
+            properties,
+            overrides: settings.property_overrides_for_path(path),
+        });
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (wallpaper_type, is_previewable_image) = match ext.as_str() {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" => ("Video", false),
+        "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => ("Video", true),
+        "html" | "htm" => ("Web", false),
+        "exe" => ("Application", false),
+        "pkg" | "json" => ("Scene", false),
+        _ => return None,
+    };
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported")
+        .to_string();
+    let preview_url = if is_previewable_image {
+        previews.insert(key.to_string(), path.to_path_buf());
+        Some(format!("https://frameui.localhost/preview/{key}"))
+    } else {
+        None
+    };
+
+    Some(UiWallpaperItem {
+        key: key.to_string(),
+        id: format!("file.{ext}"),
+        title,
+        wallpaper_type: wallpaper_type.to_string(),
+        source: "Imported".to_string(),
+        path: path.to_string_lossy().into_owned(),
+        norm_key: norm_key.to_string(),
+        preview_url,
+        audio_reactive: false,
+        media_integration: false,
+        is_favorite: settings.is_favorite(path),
+        is_imported: true,
+        description: None,
+        properties: Vec::new(),
+        overrides: BTreeMap::new(),
+    })
 }
 
 fn wallpaper_entry_to_ui(
@@ -328,6 +489,7 @@ fn wallpaper_entry_to_ui(
         audio_reactive: entry.project.general.supportsaudioprocessing,
         media_integration: entry.project.general.supportsmultimedia,
         is_favorite: settings.is_favorite(&entry.dir),
+        is_imported: false,
         description,
         properties,
         overrides,

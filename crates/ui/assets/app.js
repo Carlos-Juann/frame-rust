@@ -122,10 +122,9 @@
     renderAll();
   };
 
-  // Lightweight live telemetry push (RAM + worker state without re-rendering grid/inspector).
   window.__frameReceiveStatus = function (status) {
     state.status = status || state.status;
-    renderLiveRailCard();
+    renderTopLiveStatus();
     renderStatusbar();
   };
 
@@ -140,7 +139,7 @@
 
   function renderAll() {
     renderNavCounts();
-    renderLiveRailCard();
+    renderTopLiveStatus();
     renderGrid();
     renderInspector();
     renderDisplays();
@@ -155,7 +154,7 @@
     document.getElementById("nav-display-count").textContent = String(state.monitors.length);
   }
 
-  function renderLiveRailCard() {
+  function renderTopLiveStatus() {
     const dot = document.getElementById("status-dot");
     const title = document.getElementById("live-title");
     const meta = document.getElementById("live-meta");
@@ -166,24 +165,20 @@
 
     dot.className = `status-dot is-${state.status.state || "stopped"}`;
     const hasActive = Boolean(state.status.activePath);
-
-    const ramText = state.status.memoryMb != null
-      ? `${state.status.memoryMb.toFixed(1)} MB`
-      : "0 MB";
+    const ramText = state.status.memoryMb != null ? `${state.status.memoryMb.toFixed(1)} MB` : "0 MB";
 
     if (state.status.state === "running") {
       title.textContent = state.status.activeTitle || "Active Wallpaper";
-      const fps = state.settings ? `${state.settings.targetFps} FPS` : "";
-      meta.textContent = `${fps} · ${ramText}`;
+      meta.textContent = ramText;
     } else if (state.status.state === "paused") {
       title.textContent = state.status.activeTitle || "Wallpaper";
-      meta.textContent = "Paused · 0% GPU";
+      meta.textContent = "Paused";
     } else if (state.status.state === "error") {
       title.textContent = "Worker error";
-      meta.textContent = state.status.lastError || "Check wallpaper";
+      meta.textContent = "ERR";
     } else {
-      title.textContent = "No active wallpaper";
-      meta.textContent = "Idle · 0 MB";
+      title.textContent = "No wallpaper";
+      meta.textContent = "Idle";
     }
 
     btnPause.disabled = !hasActive;
@@ -245,7 +240,7 @@
         emptySub.textContent = "Click the star icon on any wallpaper tile or right-click to pin favorites.";
       } else {
         emptyTitle.textContent = "No wallpapers match this filter";
-        emptySub.textContent = "Adjust your search filter or add a custom folder in Settings.";
+        emptySub.textContent = "Adjust your search filter or click Import to add local wallpapers.";
       }
     }
 
@@ -268,28 +263,11 @@
       } else {
         const ph = document.createElement("div");
         ph.className = "wp-card-placeholder";
-        ph.textContent = wp.wallpaperType.toUpperCase();
+        ph.textContent = wp.wallpaperType;
         card.appendChild(ph);
       }
 
-      const top = document.createElement("div");
-      top.className = "wp-card-top";
-
-      const badges = document.createElement("div");
-      badges.className = "wp-card-badges";
-      const typePill = document.createElement("span");
-      typePill.className = "type-pill";
-      typePill.textContent = wp.wallpaperType;
-      badges.appendChild(typePill);
-
-      if (activeNorm && wp.normKey === activeNorm && state.status.state !== "stopped") {
-        const live = document.createElement("span");
-        live.className = "active-pill";
-        live.textContent = state.status.paused ? "PAUSED" : "ACTIVE";
-        badges.appendChild(live);
-      }
-      top.appendChild(badges);
-
+      // Hover-only favorite star (visible when favorited); zero badge clutter on photos.
       const favBtn = document.createElement("button");
       favBtn.className = "card-fav-btn" + (wp.isFavorite ? " is-fav" : "");
       favBtn.title = wp.isFavorite ? "Remove from Favorites" : "Add to Favorites";
@@ -298,12 +276,15 @@
         e.stopPropagation();
         post({ cmd: "toggleFavorite", path: wp.path });
       });
-      top.appendChild(favBtn);
-
-      card.appendChild(top);
+      card.appendChild(favBtn);
 
       const footer = document.createElement("div");
       footer.className = "wp-card-footer";
+      if (activeNorm && wp.normKey === activeNorm && state.status.state !== "stopped") {
+        const dot = document.createElement("span");
+        dot.className = "card-live-dot" + (state.status.paused ? " is-paused" : "");
+        footer.appendChild(dot);
+      }
       const t = document.createElement("div");
       t.className = "wp-card-title";
       t.textContent = wp.title;
@@ -348,13 +329,15 @@
   }
 
   function openContextMenu(x, y, wp) {
+    closeImportMenu();
     const menu = document.getElementById("ctx-menu");
     document.getElementById("ctx-fav-label").textContent = wp.isFavorite
       ? "Remove from Favorites"
       : "Add to Favorites";
+    document.getElementById("ctx-remove-btn").hidden = !wp.isImported;
     menu.hidden = false;
     const mw = menu.offsetWidth || 200;
-    const mh = menu.offsetHeight || 168;
+    const mh = menu.offsetHeight || 190;
     const left = Math.min(x, window.innerWidth - mw - 8);
     const top = Math.min(y, window.innerHeight - mh - 8);
     menu.style.left = `${Math.max(6, left)}px`;
@@ -364,6 +347,10 @@
   function closeContextMenu() {
     document.getElementById("ctx-menu").hidden = true;
     state.ctxTargetKey = null;
+  }
+
+  function closeImportMenu() {
+    document.getElementById("import-menu").hidden = true;
   }
 
   function renderInspector() {
@@ -392,9 +379,9 @@
       fb.hidden = false;
     }
 
-    document.getElementById("insp-type").textContent = wp.wallpaperType;
     document.getElementById("btn-insp-fav").classList.toggle("is-fav", Boolean(wp.isFavorite));
     document.getElementById("insp-title").textContent = wp.title;
+    document.getElementById("insp-type").textContent = wp.wallpaperType;
     document.getElementById("insp-source").textContent = wp.source;
     document.getElementById("insp-id").textContent = wp.id;
     document.getElementById("insp-audio-badge").hidden = !wp.audioReactive;
@@ -698,7 +685,7 @@
 
   function switchView(viewName) {
     state.view = viewName;
-    document.querySelectorAll(".rail-item[data-view]").forEach((t) => {
+    document.querySelectorAll(".nav-tab[data-view]").forEach((t) => {
       const active = t.dataset.view === viewName;
       t.classList.toggle("is-active", active);
       t.setAttribute("aria-selected", active ? "true" : "false");
@@ -710,8 +697,6 @@
     document.getElementById("view-settings").classList.toggle("is-active", viewName === "settings");
 
     if (isLib) {
-      document.getElementById("library-heading").textContent =
-        viewName === "favorites" ? "Favorites" : "Installed";
       renderGrid();
     } else if (viewName === "displays") {
       requestAnimationFrame(renderDisplays);
@@ -732,7 +717,6 @@
   }
 
   function wireEvents() {
-    // Prevent generic web browser context menu on app chrome.
     window.addEventListener("contextmenu", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       if (tag !== "input" && tag !== "textarea") {
@@ -744,9 +728,24 @@
     });
 
     window.addEventListener("click", (e) => {
-      if (!e.target.closest("#ctx-menu")) {
-        closeContextMenu();
-      }
+      if (!e.target.closest("#ctx-menu")) closeContextMenu();
+      if (!e.target.closest(".import-wrap")) closeImportMenu();
+    });
+
+    // Import flyout button
+    document.getElementById("btn-import").addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeContextMenu();
+      const menu = document.getElementById("import-menu");
+      menu.hidden = !menu.hidden;
+    });
+    document.getElementById("btn-import-file").addEventListener("click", () => {
+      closeImportMenu();
+      post({ cmd: "importWallpaperFile" });
+    });
+    document.getElementById("btn-import-folder").addEventListener("click", () => {
+      closeImportMenu();
+      post({ cmd: "importWallpaperFolder" });
     });
 
     document.getElementById("ctx-menu").addEventListener("click", (e) => {
@@ -771,14 +770,12 @@
       } else if (action === "resetProps") {
         state.draftProps = {};
         post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
+      } else if (action === "removeImported") {
+        post({ cmd: "removeImported", path: wp.path });
       }
     });
 
-    document.getElementById("btn-rail-toggle").addEventListener("click", () => {
-      document.getElementById("nav-rail").classList.toggle("is-collapsed");
-    });
-
-    document.querySelectorAll(".rail-item[data-view]").forEach((tab) => {
+    document.querySelectorAll(".nav-tab[data-view]").forEach((tab) => {
       tab.addEventListener("click", () => switchView(tab.dataset.view));
     });
 
@@ -864,7 +861,6 @@
       post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
     });
 
-    // Settings controls
     document.querySelectorAll("#fps-presets .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         const fps = Number(btn.dataset.fps);
@@ -910,13 +906,13 @@
       });
     });
 
-    // Global keyboard shortcuts
     window.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       const typing = tag === "input" || tag === "textarea" || tag === "select";
 
       if (e.key === "Escape") {
         closeContextMenu();
+        closeImportMenu();
         if (document.activeElement === searchInp) {
           state.search = "";
           searchInp.value = "";
@@ -938,6 +934,7 @@
 
     window.addEventListener("resize", () => {
       closeContextMenu();
+      closeImportMenu();
       if (state.view === "displays") renderDisplays();
     });
   }

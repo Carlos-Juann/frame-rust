@@ -13,12 +13,13 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HMENU, HWND_MESSAGE, IDI_APPLICATION,
-    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -72,10 +73,25 @@ impl Drop for OwnedMenu {
     }
 }
 
+/// RAII wrapper around a custom Win32 `HICON` ensuring `DestroyIcon` runs on drop.
+struct OwnedIcon(HICON);
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` was created via `CreateIconFromResourceEx` and owned exclusively here.
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
 /// Native Windows taskbar notification-area icon with automatic `NIM_DELETE` teardown.
 pub struct SystemTrayIcon {
-    // Field order: remove tray icon before destroying HWND and unregistering class.
+    // Field order: remove tray icon before destroying HWND, custom icon, and unregistering class.
     hwnd: OwnedHwnd,
+    custom_icon: Option<OwnedIcon>,
     _class_guard: WindowClassGuard,
     state: Box<RefCell<TraySharedState>>,
     icon_added: bool,
@@ -84,16 +100,21 @@ pub struct SystemTrayIcon {
 impl SystemTrayIcon {
     /// Creates a hidden `HWND_MESSAGE` owner window and registers the tray icon with `tooltip`.
     pub fn new(tooltip: &str) -> Result<Self> {
-        Self::new_internal(tooltip, false)
+        Self::new_internal(tooltip, false, None)
     }
 
     /// Creates a tray icon configured for the desktop GUI app (`Open frame-rust` menu item and
     /// left double-click reopening the UI window).
     pub fn new_with_ui(tooltip: &str) -> Result<Self> {
-        Self::new_internal(tooltip, true)
+        Self::new_internal(tooltip, true, None)
     }
 
-    fn new_internal(tooltip: &str, has_ui: bool) -> Result<Self> {
+    /// Creates a UI-mode tray icon rendered from custom PNG bytes (`logo.png`) when provided.
+    pub fn new_with_ui_and_icon(tooltip: &str, custom_icon_png: Option<&[u8]>) -> Result<Self> {
+        Self::new_internal(tooltip, true, custom_icon_png)
+    }
+
+    fn new_internal(tooltip: &str, has_ui: bool, custom_icon_png: Option<&[u8]>) -> Result<Self> {
         // SAFETY: `GetModuleHandleW(None)` returns the calling executable's `HMODULE`.
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|e| win32_err("GetModuleHandleW(tray)", e))?;
@@ -151,7 +172,15 @@ impl SystemTrayIcon {
             let _ = SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, state_ptr);
         }
 
-        let nid = build_notify_icon_data(hwnd.raw(), tooltip)?;
+        let custom_icon = custom_icon_png.and_then(|png| {
+            // SAFETY: Windows Vista+ natively decodes PNG buffers passed to `CreateIconFromResourceEx`.
+            unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR) }
+                .ok()
+                .map(OwnedIcon)
+        });
+        let icon_override = custom_icon.as_ref().map(|i| i.0);
+
+        let nid = build_notify_icon_data(hwnd.raw(), tooltip, icon_override)?;
         // SAFETY: `nid` has `cbSize == size_of::<NOTIFYICONDATAW>()` and valid `hWnd`.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
         if !added {
@@ -160,6 +189,7 @@ impl SystemTrayIcon {
 
         Ok(Self {
             hwnd,
+            custom_icon,
             _class_guard: class_guard,
             state,
             icon_added: true,
@@ -173,8 +203,9 @@ impl SystemTrayIcon {
             st.paused = paused;
             st.muted = muted;
         }
+        let icon_override = self.custom_icon.as_ref().map(|i| i.0);
         if self.icon_added
-            && let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), tooltip)
+            && let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), tooltip, icon_override)
         {
             // SAFETY: `nid` is properly sized and references our live tray icon.
             unsafe {
@@ -222,10 +253,19 @@ impl Drop for SystemTrayIcon {
     }
 }
 
-fn build_notify_icon_data(hwnd: HWND, tooltip: &str) -> Result<NOTIFYICONDATAW> {
-    // SAFETY: `LoadIconW(None, IDI_APPLICATION)` loads the standard system application icon.
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }
-        .map_err(|e| win32_err("LoadIconW(IDI_APPLICATION)", e))?;
+fn build_notify_icon_data(
+    hwnd: HWND,
+    tooltip: &str,
+    custom_icon: Option<HICON>,
+) -> Result<NOTIFYICONDATAW> {
+    let icon = match custom_icon {
+        Some(h) => h,
+        None => {
+            // SAFETY: `LoadIconW(None, IDI_APPLICATION)` loads the standard system application icon.
+            unsafe { LoadIconW(None, IDI_APPLICATION) }
+                .map_err(|e| win32_err("LoadIconW(IDI_APPLICATION)", e))?
+        }
+    };
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,

@@ -19,6 +19,9 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 
+/// Embedded `frame-rust` application logo PNG (used in the UI header, taskbar, and system tray).
+pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
 /// Thread-safe allow-list mapping wallpaper preview IDs to validated on-disk image paths.
 ///
 /// Serving previews strictly through this ID lookup table eliminates arbitrary filesystem read
@@ -59,6 +62,12 @@ pub fn serve_ui_request(
             "application/javascript; charset=utf-8",
             APP_JS,
         ),
+        "logo.png" => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .body(Cow::Borrowed(APP_LOGO_PNG))
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice()))),
         other => {
             if let Some(encoded_key) = other.strip_prefix("preview/") {
                 serve_preview(previews, encoded_key)
