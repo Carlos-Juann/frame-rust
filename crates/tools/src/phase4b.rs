@@ -44,6 +44,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let high_perf = has_flag(args, "--high-perf");
     let demo_audio = has_flag(args, "--demo-audio");
     let demo_media = has_flag(args, "--demo-media");
+    let demo_click = has_flag(args, "--demo-click");
 
     let cfg = GpuContextConfig {
         backend: GraphicsBackendPreference::Dx12WithVulkanFallback,
@@ -87,6 +88,15 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         });
         // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
         let mut t = 0.0f32;
+        while t < time_sec {
+            let _ = renderer.render_to_rgba(&gpu, 64, 64, t, None);
+            t += 1.0 / 30.0;
+        }
+    }
+    if demo_click {
+        let _ = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None);
+        renderer.dispatch_cursor_down(0.5, 0.5);
+        let mut t = 1.0 / 30.0;
         while t < time_sec {
             let _ = renderer.render_to_rgba(&gpu, 64, 64, t, None);
             t += 1.0 / 30.0;
@@ -461,6 +471,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut rendered_frames = 0u64;
     let mut paused_ticks = 0u64;
     let mut next_frame = Instant::now();
+    let mut prev_lbutton_down = false;
+    // Clear any latched primary-button state from before the wallpaper started.
+    let _ = frame_desktop_host::poll_left_mouse_button();
 
     'run_loop: while !stop_flag.load(Ordering::Acquire) {
         if let Some(limit) = max_seconds
@@ -599,6 +612,23 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             bundle.renderer.dispatch_media(&snap);
         }
         let cursor = host.sample_cursor_now().cloned();
+        let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+        if let Some(ref c) = cursor
+            && c.over_desktop
+        {
+            if (lbutton_down && !prev_lbutton_down) || (!prev_lbutton_down && lbutton_pressed) {
+                bundle
+                    .renderer
+                    .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
+            } else if !lbutton_down && prev_lbutton_down {
+                bundle
+                    .renderer
+                    .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
+            }
+            prev_lbutton_down = lbutton_down;
+        } else if !lbutton_down {
+            prev_lbutton_down = false;
+        }
         let mut any_rendered = false;
 
         for win in host.windows() {

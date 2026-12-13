@@ -4,6 +4,7 @@
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetCursorPos, WindowFromPoint};
 
@@ -87,6 +88,19 @@ pub fn project_cursor_to_monitors(
         normalized_xy: (norm_x, norm_y),
         over_desktop,
     })
+}
+
+/// Samples the current and latched primary mouse button state via `GetAsyncKeyState(VK_LBUTTON)`.
+///
+/// Returns `(is_currently_down, pressed_since_last_poll)` so fast taps between wallpaper render
+/// ticks are never missed.
+#[must_use]
+pub fn poll_left_mouse_button() -> (bool, bool) {
+    // SAFETY: `GetAsyncKeyState` is a pure read-only Win32 key-state query taking a virtual-key code.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) };
+    let is_down = state < 0;
+    let was_pressed = (state & 1) != 0;
+    (is_down, was_pressed)
 }
 
 fn is_point_over_desktop(pt: POINT) -> bool {

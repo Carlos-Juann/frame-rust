@@ -21,7 +21,8 @@ pub use embed::{
 pub use error::{DesktopHostError, Result};
 pub use host::{DesktopHost, DesktopHostConfig, HostFrameEvents};
 pub use input::{
-    CursorSnapshot, project_cursor_to_monitors, register_raw_mouse_input, sample_cursor_snapshot,
+    CursorSnapshot, poll_left_mouse_button, project_cursor_to_monitors, register_raw_mouse_input,
+    sample_cursor_snapshot,
 };
 pub use monitor::{
     DEFAULT_DPI, MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,

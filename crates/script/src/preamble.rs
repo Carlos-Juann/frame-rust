@@ -265,6 +265,19 @@ globalThis.__weAudioBuffers = [];
 globalThis.__weScripts = [];
 globalThis.__weLayers = {};
 globalThis.__weLayerList = [];
+globalThis.__weMutatedLayers = Object.create(null);
+
+globalThis.localStorage = (function() {
+    const store = Object.create(null);
+    return {
+        LOCATION_GLOBAL: 0,
+        LOCATION_SCREEN: 1,
+        get(key) { return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : undefined; },
+        set(key, val) { store[key] = val; },
+        delete(key) { delete store[key]; },
+        clear() { for (const k in store) delete store[k]; },
+    };
+})();
 
 globalThis.MediaPlaybackEvent = {
     PLAYBACK_STOPPED: 0,
@@ -277,37 +290,100 @@ globalThis.__weScene = {
         if (typeof name !== 'string') return null;
         return globalThis.__weLayers[name] || null;
     },
+    getLayerIndex(name) {
+        for (let i = 0; i < globalThis.__weLayerList.length; i++) {
+            if (globalThis.__weLayerList[i].name === name) return i;
+        }
+        return 0;
+    },
     enumerateLayers() {
         return globalThis.__weLayerList.slice();
     },
+    createLayer(asset) {
+        return {
+            name: String(asset || '__dynamic'),
+            origin: new Vec3(0, 0, 0),
+            scale: new Vec3(1, 1, 1),
+            angles: new Vec3(0, 0, 0),
+            alpha: 1,
+            visible: true,
+            color: new Vec3(1, 1, 1),
+            text: '',
+            play() {},
+            stop() {},
+            pause() {},
+            isPlaying() { return false; },
+            getMaterial() { return {}; },
+            getLayer(n) { return globalThis.__weScene.getLayer(n); },
+        };
+    },
+    destroyLayer() {},
+    sortLayer() {},
 };
 
 globalThis.__weRegisterLayer = function(d) {
     const existing = globalThis.__weLayers[d.name];
     if (existing) {
-        existing.origin.x = d.origin[0]; existing.origin.y = d.origin[1]; existing.origin.z = d.origin[2];
-        existing.scale.x = d.scale[0]; existing.scale.y = d.scale[1]; existing.scale.z = d.scale[2];
-        existing.angles.x = d.angles[0]; existing.angles.y = d.angles[1]; existing.angles.z = d.angles[2];
-        existing.alpha = d.alpha;
-        existing.visible = d.visible;
-        existing.color.x = d.color[0]; existing.color.y = d.color[1]; existing.color.z = d.color[2];
-        existing.text = d.text;
         return existing;
     }
+    const name = d.name;
+    const markDirty = () => { globalThis.__weMutatedLayers[name] = true; };
     const layer = {
-        name: d.name,
-        origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
-        scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),
-        angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),
-        alpha: d.alpha,
-        visible: d.visible,
-        color: new Vec3(d.color[0], d.color[1], d.color[2]),
-        text: d.text,
+        name: name,
+        __origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
+        __scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),
+        __angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),
+        __alpha: d.alpha,
+        __visible: d.visible,
+        __color: new Vec3(d.color[0], d.color[1], d.color[2]),
+        __text: d.text,
+        get origin() { return this.__origin.copy(); },
+        set origin(v) { this.__origin = new Vec3(v); markDirty(); },
+        get scale() { return this.__scale.copy(); },
+        set scale(v) { this.__scale = new Vec3(v); markDirty(); },
+        get angles() { return this.__angles.copy(); },
+        set angles(v) { this.__angles = new Vec3(v); markDirty(); },
+        get alpha() { return this.__alpha; },
+        set alpha(v) { this.__alpha = Number(v) || 0; markDirty(); },
+        get visible() { return this.__visible; },
+        set visible(v) { this.__visible = Boolean(v); markDirty(); },
+        get color() { return this.__color.copy(); },
+        set color(v) { this.__color = new Vec3(v); markDirty(); },
+        get text() { return this.__text; },
+        set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
+        play() {},
+        stop() {},
+        pause() {},
+        isPlaying() { return false; },
+        getMaterial() { return {}; },
         getLayer(n) { return globalThis.__weScene.getLayer(n); },
     };
-    globalThis.__weLayers[d.name] = layer;
+    globalThis.__weLayers[name] = layer;
     globalThis.__weLayerList.push(layer);
     return layer;
+};
+
+globalThis.__weTakeLayerMutations = function() {
+    const keys = Object.keys(globalThis.__weMutatedLayers);
+    if (keys.length === 0) return null;
+    const out = [];
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const l = globalThis.__weLayers[k];
+        if (!l) continue;
+        out.push({
+            name: l.name,
+            origin: [l.__origin.x, l.__origin.y, l.__origin.z],
+            scale: [l.__scale.x, l.__scale.y, l.__scale.z],
+            angles: [l.__angles.x, l.__angles.y, l.__angles.z],
+            alpha: l.__alpha,
+            visible: l.__visible,
+            color: [l.__color.x, l.__color.y, l.__color.z],
+            text: l.__text,
+        });
+    }
+    globalThis.__weMutatedLayers = Object.create(null);
+    return JSON.stringify(out);
 };
 
 globalThis.engine = {
@@ -322,6 +398,7 @@ globalThis.engine = {
     isDesktop() { return true; },
     isWallpaper() { return true; },
     isScreensaver() { return false; },
+    registerAsset(path) { return String(path || ''); },
     registerAudioBuffers(resolution) {
         const n = resolution === 64 ? 64 : (resolution === 32 ? 32 : 16);
         const buf = {
@@ -455,11 +532,51 @@ globalThis.__weDispatchMedia = function(propsEvent, playbackState) {
     }
 };
 
+globalThis.__weDispatchCursorDown = function(wx, wy, wz) {
+    globalThis.input.cursorLeftDown = true;
+    const ev = {
+        worldPosition: new Vec3(wx, wy, wz),
+        rawPosition: new Vec2(wx, wy),
+    };
+    for (let i = 0; i < globalThis.__weScripts.length; i++) {
+        const rec = globalThis.__weScripts[i];
+        if (!rec) continue;
+        if (rec.cursorDown) {
+            try { rec.cursorDown(ev); } catch (_) {}
+        }
+        if (rec.cursorClick) {
+            try { rec.cursorClick(ev); } catch (_) {}
+        }
+    }
+};
+
+globalThis.__weDispatchCursorUp = function(wx, wy, wz) {
+    globalThis.input.cursorLeftDown = false;
+    const ev = {
+        worldPosition: new Vec3(wx, wy, wz),
+        rawPosition: new Vec2(wx, wy),
+    };
+    for (let i = 0; i < globalThis.__weScripts.length; i++) {
+        const rec = globalThis.__weScripts[i];
+        if (!rec) continue;
+        if (rec.cursorUp) {
+            try { rec.cursorUp(ev); } catch (_) {}
+        }
+    }
+};
+
 globalThis.__weEvalInit = function(id, initialVal) {
     const rec = globalThis.__weScripts[id];
-    if (!rec || !rec.init) return initialVal;
-    const res = rec.init(initialVal);
-    return res === undefined ? initialVal : res;
+    if (!rec) return initialVal;
+    let res = initialVal;
+    if (rec.init) {
+        const out = rec.init(initialVal);
+        if (out !== undefined) res = out;
+    }
+    if (rec.applyUserProperties) {
+        try { rec.applyUserProperties(globalThis.engine.userProperties || {}); } catch (_) {}
+    }
+    return res;
 };
 
 globalThis.__weEvalUpdate = function(id, currentVal) {
@@ -530,6 +647,9 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
          return {{\n\
              init: typeof init === 'function' ? init : null,\n\
              update: typeof update === 'function' ? update : null,\n\
+             cursorDown: typeof cursorDown === 'function' ? cursorDown : null,\n\
+             cursorUp: typeof cursorUp === 'function' ? cursorUp : null,\n\
+             cursorClick: typeof cursorClick === 'function' ? cursorClick : null,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
              applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,\n\

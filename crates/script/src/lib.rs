@@ -7,7 +7,7 @@
 
 mod preamble;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -208,6 +208,107 @@ impl SceneScriptEngine {
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             Ok(())
         });
+    }
+
+    /// Dispatches a desktop left-click event (`cursorDown` / `cursorClick`) to all scripts
+    /// exporting cursor interaction callbacks (e.g. interactive jump / button scenes).
+    pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3]) {
+        let _ = self.with_timeout(|ctx| {
+            let dispatch: Function = ctx
+                .globals()
+                .get("__weDispatchCursorDown")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            dispatch
+                .call::<_, ()>((
+                    f64::from(world_pos[0]),
+                    f64::from(world_pos[1]),
+                    f64::from(world_pos[2]),
+                ))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            Ok(())
+        });
+    }
+
+    /// Dispatches a primary mouse-button release (`cursorUp`) in scene world coordinates.
+    pub fn dispatch_cursor_up(&mut self, world_pos: [f32; 3]) {
+        let _ = self.with_timeout(|ctx| {
+            let dispatch: Function = ctx
+                .globals()
+                .get("__weDispatchCursorUp")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            dispatch
+                .call::<_, ()>((
+                    f64::from(world_pos[0]),
+                    f64::from(world_pos[1]),
+                    f64::from(world_pos[2]),
+                ))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            Ok(())
+        });
+    }
+
+    /// Drains any cross-layer property mutations written via `thisScene.getLayer(name)` during
+    /// `init`, `cursorDown`, or `update` (zero allocations when no cross-layer writes occurred).
+    pub fn take_layer_mutations(&mut self) -> HashMap<String, ScriptLayerInfo> {
+        let json_opt = self
+            .with_timeout(|ctx| {
+                let take: Function = ctx
+                    .globals()
+                    .get("__weTakeLayerMutations")
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+                let res: JsValue = take
+                    .call::<_, JsValue>(())
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+                Ok(res.as_string().and_then(|s| s.to_string().ok()))
+            })
+            .ok()
+            .flatten();
+
+        let Some(raw) = json_opt else {
+            return HashMap::new();
+        };
+        let Ok(arr) = serde_json::from_str::<Vec<JsonValue>>(&raw) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::with_capacity(arr.len());
+        for item in arr {
+            let Some(name) = item.get("name").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let vec3 = |key: &str, def: [f32; 3]| -> [f32; 3] {
+                item.get(key)
+                    .and_then(JsonValue::as_array)
+                    .filter(|a| a.len() >= 3)
+                    .map_or(def, |a| {
+                        [
+                            a[0].as_f64().unwrap_or(f64::from(def[0])) as f32,
+                            a[1].as_f64().unwrap_or(f64::from(def[1])) as f32,
+                            a[2].as_f64().unwrap_or(f64::from(def[2])) as f32,
+                        ]
+                    })
+            };
+            out.insert(
+                name.to_string(),
+                ScriptLayerInfo {
+                    name: name.to_string(),
+                    origin: vec3("origin", [0.0, 0.0, 0.0]),
+                    scale: vec3("scale", [1.0, 1.0, 1.0]),
+                    angles: vec3("angles", [0.0, 0.0, 0.0]),
+                    alpha: item.get("alpha").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32,
+                    visible: item
+                        .get("visible")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(true),
+                    color: vec3("color", [1.0, 1.0, 1.0]),
+                    text: item
+                        .get("text")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                },
+            );
+        }
+        out
     }
 
     /// Dispatches live Windows SMTC media metadata and playback state to all scripts
@@ -1005,5 +1106,88 @@ export function update(v) {
         });
         assert_eq!(engine.update_string(h_artist, ""), "ChillLofi");
         assert!((engine.update_f32(h_sib, 1.0) - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn interactive_cursor_down_and_cross_layer_mutations_work() {
+        let controller_script = r#"
+'use strict';
+let jumpVelocity = 0.0;
+let initialPosition;
+let pos;
+let walkLayer;
+let jumpLayer;
+export function init() {
+    initialPosition = thisLayer.origin;
+    pos = thisLayer.origin;
+    walkLayer = thisLayer;
+    jumpLayer = thisScene.getLayer('vita_jump');
+    localStorage.set('highscore', 7, localStorage.LOCATION_GLOBAL);
+}
+export function cursorDown(event) {
+    if (walkLayer.visible) {
+        jumpVelocity = 700;
+        walkLayer.visible = false;
+        jumpLayer.visible = true;
+    }
+}
+export function update() {
+    const dt = engine.frametime;
+    if (jumpVelocity > 50.0) {
+        pos.y += jumpVelocity * dt;
+        jumpVelocity -= jumpVelocity * dt;
+    }
+    jumpLayer.origin = pos;
+    walkLayer.origin = pos;
+}
+"#;
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((343, 193), &props).expect("engine init");
+        let walk_info = ScriptLayerInfo {
+            name: "mario_walk_1".into(),
+            origin: [107.0, 22.8, 0.0],
+            visible: true,
+            ..Default::default()
+        };
+        let jump_info = ScriptLayerInfo {
+            name: "vita_jump".into(),
+            origin: [68.0, 63.0, 0.0],
+            visible: false,
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&walk_info);
+        engine.register_layer_snapshot(&jump_info);
+
+        let (handle, _) = engine
+            .compile_property(
+                "mario_walk_1.visible",
+                controller_script,
+                None,
+                &props,
+                &ScriptValue::Bool(true),
+                &walk_info,
+            )
+            .expect("compile controller");
+
+        // Trigger jump via desktop click.
+        engine.dispatch_cursor_down([150.0, 100.0, 0.0]);
+        let after_click = engine.take_layer_mutations();
+        assert!(!after_click["mario_walk_1"].visible);
+        assert!(after_click["vita_jump"].visible);
+
+        // Advance one frame and verify jump sprite rises upward.
+        engine.begin_frame(
+            1.0 / 30.0,
+            1.0 / 30.0,
+            &AudioSpectrumSnapshot::SILENT,
+            [150.0, 100.0, 0.0],
+        );
+        let _ = engine.update_bool(handle, false);
+        let after_tick = engine.take_layer_mutations();
+        assert!(
+            after_tick["vita_jump"].origin[1] > 40.0,
+            "expected jump sprite to rise upward, got {:?}",
+            after_tick["vita_jump"].origin
+        );
     }
 }

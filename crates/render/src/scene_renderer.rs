@@ -696,24 +696,14 @@ fn normalize_vec3(v: [f32; 3]) -> [f32; 3] {
 }
 
 /// Converts a Wallpaper Engine 3D camera object's `origin` + Euler `angles` (`[pitch, yaw, roll]`
-/// in radians) into `(eye, center, up)` for `Mat4::look_at_rh`.
+/// in radians) into `(eye, center, up)` for `Mat4::look_at_rh` using the exact same right-handed
+/// `Mat4::rotate_euler_xyz` rotation matrix used for all 3D scene objects.
 fn camera_object_look_at(origin: [f32; 3], angles: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
-    let (pitch, yaw, roll) = (angles[0], angles[1], angles[2]);
-    let (sp, cp) = pitch.sin_cos();
-    let (sy, cy) = yaw.sin_cos();
-    let (sr, cr) = roll.sin_cos();
-    let forward = normalize_vec3([sy * cp, sp, -cy * cp]);
-    let right_base = normalize_vec3([cy, 0.0, sy]);
-    let up_base = normalize_vec3([
-        right_base[1] * forward[2] - right_base[2] * forward[1],
-        right_base[2] * forward[0] - right_base[0] * forward[2],
-        right_base[0] * forward[1] - right_base[1] * forward[0],
-    ]);
-    let up = normalize_vec3([
-        up_base[0] * cr + right_base[0] * sr,
-        up_base[1] * cr + right_base[1] * sr,
-        up_base[2] * cr + right_base[2] * sr,
-    ]);
+    let rot = Mat4::rotate_euler_xyz(angles[0], angles[1], angles[2]);
+    // Local camera forward = (0, 0, -1) -> -column 2 of `rot`.
+    let forward = normalize_vec3([-rot.0[8], -rot.0[9], -rot.0[10]]);
+    // Local camera up = (0, 1, 0) -> column 1 of `rot`.
+    let up = normalize_vec3([rot.0[4], rot.0[5], rot.0[6]]);
     let center = [
         origin[0] + forward[0],
         origin[1] + forward[1],
@@ -871,32 +861,33 @@ struct LayerScripts {
 }
 
 struct PreparedTextLayer {
-    #[allow(dead_code)]
     name: String,
-    origin: [f32; 3],
-    scale: [f32; 3],
-    angles: [f32; 3],
+    visible: Cell<bool>,
+    origin: Cell<[f32; 3]>,
+    scale: Cell<[f32; 3]>,
+    angles: Cell<[f32; 3]>,
     parent_transform: Mat4,
     parallax_depth: [f32; 2],
-    color: [f32; 3],
+    color: Cell<[f32; 3]>,
     brightness: f32,
-    alpha: f32,
+    alpha: Cell<f32>,
+    runtime_text: RefCell<Option<String>>,
     renderer: TextQuadRenderer,
     scripts: LayerScripts,
 }
 
 struct PreparedLayer {
-    #[allow(dead_code)]
     name: String,
-    origin: [f32; 3],
-    scale: [f32; 3],
-    angles: [f32; 3],
+    visible: Cell<bool>,
+    origin: Cell<[f32; 3]>,
+    scale: Cell<[f32; 3]>,
+    angles: Cell<[f32; 3]>,
     parent_transform: Mat4,
     local_ortho: Mat4,
     parallax_depth: [f32; 2],
-    color: [f32; 3],
+    color: Cell<[f32; 3]>,
     brightness: f32,
-    alpha: f32,
+    alpha: Cell<f32>,
     fullscreen: bool,
     /// True for non-fullscreen audio visualizer compose layers (e.g. `Simple_Audio_Bars`) that can
     /// be skipped cleanly when audio is silent.
@@ -938,16 +929,16 @@ struct PreparedModelSubmesh {
 }
 
 struct PreparedModel3D {
-    #[allow(dead_code)]
     name: String,
-    origin: [f32; 3],
-    scale: [f32; 3],
-    angles: [f32; 3],
+    visible: Cell<bool>,
+    origin: Cell<[f32; 3]>,
+    scale: Cell<[f32; 3]>,
+    angles: Cell<[f32; 3]>,
     parent_transform: Mat4,
     parallax_depth: [f32; 2],
-    color: [f32; 3],
+    color: Cell<[f32; 3]>,
     brightness: f32,
-    alpha: f32,
+    alpha: Cell<f32>,
     reflected: bool,
     puppet_rig: Option<PuppetRig>,
     scripts: LayerScripts,
@@ -1324,14 +1315,17 @@ impl SceneRenderer {
             None
         };
 
+        let has_dynamic_layer_scripts = scene_has_dynamic_layer_scripts(&doc);
+
         // Identify the last visible drawable object index so a trailing fullscreen compose layer
         // can target `PassTarget::FinalSwapchain` directly and skip the extra `scene_blit` pass.
         let last_drawable_idx = doc.objects.iter().enumerate().rev().find_map(|(i, obj)| {
-            let vis = obj
-                .visible
-                .as_ref()
-                .and_then(|d| dynamic_to_bool(d, &user_props))
-                .unwrap_or(true);
+            let vis = has_dynamic_layer_scripts
+                || obj
+                    .visible
+                    .as_ref()
+                    .and_then(|d| dynamic_to_bool(d, &user_props))
+                    .unwrap_or(true);
             if !vis {
                 return None;
             }
@@ -1376,7 +1370,17 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|d| dynamic_to_bool(d, &user_props))
                 .unwrap_or(true);
-            if !visible || !is_ancestor_visible(obj.parent, &obj_by_id, &user_props) {
+            let initial_visible =
+                visible && is_ancestor_visible(obj.parent, &obj_by_id, &user_props);
+            if !initial_visible
+                && (!has_dynamic_layer_scripts
+                    || !matches!(
+                        obj.kind(),
+                        SceneObjectKind::ImageOrModel
+                            | SceneObjectKind::Text
+                            | SceneObjectKind::Model3D
+                    ))
+            {
                 skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
                 continue;
             }
@@ -1462,7 +1466,7 @@ impl SceneRenderer {
                         angles[2].to_degrees(),
                     ],
                     alpha,
-                    visible: true,
+                    visible: initial_visible,
                     color,
                     text: String::new(),
                 };
@@ -1594,6 +1598,7 @@ impl SceneRenderer {
                     &user_props,
                     &doc.objects,
                     obj,
+                    initial_visible,
                     origin,
                     scale,
                     angles,
@@ -1603,17 +1608,22 @@ impl SceneRenderer {
                     rig.as_ref(),
                     &mut stats,
                 );
+                let init_vis = scripts
+                    .visible
+                    .as_ref()
+                    .map_or(initial_visible, |s| s.current.get());
                 stats.models_3d_loaded += 1;
                 nodes.push(SceneNode::Model3D(Box::new(PreparedModel3D {
                     name: obj.name.clone(),
-                    origin,
-                    scale,
-                    angles,
+                    visible: Cell::new(init_vis),
+                    origin: Cell::new(origin),
+                    scale: Cell::new(scale),
+                    angles: Cell::new(angles),
                     parent_transform,
                     parallax_depth,
-                    color,
+                    color: Cell::new(color),
                     brightness,
-                    alpha,
+                    alpha: Cell::new(alpha),
                     reflected: obj.reflected == Some(true),
                     puppet_rig: rig,
                     scripts,
@@ -1764,6 +1774,7 @@ impl SceneRenderer {
                     &user_props,
                     &doc.objects,
                     obj,
+                    initial_visible,
                     origin,
                     scale,
                     angles,
@@ -1773,6 +1784,10 @@ impl SceneRenderer {
                     None,
                     &mut stats,
                 );
+                let init_vis = scripts
+                    .visible
+                    .as_ref()
+                    .map_or(initial_visible, |s| s.current.get());
                 let effective_text = scripts
                     .text
                     .as_ref()
@@ -1792,14 +1807,16 @@ impl SceneRenderer {
                         stats.texts_loaded += 1;
                         nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
                             name: obj.name.clone(),
-                            origin,
-                            scale,
-                            angles,
+                            visible: Cell::new(init_vis),
+                            origin: Cell::new(origin),
+                            scale: Cell::new(scale),
+                            angles: Cell::new(angles),
                             parent_transform,
                             parallax_depth,
-                            color,
+                            color: Cell::new(color),
                             brightness,
-                            alpha,
+                            alpha: Cell::new(alpha),
+                            runtime_text: RefCell::new(None),
                             renderer,
                             scripts,
                         })));
@@ -2451,6 +2468,7 @@ impl SceneRenderer {
                 &user_props,
                 &doc.objects,
                 obj,
+                initial_visible,
                 origin,
                 scale,
                 angles,
@@ -2460,18 +2478,23 @@ impl SceneRenderer {
                 puppet_rig.as_ref(),
                 &mut stats,
             );
+            let init_vis = scripts
+                .visible
+                .as_ref()
+                .map_or(initial_visible, |s| s.current.get());
 
             nodes.push(SceneNode::Image(Box::new(PreparedLayer {
                 name: obj.name.clone(),
-                origin,
-                scale,
-                angles,
+                visible: Cell::new(init_vis),
+                origin: Cell::new(origin),
+                scale: Cell::new(scale),
+                angles: Cell::new(angles),
                 parent_transform,
                 local_ortho,
                 parallax_depth,
-                color,
+                color: Cell::new(color),
                 brightness,
-                alpha,
+                alpha: Cell::new(alpha),
                 fullscreen,
                 skip_when_silent,
                 capture_scene_into,
@@ -2485,6 +2508,13 @@ impl SceneRenderer {
                 scripts,
                 passes: prepared_passes,
             })));
+        }
+
+        // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
+        // (e.g. selecting active character/background variants and initializing score labels).
+        if let Some(ref mut se) = script_engine {
+            let init_muts = se.take_layer_mutations();
+            apply_layer_mutations(&nodes, &init_muts);
         }
 
         // Flush all texture/buffer uploads and wait once so `wgpu` reclaims load-time staging buffers.
@@ -2609,8 +2639,183 @@ impl SceneRenderer {
     /// Dispatches live Windows SMTC media metadata and playback state to SceneScript listeners.
     pub fn dispatch_media(&self, snapshot: &MediaMetadataSnapshot) {
         if let Some(se_cell) = &self.script_engine {
-            se_cell.borrow_mut().dispatch_media(snapshot);
+            let mut se = se_cell.borrow_mut();
+            se.dispatch_media(snapshot);
+            let muts = se.take_layer_mutations();
+            apply_layer_mutations(&self.nodes, &muts);
         }
+    }
+
+    fn cursor_world_pos(&self, norm_x: f32, norm_y: f32) -> [f32; 3] {
+        match self.camera_mode {
+            SceneCameraMode::Ortho => [
+                norm_x * self.ortho_width,
+                (1.0 - norm_y) * self.ortho_height,
+                0.0,
+            ],
+            SceneCameraMode::Perspective { center, .. } => [
+                center[0] + (norm_x - 0.5) * 400.0,
+                center[1] + (0.5 - norm_y) * 225.0,
+                center[2],
+            ],
+        }
+    }
+
+    /// Dispatches a desktop primary-button click (`cursorDown` / `cursorClick`) to interactive
+    /// SceneScript handlers and immediately synchronizes any resulting cross-layer mutations.
+    pub fn dispatch_cursor_down(&self, norm_x: f32, norm_y: f32) {
+        if let Some(se_cell) = &self.script_engine {
+            let world = self.cursor_world_pos(norm_x, norm_y);
+            let mut se = se_cell.borrow_mut();
+            se.dispatch_cursor_down(world);
+            let muts = se.take_layer_mutations();
+            apply_layer_mutations(&self.nodes, &muts);
+        }
+    }
+
+    /// Dispatches a desktop primary-button release (`cursorUp`) to interactive SceneScript handlers.
+    pub fn dispatch_cursor_up(&self, norm_x: f32, norm_y: f32) {
+        if let Some(se_cell) = &self.script_engine {
+            let world = self.cursor_world_pos(norm_x, norm_y);
+            let mut se = se_cell.borrow_mut();
+            se.dispatch_cursor_up(world);
+            let muts = se.take_layer_mutations();
+            apply_layer_mutations(&self.nodes, &muts);
+        }
+    }
+
+    fn step_layer_scripts(&self, se: &mut SceneScriptEngine) {
+        for node in &self.nodes {
+            match node {
+                SceneNode::Particle(_) => {}
+                SceneNode::Text(tl) => {
+                    if let Some(s) = &tl.scripts.visible {
+                        let v = se.update_bool(s.handle, tl.visible.get());
+                        s.current.set(v);
+                        tl.visible.set(v);
+                    }
+                    if let Some(s) = &tl.scripts.alpha {
+                        let v = se.update_f32(s.handle, tl.alpha.get());
+                        s.current.set(v);
+                        tl.alpha.set(v);
+                    }
+                    if let Some(s) = &tl.scripts.color {
+                        let v = se.update_vec3(s.handle, tl.color.get());
+                        s.current.set(v);
+                        tl.color.set(v);
+                    }
+                    if let Some(s) = &tl.scripts.origin {
+                        let v = se.update_vec3(s.handle, tl.origin.get());
+                        s.current.set(v);
+                        tl.origin.set(v);
+                    }
+                    if let Some(s) = &tl.scripts.scale {
+                        let v = se.update_vec3(s.handle, tl.scale.get());
+                        s.current.set(v);
+                        tl.scale.set(v);
+                    }
+                    if let Some(s) = &tl.scripts.angles {
+                        let a = tl.angles.get();
+                        let cur_deg = [a[0].to_degrees(), a[1].to_degrees(), a[2].to_degrees()];
+                        let v = se.update_vec3(s.handle, cur_deg);
+                        s.current.set(v);
+                        tl.angles
+                            .set([v[0].to_radians(), v[1].to_radians(), v[2].to_radians()]);
+                    }
+                    if let Some(s) = &tl.scripts.text {
+                        let cur = tl
+                            .runtime_text
+                            .borrow()
+                            .clone()
+                            .unwrap_or_else(|| s.current.borrow().clone());
+                        let next = se.update_string(s.handle, &cur);
+                        *s.current.borrow_mut() = next.clone();
+                        *tl.runtime_text.borrow_mut() = Some(next);
+                    }
+                }
+                SceneNode::Model3D(m3d) => {
+                    if let Some(s) = &m3d.scripts.visible {
+                        let v = se.update_bool(s.handle, m3d.visible.get());
+                        s.current.set(v);
+                        m3d.visible.set(v);
+                    }
+                    if let Some(s) = &m3d.scripts.alpha {
+                        let v = se.update_f32(s.handle, m3d.alpha.get());
+                        s.current.set(v);
+                        m3d.alpha.set(v);
+                    }
+                    if let Some(s) = &m3d.scripts.color {
+                        let v = se.update_vec3(s.handle, m3d.color.get());
+                        s.current.set(v);
+                        m3d.color.set(v);
+                    }
+                    if let Some(s) = &m3d.scripts.origin {
+                        let v = se.update_vec3(s.handle, m3d.origin.get());
+                        s.current.set(v);
+                        m3d.origin.set(v);
+                    }
+                    if let Some(s) = &m3d.scripts.scale {
+                        let v = se.update_vec3(s.handle, m3d.scale.get());
+                        s.current.set(v);
+                        m3d.scale.set(v);
+                    }
+                    if let Some(s) = &m3d.scripts.angles {
+                        let a = m3d.angles.get();
+                        let cur_deg = [a[0].to_degrees(), a[1].to_degrees(), a[2].to_degrees()];
+                        let v = se.update_vec3(s.handle, cur_deg);
+                        s.current.set(v);
+                        m3d.angles
+                            .set([v[0].to_radians(), v[1].to_radians(), v[2].to_radians()]);
+                    }
+                    for (_, s) in &m3d.scripts.puppet_blends {
+                        let v = se.update_f32(s.handle, s.current.get());
+                        s.current.set(v);
+                    }
+                }
+                SceneNode::Image(layer) => {
+                    if let Some(s) = &layer.scripts.visible {
+                        let v = se.update_bool(s.handle, layer.visible.get());
+                        s.current.set(v);
+                        layer.visible.set(v);
+                    }
+                    if let Some(s) = &layer.scripts.alpha {
+                        let v = se.update_f32(s.handle, layer.alpha.get());
+                        s.current.set(v);
+                        layer.alpha.set(v);
+                    }
+                    if let Some(s) = &layer.scripts.color {
+                        let v = se.update_vec3(s.handle, layer.color.get());
+                        s.current.set(v);
+                        layer.color.set(v);
+                    }
+                    if let Some(s) = &layer.scripts.origin {
+                        let v = se.update_vec3(s.handle, layer.origin.get());
+                        s.current.set(v);
+                        layer.origin.set(v);
+                    }
+                    if let Some(s) = &layer.scripts.scale {
+                        let v = se.update_vec3(s.handle, layer.scale.get());
+                        s.current.set(v);
+                        layer.scale.set(v);
+                    }
+                    if let Some(s) = &layer.scripts.angles {
+                        let a = layer.angles.get();
+                        let cur_deg = [a[0].to_degrees(), a[1].to_degrees(), a[2].to_degrees()];
+                        let v = se.update_vec3(s.handle, cur_deg);
+                        s.current.set(v);
+                        layer
+                            .angles
+                            .set([v[0].to_radians(), v[1].to_radians(), v[2].to_radians()]);
+                    }
+                    for (_, s) in &layer.scripts.puppet_blends {
+                        let v = se.update_f32(s.handle, s.current.get());
+                        s.current.set(v);
+                    }
+                }
+            }
+        }
+        let muts = se.take_layer_mutations();
+        apply_layer_mutations(&self.nodes, &muts);
     }
 
     /// Extracts all loaded `kind=Sound` audio specs once for handoff to `SceneSoundPlayer`.
@@ -2743,14 +2948,18 @@ impl SceneRenderer {
                 let SceneNode::Model3D(m3d) = node else {
                     continue;
                 };
-                if !m3d.reflected || m3d.alpha <= 1e-4 {
+                let m3d_alpha = m3d.alpha.get();
+                if !m3d.reflected || !m3d.visible.get() || m3d_alpha <= 1e-4 {
                     continue;
                 }
+                let m3d_origin = m3d.origin.get();
+                let m3d_angles = m3d.angles.get();
+                let m3d_scale = m3d.scale.get();
                 let local = Mat4::mul(
-                    Mat4::translate(m3d.origin[0], m3d.origin[1], m3d.origin[2]),
+                    Mat4::translate(m3d_origin[0], m3d_origin[1], m3d_origin[2]),
                     Mat4::mul(
-                        Mat4::rotate_euler_xyz(m3d.angles[0], m3d.angles[1], m3d.angles[2]),
-                        Mat4::scale(m3d.scale[0], m3d.scale[1], m3d.scale[2]),
+                        Mat4::rotate_euler_xyz(m3d_angles[0], m3d_angles[1], m3d_angles[2]),
+                        Mat4::scale(m3d_scale[0], m3d_scale[1], m3d_scale[2]),
                     ),
                 );
                 let model = Mat4::mul(mirror_y, Mat4::mul(m3d.parent_transform, local));
@@ -2764,9 +2973,9 @@ impl SceneRenderer {
                         normal_mat3,
                         vp: ref_vp,
                         eye_position: act_eye,
-                        color: m3d.color,
+                        color: m3d.color.get(),
                         brightness: m3d.brightness,
-                        alpha: m3d.alpha,
+                        alpha: m3d_alpha,
                         time_sec,
                         viewport: [ref_rt.texture_size.0 as f32, ref_rt.texture_size.1 as f32],
                         pointer: [mouse_x, 1.0 - mouse_y],
@@ -2864,21 +3073,10 @@ impl SceneRenderer {
             None => 1.0 / 60.0,
         };
         if let Some(se_cell) = &self.script_engine {
-            let cursor_world = match self.camera_mode {
-                SceneCameraMode::Ortho => [
-                    mouse_x * self.ortho_width,
-                    (1.0 - mouse_y) * self.ortho_height,
-                    0.0,
-                ],
-                SceneCameraMode::Perspective { center, .. } => [
-                    center[0] + (mouse_x - 0.5) * 400.0,
-                    center[1] + (0.5 - mouse_y) * 225.0,
-                    center[2],
-                ],
-            };
-            se_cell
-                .borrow_mut()
-                .begin_frame(frametime, time_sec, &audio_snap, cursor_world);
+            let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
+            let mut se = se_cell.borrow_mut();
+            se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
+            self.step_layer_scripts(&mut se);
         }
 
         // Ensure on-demand `Depth32Float` attachment matches `(scene_w, scene_h)` for 3D scenes only.
@@ -3072,63 +3270,23 @@ impl SceneRenderer {
                     continue;
                 }
                 SceneNode::Text(tl) => {
-                    let mut visible = true;
-                    let mut alpha = tl.alpha;
-                    let mut color = tl.color;
-                    let mut origin = tl.origin;
-                    let mut scale = tl.scale;
-                    let mut angles = tl.angles;
-                    let mut text_to_draw: Option<String> = None;
-
-                    if let Some(se_cell) = &self.script_engine {
-                        let mut se = se_cell.borrow_mut();
-                        if let Some(s) = &tl.scripts.visible {
-                            let v = se.update_bool(s.handle, s.current.get());
-                            s.current.set(v);
-                            visible = v;
-                        }
-                        if let Some(s) = &tl.scripts.alpha {
-                            let v = se.update_f32(s.handle, s.current.get());
-                            s.current.set(v);
-                            alpha = v;
-                        }
-                        if let Some(s) = &tl.scripts.color {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            color = v;
-                        }
-                        if let Some(s) = &tl.scripts.origin {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            origin = v;
-                        }
-                        if let Some(s) = &tl.scripts.scale {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            scale = v;
-                        }
-                        if let Some(s) = &tl.scripts.angles {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            angles = [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()];
-                        }
-                        if let Some(s) = &tl.scripts.text {
-                            let cur = s.current.borrow().clone();
-                            let next = se.update_string(s.handle, &cur);
-                            *s.current.borrow_mut() = next.clone();
-                            text_to_draw = Some(next);
-                        }
-                    }
-
+                    let visible = tl.visible.get();
+                    let alpha = tl.alpha.get();
                     if !visible || alpha <= 1e-4 {
                         continue;
                     }
-                    let has_pixels = match text_to_draw.as_deref() {
+                    let color = tl.color.get();
+                    let origin = tl.origin.get();
+                    let scale = tl.scale.get();
+                    let angles = tl.angles.get();
+                    let runtime_txt = tl.runtime_text.borrow();
+                    let has_pixels = match runtime_txt.as_deref() {
                         Some(s) => tl.renderer.sync_text_if_changed(gpu, s),
                         None => tl
                             .renderer
                             .sync_text_if_changed(gpu, tl.renderer.initial_text()),
                     };
+                    drop(runtime_txt);
                     if !has_pixels {
                         continue;
                     }
@@ -3150,62 +3308,25 @@ impl SceneRenderer {
                     continue;
                 }
                 SceneNode::Model3D(m3d) => {
-                    let mut visible = true;
-                    let mut alpha = m3d.alpha;
-                    let mut color = m3d.color;
-                    let mut origin = m3d.origin;
-                    let mut scale = m3d.scale;
-                    let mut angles = m3d.angles;
-                    let mut rig_blends: Vec<Option<f32>> = Vec::new();
-
-                    if let Some(se_cell) = &self.script_engine {
-                        let mut se = se_cell.borrow_mut();
-                        if let Some(s) = &m3d.scripts.visible {
-                            let v = se.update_bool(s.handle, s.current.get());
-                            s.current.set(v);
-                            visible = v;
-                        }
-                        if let Some(s) = &m3d.scripts.alpha {
-                            let v = se.update_f32(s.handle, s.current.get());
-                            s.current.set(v);
-                            alpha = v;
-                        }
-                        if let Some(s) = &m3d.scripts.color {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            color = v;
-                        }
-                        if let Some(s) = &m3d.scripts.origin {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            origin = v;
-                        }
-                        if let Some(s) = &m3d.scripts.scale {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            scale = v;
-                        }
-                        if let Some(s) = &m3d.scripts.angles {
-                            let v = se.update_vec3(s.handle, s.current.get());
-                            s.current.set(v);
-                            angles = [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()];
-                        }
-                        if !m3d.scripts.puppet_blends.is_empty()
-                            && let Some(rig) = &m3d.puppet_rig
-                        {
-                            rig_blends.resize(rig.layer_source_indices().len(), None);
-                            for (rig_idx, s) in &m3d.scripts.puppet_blends {
-                                let v = se.update_f32(s.handle, s.current.get());
-                                s.current.set(v);
-                                if let Some(slot) = rig_blends.get_mut(*rig_idx) {
-                                    *slot = Some(v);
-                                }
-                            }
-                        }
-                    }
-
+                    let visible = m3d.visible.get();
+                    let alpha = m3d.alpha.get();
                     if !visible || alpha <= 1e-4 {
                         continue;
+                    }
+                    let color = m3d.color.get();
+                    let origin = m3d.origin.get();
+                    let scale = m3d.scale.get();
+                    let angles = m3d.angles.get();
+                    let mut rig_blends: Vec<Option<f32>> = Vec::new();
+                    if !m3d.scripts.puppet_blends.is_empty()
+                        && let Some(rig) = &m3d.puppet_rig
+                    {
+                        rig_blends.resize(rig.layer_source_indices().len(), None);
+                        for (rig_idx, s) in &m3d.scripts.puppet_blends {
+                            if let Some(slot) = rig_blends.get_mut(*rig_idx) {
+                                *slot = Some(s.current.get());
+                            }
+                        }
                     }
 
                     let px = origin[0] + parallax_dx * m3d.parallax_depth[0];
@@ -3319,62 +3440,25 @@ impl SceneRenderer {
                 continue;
             }
 
-            let mut layer_visible = true;
-            let mut layer_alpha = layer.alpha;
-            let mut layer_color = layer.color;
-            let mut layer_origin = layer.origin;
-            let mut layer_scale = layer.scale;
-            let mut layer_angles = layer.angles;
-            let mut puppet_blend_overrides: Vec<Option<f32>> = Vec::new();
-
-            if let Some(se_cell) = &self.script_engine {
-                let mut se = se_cell.borrow_mut();
-                if let Some(s) = &layer.scripts.visible {
-                    let v = se.update_bool(s.handle, s.current.get());
-                    s.current.set(v);
-                    layer_visible = v;
-                }
-                if let Some(s) = &layer.scripts.alpha {
-                    let v = se.update_f32(s.handle, s.current.get());
-                    s.current.set(v);
-                    layer_alpha = v;
-                }
-                if let Some(s) = &layer.scripts.color {
-                    let v = se.update_vec3(s.handle, s.current.get());
-                    s.current.set(v);
-                    layer_color = v;
-                }
-                if let Some(s) = &layer.scripts.origin {
-                    let v = se.update_vec3(s.handle, s.current.get());
-                    s.current.set(v);
-                    layer_origin = v;
-                }
-                if let Some(s) = &layer.scripts.scale {
-                    let v = se.update_vec3(s.handle, s.current.get());
-                    s.current.set(v);
-                    layer_scale = v;
-                }
-                if let Some(s) = &layer.scripts.angles {
-                    let v = se.update_vec3(s.handle, s.current.get());
-                    s.current.set(v);
-                    layer_angles = [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()];
-                }
-                if !layer.scripts.puppet_blends.is_empty()
-                    && let Some(rig) = &layer.puppet_rig
-                {
-                    puppet_blend_overrides.resize(rig.layer_source_indices().len(), None);
-                    for (rig_idx, s) in &layer.scripts.puppet_blends {
-                        let v = se.update_f32(s.handle, s.current.get());
-                        s.current.set(v);
-                        if let Some(slot) = puppet_blend_overrides.get_mut(*rig_idx) {
-                            *slot = Some(v);
-                        }
-                    }
-                }
-            }
-
+            let layer_visible = layer.visible.get();
+            let layer_alpha = layer.alpha.get();
             if !layer_visible || (!layer.fullscreen && layer_alpha <= 1e-4) {
                 continue;
+            }
+            let layer_color = layer.color.get();
+            let layer_origin = layer.origin.get();
+            let layer_scale = layer.scale.get();
+            let layer_angles = layer.angles.get();
+            let mut puppet_blend_overrides: Vec<Option<f32>> = Vec::new();
+            if !layer.scripts.puppet_blends.is_empty()
+                && let Some(rig) = &layer.puppet_rig
+            {
+                puppet_blend_overrides.resize(rig.layer_source_indices().len(), None);
+                for (rig_idx, s) in &layer.scripts.puppet_blends {
+                    if let Some(slot) = puppet_blend_overrides.get_mut(*rig_idx) {
+                        *slot = Some(s.current.get());
+                    }
+                }
             }
 
             let model = if layer.fullscreen {
@@ -4064,6 +4148,138 @@ struct LoadStats {
     effects_skipped: Vec<String>,
 }
 
+/// Returns `true` when any SceneScript in `doc` references cross-layer APIs (`getLayer` or
+/// `applyUserProperties`), indicating initially-hidden layers must still be loaded so scripts can
+/// toggle them visible at runtime (e.g. jump sprites, alternate characters, level backgrounds).
+fn scene_has_dynamic_layer_scripts(doc: &SceneDocument) -> bool {
+    let check = |dv: Option<&DynamicValue>| -> bool {
+        dv.and_then(DynamicValue::script_binding)
+            .is_some_and(|(src, _)| src.contains("getLayer") || src.contains("applyUserProperties"))
+    };
+    doc.objects.iter().any(|o| {
+        check(o.visible.as_ref())
+            || check(o.origin.as_ref())
+            || check(o.scale.as_ref())
+            || check(o.angles.as_ref())
+            || check(o.alpha.as_ref())
+            || check(o.color.as_ref())
+            || check(o.text.as_ref())
+    })
+}
+
+/// Applies cross-layer property mutations produced by `thisScene.getLayer(name)` / `thisLayer`
+/// assignments onto the matching live `SceneNode`s.
+fn apply_layer_mutations(nodes: &[SceneNode], muts: &HashMap<String, ScriptLayerInfo>) {
+    if muts.is_empty() {
+        return;
+    }
+    for node in nodes {
+        match node {
+            SceneNode::Particle(_) => {}
+            SceneNode::Image(layer) => {
+                if let Some(m) = muts.get(&layer.name) {
+                    layer.visible.set(m.visible);
+                    layer.origin.set(m.origin);
+                    layer.scale.set(m.scale);
+                    layer.angles.set([
+                        m.angles[0].to_radians(),
+                        m.angles[1].to_radians(),
+                        m.angles[2].to_radians(),
+                    ]);
+                    layer.alpha.set(m.alpha);
+                    layer.color.set(m.color);
+                    if let Some(s) = &layer.scripts.visible {
+                        s.current.set(m.visible);
+                    }
+                    if let Some(s) = &layer.scripts.origin {
+                        s.current.set(m.origin);
+                    }
+                    if let Some(s) = &layer.scripts.scale {
+                        s.current.set(m.scale);
+                    }
+                    if let Some(s) = &layer.scripts.angles {
+                        s.current.set(m.angles);
+                    }
+                    if let Some(s) = &layer.scripts.alpha {
+                        s.current.set(m.alpha);
+                    }
+                    if let Some(s) = &layer.scripts.color {
+                        s.current.set(m.color);
+                    }
+                }
+            }
+            SceneNode::Text(tl) => {
+                if let Some(m) = muts.get(&tl.name) {
+                    tl.visible.set(m.visible);
+                    tl.origin.set(m.origin);
+                    tl.scale.set(m.scale);
+                    tl.angles.set([
+                        m.angles[0].to_radians(),
+                        m.angles[1].to_radians(),
+                        m.angles[2].to_radians(),
+                    ]);
+                    tl.alpha.set(m.alpha);
+                    tl.color.set(m.color);
+                    *tl.runtime_text.borrow_mut() = Some(m.text.clone());
+                    if let Some(s) = &tl.scripts.visible {
+                        s.current.set(m.visible);
+                    }
+                    if let Some(s) = &tl.scripts.origin {
+                        s.current.set(m.origin);
+                    }
+                    if let Some(s) = &tl.scripts.scale {
+                        s.current.set(m.scale);
+                    }
+                    if let Some(s) = &tl.scripts.angles {
+                        s.current.set(m.angles);
+                    }
+                    if let Some(s) = &tl.scripts.alpha {
+                        s.current.set(m.alpha);
+                    }
+                    if let Some(s) = &tl.scripts.color {
+                        s.current.set(m.color);
+                    }
+                    if let Some(s) = &tl.scripts.text {
+                        *s.current.borrow_mut() = m.text.clone();
+                    }
+                }
+            }
+            SceneNode::Model3D(m3d) => {
+                if let Some(m) = muts.get(&m3d.name) {
+                    m3d.visible.set(m.visible);
+                    m3d.origin.set(m.origin);
+                    m3d.scale.set(m.scale);
+                    m3d.angles.set([
+                        m.angles[0].to_radians(),
+                        m.angles[1].to_radians(),
+                        m.angles[2].to_radians(),
+                    ]);
+                    m3d.alpha.set(m.alpha);
+                    m3d.color.set(m.color);
+                    if let Some(s) = &m3d.scripts.visible {
+                        s.current.set(m.visible);
+                    }
+                    if let Some(s) = &m3d.scripts.origin {
+                        s.current.set(m.origin);
+                    }
+                    if let Some(s) = &m3d.scripts.scale {
+                        s.current.set(m.scale);
+                    }
+                    if let Some(s) = &m3d.scripts.angles {
+                        s.current.set(m.angles);
+                    }
+                    if let Some(s) = &m3d.scripts.alpha {
+                        s.current.set(m.alpha);
+                    }
+                    if let Some(s) = &m3d.scripts.color {
+                        s.current.set(m.color);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ensure_script_engine<'a>(
     e: &'a mut Option<SceneScriptEngine>,
     canvas_size: (u32, u32),
@@ -4123,7 +4339,11 @@ fn ensure_script_engine<'a>(
                         name: obj.name.clone(),
                         origin,
                         scale,
-                        angles,
+                        angles: [
+                            angles[0].to_degrees(),
+                            angles[1].to_degrees(),
+                            angles[2].to_degrees(),
+                        ],
                         alpha,
                         visible,
                         color,
@@ -4148,6 +4368,7 @@ fn compile_layer_scripts(
     user_props: &BTreeMap<String, Value>,
     all_objects: &[SceneObject],
     obj: &SceneObject,
+    initial_visible: bool,
     origin: [f32; 3],
     scale: [f32; 3],
     angles: [f32; 3],
@@ -4169,7 +4390,7 @@ fn compile_layer_scripts(
         scale,
         angles: angles_deg,
         alpha,
-        visible: true,
+        visible: initial_visible,
         color,
         text: initial_text.to_string(),
     };
@@ -4182,7 +4403,7 @@ fn compile_layer_scripts(
             src,
             sp,
             user_props,
-            &ScriptValue::Bool(true),
+            &ScriptValue::Bool(initial_visible),
             &layer_info,
         ) {
             Ok((handle, init_val)) => {
