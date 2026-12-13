@@ -16,8 +16,10 @@ use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, IsZoomed, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+    IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
@@ -258,6 +260,17 @@ fn is_shell_or_desktop_class(cls: &str) -> bool {
             | "EdgeUiInputTopWndClass"
             | "MultitaskingViewFrame"
             | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "Xaml_WindowedPopupClass"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "ForegroundStaging"
+            | "SysDragImage"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "ApplicationManager_DesktopShellWindow"
+            | "Windows.UI.Input.InputSite.WindowClass"
+            | "TaskListThumbnailWnd"
+            | "NativeHWNDHost"
+            | "Ghost"
     )
 }
 
@@ -322,14 +335,32 @@ fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
             return BOOL(1);
         }
 
-        // SAFETY: Read-only Win32 maximized state query on valid top-level `hwnd`.
-        let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-        // SAFETY: Read-only Win32 extended window style query on valid top-level `hwnd`.
-        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        // SAFETY: Read-only style & owner queries on valid top-level `hwnd`.
+        let (style, ex_style, has_owner) = unsafe {
+            let s = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            (s, ex, !owner.0.is_null())
+        };
+        // Ignore disabled windows, owned popups/drag ghosts, and tool/no-activate/click-through overlays
+        // (even if Windows reports `IsZoomed` on a full-monitor Snap/overlay host).
         let is_overlay_tool =
             (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0;
-        if !zoomed && is_overlay_tool {
+        if (style & WS_DISABLED.0) != 0 || has_owner || is_overlay_tool {
             return BOOL(1);
+        }
+        // Ignore invisible/nearly-transparent layered overlays (e.g., Windows 11 Snap Assist / drag host).
+        if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            // SAFETY: Valid writable out-pointers for `GetLayeredWindowAttributes`.
+            if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+                .is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha < 16
+            {
+                return BOOL(1);
+            }
         }
 
         let Some(rect) = query_window_dwm_bounds(hwnd) else {
@@ -345,20 +376,27 @@ fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
             return BOOL(1);
         }
 
-        let covers_work_area = if zoomed {
-            true
-        } else {
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
+        // Verify the window actually covers the monitor's work area (with a 6px border tolerance)
+        // even when `IsZoomed` is true — prevents false pauses while dragging/snapping or on
+        // partially restored windows.
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `mi.cbSize` is initialized to `size_of::<MONITORINFO>()`.
+        let covers_work_area = if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            let work = PixelRect::from(mi.rcWork);
+            let zoomed = unsafe {
+                // SAFETY: Read-only Win32 maximized state query on valid top-level `hwnd`.
+                IsZoomed(hwnd).as_bool()
             };
-            // SAFETY: `mi.cbSize` is initialized to `size_of::<MONITORINFO>()`.
-            if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-                let work = PixelRect::from(mi.rcWork);
-                work.is_covered_by(rect, 4)
+            if zoomed {
+                work.is_covered_by(rect, 12)
             } else {
-                false
+                work.is_covered_by(rect, 4)
             }
+        } else {
+            false
         };
 
         if covers_work_area {

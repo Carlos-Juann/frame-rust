@@ -235,6 +235,14 @@ impl DesktopHost {
         self.last_cursor.as_ref()
     }
 
+    /// Samples the live cursor position directly via `GetCursorPos` once per frame
+    /// without waking the host thread on high-frequency `WM_INPUT` mouse interrupts.
+    pub fn sample_cursor_now(&mut self) -> Option<&CursorSnapshot> {
+        let monitors: Vec<MonitorInfo> = self.windows.iter().map(|w| w.monitor().clone()).collect();
+        self.last_cursor = sample_cursor_snapshot(&monitors);
+        self.last_cursor.as_ref()
+    }
+
     /// Sleeps efficiently in the OS kernel until either a Win32 message arrives
     /// or `timeout_ms` elapses (zero busy-spinning when paused or pacing frames).
     pub fn wait_for_events(&self, timeout_ms: u32) {

@@ -300,10 +300,13 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
     };
 
+    // Use lightweight per-frame `GetCursorPos` sampling instead of 1000 Hz `WM_INPUT`
+    // interrupts so moving the mouse or dragging windows never wakes the host thread early
+    // or causes uncapped FPS / GPU spikes.
     let host_cfg = DesktopHostConfig {
         composition_hint: SurfaceCompositionHint::DirectCompositionChild,
         pause_policy,
-        enable_raw_mouse_input: true,
+        enable_raw_mouse_input: false,
         synthetic_host: synthetic,
     };
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
@@ -363,43 +366,71 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut paused_ticks = 0u64;
     let mut next_frame = Instant::now();
 
-    while !stop_flag.load(Ordering::Acquire) {
+    'run_loop: while !stop_flag.load(Ordering::Acquire) {
         if let Some(limit) = max_seconds
             && start.elapsed() >= Duration::from_secs(limit)
         {
             break;
         }
 
-        let frame_start = Instant::now();
-        next_frame = (next_frame + frame_interval).max(frame_start);
-        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
-        if check_pause {
-            last_pause_check = frame_start;
-        }
+        // Wait cleanly until `next_frame` arrives, draining Win32 messages WITHOUT
+        // rendering early on spurious window/input messages (strictly enforces `--fps`).
+        let events = loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break 'run_loop;
+            }
+            if let Some(limit) = max_seconds
+                && start.elapsed() >= Duration::from_secs(limit)
+            {
+                break 'run_loop;
+            }
 
-        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
-        if events.quit_requested {
-            break;
-        }
-        if !events.topology_diff.is_empty() || events.explorer_reattached {
-            bundle.sync_with_host(&host)?;
-        }
-        if bundle.gpu.is_device_lost() {
-            println!("GPU device lost detected; recreating scene GPU context...");
-            drop(bundle);
-            bundle = SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
-        }
-        if events.all_monitors_paused() {
-            paused_ticks += 1;
-            host.wait_for_events(250);
-            continue;
-        }
+            let now = Instant::now();
+            let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+            if check_pause {
+                last_pause_check = now;
+            }
+
+            let ev = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+            if ev.quit_requested {
+                break 'run_loop;
+            }
+            if !ev.topology_diff.is_empty() || ev.explorer_reattached {
+                bundle.sync_with_host(&host)?;
+            }
+            if bundle.gpu.is_device_lost() {
+                println!("GPU device lost detected; recreating scene GPU context...");
+                drop(bundle);
+                bundle =
+                    SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
+            }
+            if ev.all_monitors_paused() {
+                paused_ticks += 1;
+                host.wait_for_events(250);
+                next_frame = Instant::now();
+                continue;
+            }
+
+            if now >= next_frame {
+                break ev;
+            }
+            let wait_ms = (next_frame - now).as_millis().min(250) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            } else {
+                std::thread::yield_now();
+            }
+        };
+
+        // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
+        let now = Instant::now();
+        next_frame = (next_frame + frame_interval).max(now);
 
         let elapsed = start.elapsed().as_secs_f32();
         if let Some(ref audio) = audio_capture {
             bundle.renderer.set_audio_spectrum(audio.snapshot());
         }
-        let cursor = host.last_cursor().cloned();
+        let cursor = host.sample_cursor_now().cloned();
         let mut any_rendered = false;
 
         for win in host.windows() {
@@ -423,17 +454,6 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
         if any_rendered {
             rendered_frames += 1;
-        }
-
-        if let Some(remaining) = next_frame.checked_duration_since(Instant::now()) {
-            // Leave a tiny cushion for Windows' timer resolution so target FPS does not sag.
-            let wait_ms = remaining
-                .as_millis()
-                .saturating_sub(2)
-                .min(u128::from(u32::MAX)) as u32;
-            if wait_ms > 0 {
-                host.wait_for_events(wait_ms);
-            }
         }
     }
 
