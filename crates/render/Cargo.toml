@@ -9,9 +9,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+fontdue = "0.9.5"
 frame-audio = { version = "0.1.0", path = "../audio" }
 frame-pkg = { version = "0.1.0", path = "../pkg" }
 frame-scene = { version = "0.1.0", path = "../scene" }
+frame-script = { version = "0.1.0", path = "../script" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 naga = { version = "31.0.1", features = ["glsl-in", "wgsl-out"] }
 pollster = "1.0.3"

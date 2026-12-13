@@ -85,6 +85,7 @@ impl BlendCurve {
 
 #[derive(Debug, Clone)]
 struct PuppetAnimLayer {
+    source_index: usize,
     animation_id: u32,
     additive: bool,
     rate: f32,
@@ -137,7 +138,7 @@ impl PuppetRig {
         }
 
         let mut layers = Vec::new();
-        for entry in anim_layers_json {
+        for (source_index, entry) in anim_layers_json.iter().enumerate() {
             let Some(obj) = entry.as_object() else {
                 continue;
             };
@@ -168,6 +169,7 @@ impl PuppetRig {
                 .map(|v| parse_blend_curve(v, user_props))
                 .unwrap_or(BlendCurve::Constant(1.0));
             layers.push(PuppetAnimLayer {
+                source_index,
                 animation_id: anim_id,
                 additive,
                 rate,
@@ -190,21 +192,43 @@ impl PuppetRig {
         self.parents.len()
     }
 
+    /// Original `animationlayers` JSON index for each active animation layer in this rig.
+    #[must_use]
+    pub fn layer_source_indices(&self) -> Vec<usize> {
+        self.layers.iter().map(|l| l.source_index).collect()
+    }
+
     /// Evaluates all bone skinning matrices at `time_sec` and returns them packed as
     /// GLSL `std140` `mat4x3[BONECOUNT]` (`64 * bone_count` bytes).
     #[must_use]
     pub fn evaluate_bones_std140(&self, time_sec: f32) -> Vec<u8> {
+        self.evaluate_bones_std140_with_overrides(time_sec, &[])
+    }
+
+    /// Evaluates all bone skinning matrices at `time_sec`, applying optional per-layer
+    /// SceneScript blend overrides (`blend_overrides[layer_idx]`).
+    #[must_use]
+    pub fn evaluate_bones_std140_with_overrides(
+        &self,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) -> Vec<u8> {
         let bone_count = self.parents.len();
         let mut cur_trs = self.default_local_trs.clone();
 
-        for layer in &self.layers {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             let Some(clip) = self.animations.get(&layer.animation_id) else {
                 continue;
             };
             if clip.bone_tracks.is_empty() {
                 continue;
             }
-            let weight = layer.blend.eval(time_sec).clamp(0.0, 1.0);
+            let raw_weight = blend_overrides
+                .get(layer_idx)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| layer.blend.eval(time_sec));
+            let weight = raw_weight.clamp(0.0, 1.0);
             if weight <= 1e-5 {
                 continue;
             }

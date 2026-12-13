@@ -108,6 +108,18 @@ impl DynamicValue {
         matches!(self, Self::Bound(b) if b.script.is_some())
     }
 
+    /// Returns the inline SceneScript source and optional `scriptproperties` overrides, if present.
+    #[must_use]
+    pub fn script_binding(&self) -> Option<(&str, Option<&Value>)> {
+        match self {
+            Self::Bound(b) => b
+                .script
+                .as_deref()
+                .map(|src| (src, b.scriptproperties.as_ref())),
+            Self::Literal(_) => None,
+        }
+    }
+
     /// Returns the bound user property name if present.
     #[must_use]
     pub fn user_binding(&self) -> Option<&str> {
@@ -475,12 +487,48 @@ pub struct SceneObject {
     /// Light intensity.
     #[serde(default)]
     pub intensity: Option<DynamicValue>,
-    /// Text font & pointsize.
+    /// Text font path (e.g. `"fonts/8bitOperatorPlus8-Regular.ttf"`).
     #[serde(default)]
     pub font: Option<String>,
     /// Text point size.
     #[serde(default)]
     pub pointsize: Option<DynamicValue>,
+    /// Horizontal text alignment (`"left"`, `"center"`, `"right"`).
+    #[serde(default)]
+    pub horizontalalign: Option<String>,
+    /// Vertical text alignment (`"top"`, `"center"`, `"bottom"`).
+    #[serde(default)]
+    pub verticalalign: Option<String>,
+    /// Text canvas padding in pixels.
+    #[serde(default)]
+    pub padding: Option<f32>,
+    /// Whether the text layer fills an opaque background rectangle.
+    #[serde(default)]
+    pub opaquebackground: Option<bool>,
+    /// Text background RGB color.
+    #[serde(default)]
+    pub backgroundcolor: Option<DynamicValue>,
+    /// Text background brightness multiplier.
+    #[serde(default)]
+    pub backgroundbrightness: Option<DynamicValue>,
+    /// Text/layer anchor mode.
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// Text word-wrap width limit toggle.
+    #[serde(default)]
+    pub limitwidth: Option<bool>,
+    /// Text maximum width in pixels when `limitwidth` is enabled.
+    #[serde(default)]
+    pub maxwidth: Option<f32>,
+    /// Text row count limit toggle.
+    #[serde(default)]
+    pub limitrows: Option<bool>,
+    /// Maximum rendered rows when `limitrows` is enabled.
+    #[serde(default)]
+    pub maxrows: Option<u32>,
+    /// Whether truncated rows append an ellipsis.
+    #[serde(default)]
+    pub limituseellipsis: Option<bool>,
     /// Any unmodeled object fields (never silently discarded!).
     #[serde(flatten)]
     pub unknown_fields: BTreeMap<String, Value>,

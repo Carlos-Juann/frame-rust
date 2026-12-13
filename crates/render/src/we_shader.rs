@@ -285,8 +285,9 @@ where
     // Extract exact std140 offsets and total uniform buffer span directly from naga IR.
     let uniform_buffer_size = reflect_ubo_layout(&module, &mut uniforms);
 
-    let wgsl = wgsl::write_string(&module, &info, wgsl::WriterFlags::empty())
+    let raw_wgsl = wgsl::write_string(&module, &info, wgsl::WriterFlags::empty())
         .map_err(|e| ShaderTranslateError::WgslEmit(e.to_string()))?;
+    let wgsl = patch_wgsl_uniform_scalar_arrays(&raw_wgsl, &uniforms);
 
     Ok(TranslatedShader {
         glsl_450,
@@ -1459,6 +1460,97 @@ fn rewrite_bool_arith_in_line(code: &str) -> String {
     out
 }
 
+/// Rewrites scalar/vec2 uniform arrays inside `_WeUniforms` from `array<f32, N>`
+/// (illegal in WGSL `var<uniform>` due to the 16-byte uniform array stride rule)
+/// into `array<vec4<f32>, N>` (exact same `std140` 16-byte element stride!) and
+/// appends `.x` (or `.xy`) to indexed reads of those members.
+fn patch_wgsl_uniform_scalar_arrays(wgsl: &str, uniforms: &[ReflectedUniform]) -> String {
+    let mut scalar_arrays: Vec<(&str, &str, &str)> = Vec::new(); // (name, wgsl_elem_type, swizzle)
+    for u in uniforms {
+        if u.array_suffix.is_none() {
+            continue;
+        }
+        let info = match u.glsl_type.as_str() {
+            "float" => Some(("f32", "vec4<f32>", ".x")),
+            "int" => Some(("i32", "vec4<i32>", ".x")),
+            "uint" => Some(("u32", "vec4<u32>", ".x")),
+            "vec2" => Some(("vec2<f32>", "vec4<f32>", ".xy")),
+            _ => None,
+        };
+        if let Some((from_ty, _to_ty, swizzle)) = info {
+            scalar_arrays.push((u.name.as_str(), from_ty, swizzle));
+        }
+    }
+    if scalar_arrays.is_empty() {
+        return wgsl.to_string();
+    }
+
+    // Detect the WGSL uniform variable name (`var<uniform> <var>: _WeUniforms;`).
+    let mut uniform_var = String::from("global");
+    for line in wgsl.lines() {
+        if let Some(after) = line.split("var<uniform>").nth(1)
+            && let Some(colon) = after.find(':')
+        {
+            let rest = after[colon + 1..].trim();
+            if rest.starts_with("_WeUniforms") {
+                uniform_var = after[..colon].trim().to_string();
+                break;
+            }
+        }
+    }
+
+    let mut out = wgsl.to_string();
+    for (name, from_ty, swizzle) in scalar_arrays {
+        let to_ty = match from_ty {
+            "i32" => "vec4<i32>",
+            "u32" => "vec4<u32>",
+            _ => "vec4<f32>",
+        };
+        // 1. Patch member declaration in `struct _WeUniforms`:
+        //    `name: array<f32, 64>` -> `name: array<vec4<f32>, 64>`
+        let decl_needle = format!("{name}: array<{from_ty},");
+        let decl_repl = format!("{name}: array<{to_ty},");
+        out = out.replace(&decl_needle, &decl_repl);
+
+        // 2. Patch indexed reads: `<uniform_var>.<name>[...]` -> `<uniform_var>.<name>[...].x`
+        let access_needle = format!("{uniform_var}.{name}[");
+        let mut patched = String::with_capacity(out.len() + 64);
+        let bytes = out.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if out[i..].starts_with(&access_needle) {
+                let bracket_start = i + access_needle.len() - 1;
+                let mut depth = 0usize;
+                let mut j = bracket_start;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b']' {
+                    patched.push_str(&out[i..=j]);
+                    patched.push_str(swizzle);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            let ch = out[i..].chars().next().unwrap();
+            patched.push(ch);
+            i += ch.len_utf8();
+        }
+        out = patched;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,5 +1671,41 @@ void main() {
         )
         .expect("Workshop HLSL idioms translate cleanly to valid WGSL");
         assert!(fs.wgsl.contains("@fragment"));
+    }
+
+    #[test]
+    fn patches_uniform_scalar_arrays_to_vec4_for_wgsl_uniform_stride_compliance() {
+        let frag = r#"
+uniform sampler2D g_Texture0;
+uniform float g_AudioSpectrum64Left[64];
+uniform float g_AudioSpectrum64Right[64];
+varying vec2 v_TexCoord;
+
+void main() {
+    int idx = int(clamp(v_TexCoord.x * 63.0, 0.0, 63.0));
+    float amp = (g_AudioSpectrum64Left[idx] + g_AudioSpectrum64Right[idx]) * 0.5;
+    vec4 base = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(base.rgb + vec3(amp), 1.0);
+}
+"#;
+        let fs = translate_we_shader(
+            frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("audio spectrum shader translates cleanly");
+        assert!(
+            fs.wgsl
+                .contains("g_AudioSpectrum64Left: array<vec4<f32>, 64>"),
+            "expected vec4 uniform array in WGSL:\n{}",
+            fs.wgsl
+        );
+        assert!(
+            fs.wgsl.contains("].x"),
+            "expected .x swizzle on uniform array read in WGSL:\n{}",
+            fs.wgsl
+        );
     }
 }

@@ -107,6 +107,12 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     );
     println!("Particles  : loaded={}", r.particles_loaded);
     println!("Puppets    : loaded={}", r.puppets_loaded);
+    println!(
+        "Text/Script: texts={}, scripts={}, uses_audio={}",
+        r.texts_loaded,
+        r.scripts_loaded,
+        renderer.uses_audio()
+    );
     for skip in &r.effects_skipped {
         println!("  [effect-skip] {skip}");
     }
@@ -324,7 +330,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         bundle.gpu.supports_bc_compression()
     );
     println!(
-        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, texts={}, scripts={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
         rep.ortho_size.0,
         rep.ortho_size.1,
         rep.rendered_layers,
@@ -333,6 +339,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         rep.effect_passes_compiled,
         rep.particles_loaded,
         rep.puppets_loaded,
+        rep.texts_loaded,
+        rep.scripts_loaded,
         rep.bc_textures,
         rep.uncompressed_textures,
         rep.we_shaders_compiled

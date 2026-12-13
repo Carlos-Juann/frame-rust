@@ -1,0 +1,687 @@
+//! Clean-room Wallpaper Engine `Text` layer rasterizer and GPU quad renderer.
+//!
+//! Rasterizes UTF-8 text using pure-Rust `fontdue` into a pre-allocated `Rgba8Unorm` GPU
+//! texture and only re-rasterizes/uploads when the evaluated text string actually changes
+//! (zero idle CPU/GPU cost for clocks and static labels). Dynamic `color`, `brightness`,
+//! `alpha`, `origin`, `scale`, and `angles` updates are applied purely via the 80-byte
+//! uniform buffer with zero texture re-uploads.
+
+use std::cell::RefCell;
+use std::path::Path;
+
+use fontdue::layout::{
+    CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
+};
+use fontdue::{Font, FontSettings};
+use frame_scene::{SceneObject, parse_vec2_str};
+use serde_json::Value;
+use wgpu::util::DeviceExt;
+
+use crate::assets::SceneAssetSource;
+use crate::context::GpuContext;
+
+const TEXT_QUAD_WGSL: &str = r#"
+struct TextUniforms {
+    mvp: mat4x4<f32>,
+    tint_alpha: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: TextUniforms;
+@group(0) @binding(1)
+var t_text: texture_2d<f32>;
+@group(0) @binding(2)
+var s_text: sampler;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip_pos = u.mvp * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let sample_rgba = textureSample(t_text, s_text, in.uv);
+    let out_rgb = sample_rgba.rgb * u.tint_alpha.rgb;
+    let out_a = sample_rgba.a * u.tint_alpha.a;
+    return vec4<f32>(out_rgb, out_a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct TextVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+impl TextVertex {
+    fn as_bytes(verts: &[Self]) -> &[u8] {
+        // SAFETY: `TextVertex` is `#[repr(C)]` containing strictly `[f32; N]` fields
+        // with no uninitialized padding bytes.
+        unsafe {
+            std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), std::mem::size_of_val(verts))
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct TextUniforms {
+    mvp: [f32; 16],
+    tint_alpha: [f32; 4],
+}
+
+impl TextUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `TextUniforms` is `#[repr(C)]` containing strictly `[f32; N]` fields
+        // with no uninitialized padding bytes.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
+/// Horizontal alignment mode for a Wallpaper Engine `Text` layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlignH {
+    /// Left-aligned text.
+    Left,
+    /// Horizontally centered text.
+    Center,
+    /// Right-aligned text.
+    Right,
+}
+
+/// Vertical alignment mode for a Wallpaper Engine `Text` layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlignV {
+    /// Top-aligned text.
+    Top,
+    /// Vertically centered text.
+    Center,
+    /// Bottom-aligned text.
+    Bottom,
+}
+
+/// Configuration extracted from a `scene.json` `Text` object.
+#[derive(Debug, Clone)]
+pub struct TextLayerConfig {
+    /// Initial UTF-8 text string.
+    pub initial_text: String,
+    /// Logical text box width and height in scene pixels.
+    pub box_size: [f32; 2],
+    /// Optional texture bleed padding around `box_size`.
+    pub padding: f32,
+    /// Font size in typographic points (converted to px via `pt * 96/72`).
+    pub point_size: f32,
+    /// Horizontal alignment.
+    pub align_h: TextAlignH,
+    /// Vertical alignment.
+    pub align_v: TextAlignV,
+    /// Whether to fill the background rectangle with `bg_color`.
+    pub opaque_background: bool,
+    /// Background RGB color (`0..1`).
+    pub bg_color: [f32; 3],
+    /// Optional row clamp (`limitrows` + `maxrows`).
+    pub max_rows: Option<usize>,
+}
+
+/// Pre-allocated GPU text rasterizer and quad draw pipeline for one `Text` scene object.
+pub struct TextQuadRenderer {
+    font: Font,
+    config: TextLayerConfig,
+    tex_width: u32,
+    tex_height: u32,
+    texture: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+    last_text: RefCell<Option<String>>,
+    pixel_scratch: RefCell<Vec<u8>>,
+}
+
+impl TextQuadRenderer {
+    /// Resolves the requested font from `.pkg` / scene dir / WE assets / Windows system fonts
+    /// and prepares a pre-allocated `wgpu` text texture and render pipeline.
+    pub fn new(
+        gpu: &GpuContext,
+        target_format: wgpu::TextureFormat,
+        assets: &SceneAssetSource,
+        obj: &SceneObject,
+        initial_text: String,
+        user_props: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<Self, String> {
+        let font_bytes = load_font_bytes(assets, obj.font.as_deref())?;
+        let font = Font::from_bytes(font_bytes, FontSettings::default())
+            .map_err(|e| format!("fontdue parse failed: {e}"))?;
+
+        let box_size = obj
+            .size
+            .as_deref()
+            .and_then(parse_vec2_str)
+            .unwrap_or([256.0, 64.0]);
+        let padding = obj.padding.unwrap_or(0.0).clamp(0.0, 256.0);
+        let point_size = obj
+            .pointsize
+            .as_ref()
+            .and_then(|d| d.resolve_value(user_props))
+            .and_then(|v| {
+                v.as_f64()
+                    .map(|f| f as f32)
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f32>().ok()))
+            })
+            .unwrap_or(24.0)
+            .clamp(4.0, 512.0);
+
+        let align_h = match obj
+            .horizontalalign
+            .as_deref()
+            .unwrap_or("center")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "left" => TextAlignH::Left,
+            "right" => TextAlignH::Right,
+            _ => TextAlignH::Center,
+        };
+        let align_v = match obj
+            .verticalalign
+            .as_deref()
+            .unwrap_or("center")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "top" => TextAlignV::Top,
+            "bottom" => TextAlignV::Bottom,
+            _ => TextAlignV::Center,
+        };
+        let opaque_background = obj.opaquebackground.unwrap_or(false);
+        let bg_color = obj
+            .backgroundcolor
+            .as_ref()
+            .and_then(|d| d.resolve_value(user_props))
+            .and_then(|v| v.as_str().and_then(frame_scene::parse_vec3_str))
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let bg_bright = obj
+            .backgroundbrightness
+            .as_ref()
+            .and_then(|d| d.resolve_value(user_props))
+            .and_then(|v| v.as_f64().map(|f| f as f32))
+            .unwrap_or(1.0);
+        let max_rows = if obj.limitrows == Some(true) {
+            obj.maxrows.map(|r| r.max(1) as usize)
+        } else {
+            None
+        };
+
+        let config = TextLayerConfig {
+            initial_text,
+            box_size: [box_size[0].max(8.0), box_size[1].max(8.0)],
+            padding,
+            point_size,
+            align_h,
+            align_v,
+            opaque_background,
+            bg_color: [
+                (bg_color[0] * bg_bright).clamp(0.0, 1.0),
+                (bg_color[1] * bg_bright).clamp(0.0, 1.0),
+                (bg_color[2] * bg_bright).clamp(0.0, 1.0),
+            ],
+            max_rows,
+        };
+
+        // Allocate texture matching `box_size` (clamped to [16, 2048]) so layout coordinates match
+        // WE's authored `size` quad 1:1 in scene pixels.
+        let tex_width = (config.box_size[0].ceil() as u32).clamp(16, 2048);
+        let tex_height = (config.box_size[1].ceil() as u32).clamp(16, 2048);
+
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(&format!("text-tex-{}", obj.name)),
+            size: wgpu::Extent3d {
+                width: tex_width,
+                height: tex_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = gpu.device().create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("text-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let init_uniforms = TextUniforms {
+            mvp: [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+            ],
+            tint_alpha: [1.0, 1.0, 1.0, 1.0],
+        };
+        let uniform_buffer = gpu
+            .device()
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("text-ubo-{}", obj.name)),
+                contents: init_uniforms.as_bytes(),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        // Centered quad in local pixel coordinates matching `box_size`.
+        let hw = config.box_size[0] * 0.5;
+        let hh = config.box_size[1] * 0.5;
+        let verts = [
+            TextVertex {
+                pos: [-hw, -hh, 0.0],
+                uv: [0.0, 1.0],
+            },
+            TextVertex {
+                pos: [hw, -hh, 0.0],
+                uv: [1.0, 1.0],
+            },
+            TextVertex {
+                pos: [hw, hh, 0.0],
+                uv: [1.0, 0.0],
+            },
+            TextVertex {
+                pos: [-hw, -hh, 0.0],
+                uv: [0.0, 1.0],
+            },
+            TextVertex {
+                pos: [hw, hh, 0.0],
+                uv: [1.0, 0.0],
+            },
+            TextVertex {
+                pos: [-hw, hh, 0.0],
+                uv: [0.0, 0.0],
+            },
+        ];
+        let vertex_buffer = gpu
+            .device()
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("text-vb-{}", obj.name)),
+                contents: TextVertex::as_bytes(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
+        let bgl = gpu
+            .device()
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("text-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("text-bg-{}", obj.name)),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let shader = gpu
+            .device()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("text-quad-shader"),
+                source: wgpu::ShaderSource::Wgsl(TEXT_QUAD_WGSL.into()),
+            });
+        let pipeline_layout =
+            gpu.device()
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("text-pipeline-layout"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+        let pipeline = gpu
+            .device()
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("text-pipeline-{}", obj.name)),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TextVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let scratch_len = (tex_width as usize) * (tex_height as usize) * 4;
+        let renderer = Self {
+            font,
+            config,
+            tex_width,
+            tex_height,
+            texture,
+            uniform_buffer,
+            vertex_buffer,
+            bind_group,
+            pipeline,
+            last_text: RefCell::new(None),
+            pixel_scratch: RefCell::new(vec![0u8; scratch_len]),
+        };
+
+        // Rasterize initial text once at load time.
+        let init_str = renderer.config.initial_text.clone();
+        renderer.sync_text_if_changed(gpu, &init_str);
+        Ok(renderer)
+    }
+
+    /// Returns the initial text string from `scene.json`.
+    #[must_use]
+    pub fn initial_text(&self) -> &str {
+        &self.config.initial_text
+    }
+
+    /// Re-rasterizes glyphs and uploads the GPU texture ONLY when `text` differs from the
+    /// previously uploaded string. Returns `true` if there is visible content to draw.
+    pub fn sync_text_if_changed(&self, gpu: &GpuContext, text: &str) -> bool {
+        let is_empty = text.is_empty() && !self.config.opaque_background;
+        let changed = self.last_text.borrow().as_deref() != Some(text);
+        if !changed {
+            return !is_empty;
+        }
+
+        let mut buf = self.pixel_scratch.borrow_mut();
+        rasterize_text_rgba(
+            &self.font,
+            &self.config,
+            text,
+            self.tex_width,
+            self.tex_height,
+            &mut buf,
+        );
+
+        gpu.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &buf,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.tex_width * 4),
+                rows_per_image: Some(self.tex_height),
+            },
+            wgpu::Extent3d {
+                width: self.tex_width,
+                height: self.tex_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        *self.last_text.borrow_mut() = Some(text.to_string());
+        !is_empty
+    }
+
+    /// Updates uniforms (`mvp`, `tint * brightness`, `alpha`) and records one draw call into `pass`.
+    pub fn draw<'a>(
+        &'a self,
+        gpu: &GpuContext,
+        pass: &mut wgpu::RenderPass<'a>,
+        mvp: [f32; 16],
+        color_rgb: [f32; 3],
+        brightness: f32,
+        alpha: f32,
+    ) {
+        let uniforms = TextUniforms {
+            mvp,
+            tint_alpha: [
+                color_rgb[0] * brightness,
+                color_rgb[1] * brightness,
+                color_rgb[2] * brightness,
+                alpha.clamp(0.0, 1.0),
+            ],
+        };
+        gpu.queue()
+            .write_buffer(&self.uniform_buffer, 0, uniforms.as_bytes());
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.draw(0..6, 0..1);
+    }
+}
+
+/// Rasterizes UTF-8 `text` into a pre-sized `Rgba8Unorm` buffer (`width * height * 4`).
+pub fn rasterize_text_rgba(
+    font: &Font,
+    cfg: &TextLayerConfig,
+    text: &str,
+    width: u32,
+    height: u32,
+    out_rgba: &mut [u8],
+) {
+    let w = width as usize;
+    let h = height as usize;
+    debug_assert_eq!(out_rgba.len(), w * h * 4);
+
+    if cfg.opaque_background {
+        let r = (cfg.bg_color[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+        let g = (cfg.bg_color[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+        let b = (cfg.bg_color[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        for px in out_rgba.as_chunks_mut::<4>().0 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = 255;
+        }
+    } else {
+        out_rgba.fill(0);
+    }
+
+    if text.is_empty() {
+        return;
+    }
+
+    // Typographic points -> pixels at 96 DPI (WE's standard pointsize scaling).
+    let px_size = (cfg.point_size * (96.0 / 72.0)).clamp(6.0, 512.0);
+    let pad = cfg
+        .padding
+        .min((width as f32 * 0.25).max(0.0))
+        .min((height as f32 * 0.25).max(0.0));
+    let inner_w = (width as f32 - pad * 2.0).max(8.0);
+    let inner_h = (height as f32 - pad * 2.0).max(8.0);
+
+    let horizontal_align = match cfg.align_h {
+        TextAlignH::Left => HorizontalAlign::Left,
+        TextAlignH::Center => HorizontalAlign::Center,
+        TextAlignH::Right => HorizontalAlign::Right,
+    };
+    let vertical_align = match cfg.align_v {
+        TextAlignV::Top => VerticalAlign::Top,
+        TextAlignV::Center => VerticalAlign::Middle,
+        TextAlignV::Bottom => VerticalAlign::Bottom,
+    };
+
+    let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
+    layout.reset(&LayoutSettings {
+        x: pad,
+        y: pad,
+        max_width: Some(inner_w),
+        max_height: Some(inner_h),
+        horizontal_align,
+        vertical_align,
+        line_height: 1.0,
+        wrap_style: WrapStyle::Word,
+        wrap_hard_breaks: true,
+    });
+
+    let fonts = [font];
+    // Respect `max_rows` by truncating explicit newlines when set.
+    let display_text: std::borrow::Cow<'_, str> = if let Some(max_r) = cfg.max_rows {
+        let limited: Vec<&str> = text.lines().take(max_r).collect();
+        std::borrow::Cow::Owned(limited.join("\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    layout.append(&fonts, &TextStyle::new(&display_text, px_size, 0));
+
+    for glyph in layout.glyphs() {
+        if glyph.width == 0 || glyph.height == 0 {
+            continue;
+        }
+        let (metrics, bitmap) = font.rasterize_indexed(glyph.key.glyph_index, glyph.key.px);
+        let gx = glyph.x.round() as i32;
+        let gy = glyph.y.round() as i32;
+
+        for row in 0..metrics.height {
+            let py = gy + row as i32;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            for col in 0..metrics.width {
+                let px = gx + col as i32;
+                if px < 0 || px >= w as i32 {
+                    continue;
+                }
+                let cov = bitmap[row * metrics.width + col];
+                if cov == 0 {
+                    continue;
+                }
+                let dst_idx = (py as usize * w + px as usize) * 4;
+                if cfg.opaque_background {
+                    let a = f32::from(cov) / 255.0;
+                    let inv = 1.0 - a;
+                    out_rgba[dst_idx] = (255.0 * a + f32::from(out_rgba[dst_idx]) * inv) as u8;
+                    out_rgba[dst_idx + 1] =
+                        (255.0 * a + f32::from(out_rgba[dst_idx + 1]) * inv) as u8;
+                    out_rgba[dst_idx + 2] =
+                        (255.0 * a + f32::from(out_rgba[dst_idx + 2]) * inv) as u8;
+                    out_rgba[dst_idx + 3] = 255;
+                } else {
+                    out_rgba[dst_idx] = 255;
+                    out_rgba[dst_idx + 1] = 255;
+                    out_rgba[dst_idx + 2] = 255;
+                    out_rgba[dst_idx + 3] = out_rgba[dst_idx + 3].max(cov);
+                }
+            }
+        }
+    }
+}
+
+fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result<Vec<u8>, String> {
+    if let Some(rel) = font_path {
+        if let Some(bytes) = assets.read_bytes(rel) {
+            return Ok(bytes);
+        }
+        if let Some(file_name) = Path::new(rel).file_name() {
+            let win_candidate = Path::new(r"C:\Windows\Fonts").join(file_name);
+            if let Ok(bytes) = std::fs::read(&win_candidate) {
+                return Ok(bytes);
+            }
+        }
+    }
+    for fallback in [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(fallback) {
+            return Ok(bytes);
+        }
+    }
+    Err(format!(
+        "could not locate requested font `{}` or Windows system fallback font",
+        font_path.unwrap_or("<default>")
+    ))
+}

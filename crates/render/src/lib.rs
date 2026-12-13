@@ -9,6 +9,7 @@ pub mod error;
 pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;
+pub mod text;
 pub mod texture;
 pub mod we_shader;
 
@@ -22,6 +23,7 @@ pub use context::{
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
 pub use particles::ParticleLayer;
 pub use scene_renderer::{SceneLoadReport, SceneMonitorSurface, SceneRenderer};
+pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;
 pub use we_shader::{
     ReflectedSampler, ReflectedUniform, SamplerAnnotation, ShaderTranslateError, TranslatedShader,
