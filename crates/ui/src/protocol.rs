@@ -19,8 +19,11 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 
-/// Embedded `frame-rust` application logo PNG (used in the UI header, taskbar, and system tray).
+/// Embedded `frame-rust` application logo PNG (used in the UI header and taskbar).
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
+/// Embedded cropped bold copper-`F` icon PNG for the 16x16 Windows system tray notification area.
+pub const TRAY_LOGO_PNG: &[u8] = include_bytes!("../assets/tray.png");
 
 /// Thread-safe allow-list mapping wallpaper preview IDs to validated on-disk image paths.
 ///

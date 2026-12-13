@@ -1,13 +1,25 @@
-//! Native Windows system tray icon (`Shell_NotifyIconW`) with RAII cleanup and
-//! zero-dependency Win32 popup context menu (`Pause/Resume`, `Mute/Unmute`, `Reload`, `Exit`).
+//! Native Windows system tray icon (`Shell_NotifyIconW`) with RAII cleanup,
+//! left-click and right-click activation, and a matte-dark custom owner-drawn
+//! Win32 popup menu (`Open frame-rust`, `Pause/Resume`, `Mute/Unmute`, `Reload`, `Exit`).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
+    DEFAULT_CHARSET, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse,
+    FillRect, GetStockObject, HBRUSH, HFONT, HGDIOBJ, HPEN, MONITOR_DEFAULTTONEAREST,
+    MonitorFromPoint, NULL_PEN, OUT_TT_PRECIS, PS_SOLID, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODA_DRAWENTIRE, ODS_SELECTED,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -15,11 +27,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MENUINFO, MF_DISABLED,
+    MF_ENABLED, MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PM_REMOVE,
+    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetMenuInfo,
+    SetWindowLongPtrW, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DRAWITEM,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -34,6 +47,18 @@ const CMD_TOGGLE_PAUSE: usize = 1001;
 const CMD_TOGGLE_MUTE: usize = 1002;
 const CMD_RELOAD: usize = 1003;
 const CMD_EXIT: usize = 1004;
+
+// Matte-dark palette (Win32 COLORREF is 0x00BBGGRR).
+const COLOR_MENU_BG: COLORREF = COLORREF(0x001D_1815); // #15181d
+const COLOR_MENU_HOVER: COLORREF = COLORREF(0x0034_2A25); // #252a34
+const COLOR_MENU_HOVER_BORDER: COLORREF = COLORREF(0x0047_3A33); // #333a47
+const COLOR_MENU_DANGER_HOVER: COLORREF = COLORREF(0x0024_1F3A); // #3a1f24
+const COLOR_MENU_DANGER_BORDER: COLORREF = COLORREF(0x0037_2D5C); // #5c2d37
+const COLOR_MENU_DANGER_TEXT: COLORREF = COLORREF(0x0096_8AFF); // #ff8a96
+const COLOR_MENU_SEP: COLORREF = COLORREF(0x003A_2F2A); // #2a2f3a
+const COLOR_MENU_TEXT: COLORREF = COLORREF(0x00F6_F2EE); // #eef2f6
+const COLOR_MENU_TEXT_BRIGHT: COLORREF = COLORREF(0x00FF_FFFF); // #ffffff
+const COLOR_MENU_ACCENT: COLORREF = COLORREF(0x0047_7AE0); // #e07a47 (copper F accent)
 
 static NEXT_TRAY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -52,11 +77,36 @@ pub enum TrayCommand {
     Exit,
 }
 
+#[derive(Debug, Clone)]
+struct TrayMenuItem {
+    id: usize,
+    is_separator: bool,
+    is_primary: bool,
+    checked: bool,
+    danger: bool,
+    label: Vec<u16>,
+}
+
+struct ActiveMenuRenderState {
+    items: Vec<TrayMenuItem>,
+    dpi: u32,
+    font_regular: OwnedFont,
+    font_bold: OwnedFont,
+    brush_bg: OwnedBrush,
+    brush_hover: OwnedBrush,
+    brush_danger: OwnedBrush,
+    brush_sep: OwnedBrush,
+    brush_accent: OwnedBrush,
+    pen_hover: OwnedPen,
+    pen_danger: OwnedPen,
+}
+
 struct TraySharedState {
     has_ui: bool,
     paused: bool,
     muted: bool,
     queue: VecDeque<TrayCommand>,
+    active_menu: Option<ActiveMenuRenderState>,
 }
 
 /// RAII wrapper around a Win32 `HMENU` ensuring `DestroyMenu` runs on drop.
@@ -87,6 +137,88 @@ impl Drop for OwnedIcon {
     }
 }
 
+/// RAII wrapper around a GDI `HBRUSH`.
+struct OwnedBrush(HBRUSH);
+
+impl OwnedBrush {
+    fn solid(color: COLORREF) -> Self {
+        // SAFETY: `CreateSolidBrush` allocates an owned GDI solid brush handle.
+        Self(unsafe { CreateSolidBrush(color) })
+    }
+}
+
+impl Drop for OwnedBrush {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned GDI brush not selected into any active DC.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+/// RAII wrapper around a GDI `HPEN`.
+struct OwnedPen(HPEN);
+
+impl OwnedPen {
+    fn solid(width: i32, color: COLORREF) -> Self {
+        // SAFETY: `CreatePen` allocates an owned GDI pen handle.
+        Self(unsafe { CreatePen(PS_SOLID, width, color) })
+    }
+}
+
+impl Drop for OwnedPen {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned GDI pen not selected into any active DC.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+/// RAII wrapper around a GDI `HFONT`.
+struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    fn segoe_ui(px_height: i32, weight: i32) -> Self {
+        let face = encode_wide("Segoe UI");
+        // SAFETY: `CreateFontW` creates an owned GDI font handle from a NUL-terminated UTF-16 face name.
+        let hfont = unsafe {
+            CreateFontW(
+                -px_height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_TT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                PCWSTR::from_raw(face.as_ptr()),
+            )
+        };
+        Self(hfont)
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned GDI font not selected into any active DC.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
 /// Native Windows taskbar notification-area icon with automatic `NIM_DELETE` teardown.
 pub struct SystemTrayIcon {
     // Field order: remove tray icon before destroying HWND, custom icon, and unregistering class.
@@ -109,7 +241,7 @@ impl SystemTrayIcon {
         Self::new_internal(tooltip, true, None)
     }
 
-    /// Creates a UI-mode tray icon rendered from custom PNG bytes (`logo.png`) when provided.
+    /// Creates a UI-mode tray icon rendered from custom PNG bytes (`tray.png`) when provided.
     pub fn new_with_ui_and_icon(tooltip: &str, custom_icon_png: Option<&[u8]>) -> Result<Self> {
         Self::new_internal(tooltip, true, custom_icon_png)
     }
@@ -142,6 +274,7 @@ impl SystemTrayIcon {
             paused: false,
             muted: false,
             queue: VecDeque::new(),
+            active_menu: None,
         }));
 
         // SAFETY: Creating a message-only window (`HWND_MESSAGE`) using our registered class.
@@ -281,20 +414,140 @@ fn build_notify_icon_data(
     Ok(nid)
 }
 
+fn scale_px(px_at_96: i32, dpi: u32) -> i32 {
+    ((px_at_96 as i64 * dpi.max(96) as i64 + 48) / 96) as i32
+}
+
+fn dpi_at_point(pt: POINT) -> u32 {
+    // SAFETY: `MonitorFromPoint` and `GetDpiForMonitor` safely query effective DPI for `pt`.
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x >= 96
+        {
+            return dpi_x;
+        }
+    }
+    96
+}
+
+fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem> {
+    let mut items = Vec::with_capacity(7);
+    if has_ui {
+        items.push(TrayMenuItem {
+            id: CMD_OPEN_UI,
+            is_separator: false,
+            is_primary: true,
+            checked: false,
+            danger: false,
+            label: encode_wide("Open frame-rust"),
+        });
+        items.push(TrayMenuItem {
+            id: 0,
+            is_separator: true,
+            is_primary: false,
+            checked: false,
+            danger: false,
+            label: Vec::new(),
+        });
+    }
+    items.push(TrayMenuItem {
+        id: CMD_TOGGLE_PAUSE,
+        is_separator: false,
+        is_primary: false,
+        checked: paused,
+        danger: false,
+        label: encode_wide(if paused {
+            "Resume Wallpaper"
+        } else {
+            "Pause Wallpaper"
+        }),
+    });
+    items.push(TrayMenuItem {
+        id: CMD_TOGGLE_MUTE,
+        is_separator: false,
+        is_primary: false,
+        checked: muted,
+        danger: false,
+        label: encode_wide(if muted { "Unmute Audio" } else { "Mute Audio" }),
+    });
+    items.push(TrayMenuItem {
+        id: CMD_RELOAD,
+        is_separator: false,
+        is_primary: false,
+        checked: false,
+        danger: false,
+        label: encode_wide("Reload Wallpaper"),
+    });
+    items.push(TrayMenuItem {
+        id: 0,
+        is_separator: true,
+        is_primary: false,
+        checked: false,
+        danger: false,
+        label: Vec::new(),
+    });
+    items.push(TrayMenuItem {
+        id: CMD_EXIT,
+        is_separator: false,
+        is_primary: false,
+        checked: false,
+        danger: true,
+        label: encode_wide("Exit frame-rust"),
+    });
+    items
+}
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_TRAY_CALLBACK {
-        let event = (lparam.0 as u32) & 0xFFFF;
-        // SAFETY: `GWLP_USERDATA` points to `Box<RefCell<TraySharedState>>` while `SystemTrayIcon` is alive.
-        let ptr =
-            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<TraySharedState>;
-        if !ptr.is_null() {
-            // SAFETY: Pointer is non-null and cleared in `SystemTrayIcon::drop` before deallocation.
-            let state_cell = unsafe { &*ptr };
+    // SAFETY: `GWLP_USERDATA` points to `Box<RefCell<TraySharedState>>` while `SystemTrayIcon` is alive.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<TraySharedState>;
+    if !ptr.is_null() {
+        // SAFETY: Pointer is non-null and cleared in `SystemTrayIcon::drop` before deallocation.
+        let state_cell = unsafe { &*ptr };
+
+        if msg == WM_MEASUREITEM {
+            let mis_ptr = lparam.0 as *mut MEASUREITEMSTRUCT;
+            if !mis_ptr.is_null()
+                && let Ok(st) = state_cell.try_borrow()
+                && let Some(ref active) = st.active_menu
+            {
+                // SAFETY: `lparam` is a valid `MEASUREITEMSTRUCT` pointer supplied by Windows during `TrackPopupMenu`.
+                let mis = unsafe { &mut *mis_ptr };
+                if let Some(item) = active.items.get(mis.itemData) {
+                    mis.itemWidth = scale_px(214, active.dpi) as u32;
+                    mis.itemHeight = if item.is_separator {
+                        scale_px(9, active.dpi) as u32
+                    } else {
+                        scale_px(32, active.dpi) as u32
+                    };
+                    return LRESULT(1);
+                }
+            }
+        }
+
+        if msg == WM_DRAWITEM {
+            let dis_ptr = lparam.0 as *const DRAWITEMSTRUCT;
+            if !dis_ptr.is_null()
+                && let Ok(st) = state_cell.try_borrow()
+                && let Some(ref active) = st.active_menu
+            {
+                // SAFETY: `lparam` is a valid `DRAWITEMSTRUCT` pointer supplied by Windows during `TrackPopupMenu`.
+                let dis = unsafe { &*dis_ptr };
+                if dis.itemAction.0 != 0 || dis.itemAction == ODA_DRAWENTIRE {
+                    draw_dark_menu_item(dis, active);
+                    return LRESULT(1);
+                }
+            }
+        }
+
+        if msg == WM_TRAY_CALLBACK {
+            let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_LBUTTONDBLCLK {
                 let mut st = state_cell.borrow_mut();
                 let cmd = if st.has_ui {
@@ -305,12 +558,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 st.queue.push_back(cmd);
                 return LRESULT(0);
             }
-            if event == WM_RBUTTONUP {
-                let (has_ui, paused, muted) = {
-                    let st = state_cell.borrow();
-                    (st.has_ui, st.paused, st.muted)
-                };
-                if let Some(cmd) = show_tray_context_menu(hwnd, has_ui, paused, muted) {
+            // Both left-click and right-click open the matte-dark tray menu.
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                let cmd = show_dark_tray_menu(hwnd, state_cell);
+                if let Some(cmd) = cmd {
                     state_cell.borrow_mut().queue.push_back(cmd);
                 }
                 return LRESULT(0);
@@ -321,71 +572,196 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn show_tray_context_menu(
-    hwnd: HWND,
-    has_ui: bool,
-    paused: bool,
-    muted: bool,
-) -> Option<TrayCommand> {
+fn draw_dark_menu_item(dis: &DRAWITEMSTRUCT, active: &ActiveMenuRenderState) {
+    let Some(item) = active.items.get(dis.itemData) else {
+        return;
+    };
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let dpi = active.dpi;
+
+    // SAFETY: `hdc` is a valid GDI device context provided by Windows for `WM_DRAWITEM`;
+    // every brush, pen, and font handle in `active` outlives `TrackPopupMenu` and every
+    // `SelectObject` call restores the previous GDI object before returning.
+    unsafe {
+        FillRect(hdc, &rc, active.brush_bg.0);
+
+        if item.is_separator {
+            let mid_y = (rc.top + rc.bottom) / 2;
+            let sep_rc = RECT {
+                left: rc.left + scale_px(12, dpi),
+                top: mid_y,
+                right: rc.right - scale_px(12, dpi),
+                bottom: mid_y + 1,
+            };
+            FillRect(hdc, &sep_rc, active.brush_sep.0);
+            return;
+        }
+
+        let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        if selected {
+            let pad_x = scale_px(4, dpi);
+            let pad_y = scale_px(2, dpi);
+            let radius = scale_px(6, dpi);
+            let fill = if item.danger {
+                active.brush_danger.0
+            } else {
+                active.brush_hover.0
+            };
+            let pen = if item.danger {
+                active.pen_danger.0
+            } else {
+                active.pen_hover.0
+            };
+            let old_brush = SelectObject(hdc, HGDIOBJ(fill.0));
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = RoundRect(
+                hdc,
+                rc.left + pad_x,
+                rc.top + pad_y,
+                rc.right - pad_x,
+                rc.bottom - pad_y,
+                radius,
+                radius,
+            );
+            let _ = SelectObject(hdc, old_pen);
+            let _ = SelectObject(hdc, old_brush);
+        }
+
+        // Left status indicator: copper vertical bar for "Open frame-rust", copper dot for active toggles.
+        if item.is_primary {
+            let bar_x = rc.left + scale_px(11, dpi);
+            let bar_w = scale_px(3, dpi).max(2);
+            let bar_h = scale_px(14, dpi);
+            let bar_top = (rc.top + rc.bottom - bar_h) / 2;
+            let bar_rc = RECT {
+                left: bar_x,
+                top: bar_top,
+                right: bar_x + bar_w,
+                bottom: bar_top + bar_h,
+            };
+            FillRect(hdc, &bar_rc, active.brush_accent.0);
+        } else if item.checked {
+            let dot_d = scale_px(6, dpi).max(5);
+            let dot_x = rc.left + scale_px(11, dpi);
+            let dot_y = (rc.top + rc.bottom - dot_d) / 2;
+            let old_brush = SelectObject(hdc, HGDIOBJ(active.brush_accent.0.0));
+            let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+            let _ = Ellipse(hdc, dot_x, dot_y, dot_x + dot_d, dot_y + dot_d);
+            let _ = SelectObject(hdc, old_pen);
+            let _ = SelectObject(hdc, old_brush);
+        }
+
+        let font = if item.is_primary {
+            active.font_bold.0
+        } else {
+            active.font_regular.0
+        };
+        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let text_color = if item.danger && selected {
+            COLOR_MENU_DANGER_TEXT
+        } else if selected || item.is_primary {
+            COLOR_MENU_TEXT_BRIGHT
+        } else {
+            COLOR_MENU_TEXT
+        };
+        let _ = SetTextColor(hdc, text_color);
+
+        let mut text_rc = RECT {
+            left: rc.left + scale_px(26, dpi),
+            top: rc.top,
+            right: rc.right - scale_px(12, dpi),
+            bottom: rc.bottom,
+        };
+        let mut text_buf = item.label.clone();
+        if text_buf.last() == Some(&0) {
+            text_buf.pop();
+        }
+        let _ = DrawTextW(
+            hdc,
+            &mut text_buf,
+            &mut text_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let _ = SelectObject(hdc, old_font);
+    }
+}
+
+fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Option<TrayCommand> {
+    let mut pt = POINT::default();
+    // SAFETY: `GetCursorPos` writes the current screen cursor coordinates.
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let dpi = dpi_at_point(pt);
+
+    let (has_ui, paused, muted) = {
+        let st = state_cell.borrow();
+        (st.has_ui, st.paused, st.muted)
+    };
+    let items = build_menu_items(has_ui, paused, muted);
+    let item_count = items.len();
+
+    let render_state = ActiveMenuRenderState {
+        items,
+        dpi,
+        font_regular: OwnedFont::segoe_ui(scale_px(14, dpi), 400),
+        font_bold: OwnedFont::segoe_ui(scale_px(14, dpi), 600),
+        brush_bg: OwnedBrush::solid(COLOR_MENU_BG),
+        brush_hover: OwnedBrush::solid(COLOR_MENU_HOVER),
+        brush_danger: OwnedBrush::solid(COLOR_MENU_DANGER_HOVER),
+        brush_sep: OwnedBrush::solid(COLOR_MENU_SEP),
+        brush_accent: OwnedBrush::solid(COLOR_MENU_ACCENT),
+        pen_hover: OwnedPen::solid(1, COLOR_MENU_HOVER_BORDER),
+        pen_danger: OwnedPen::solid(1, COLOR_MENU_DANGER_BORDER),
+    };
+    let bg_brush_raw = render_state.brush_bg.0;
+
+    // Install active menu state while `TrackPopupMenu` pumps `WM_MEASUREITEM` / `WM_DRAWITEM`.
+    // Drop `RefMut` immediately before entering `TrackPopupMenu` so re-entrant `try_borrow()` succeeds.
+    state_cell.borrow_mut().active_menu = Some(render_state);
+
     // SAFETY: `CreatePopupMenu` returns an `HMENU` owned by `OwnedMenu` RAII guard.
-    let raw_menu = unsafe { CreatePopupMenu() }.ok()?;
+    let raw_menu = unsafe { CreatePopupMenu() }.ok();
+    let Some(raw_menu) = raw_menu else {
+        state_cell.borrow_mut().active_menu = None;
+        return None;
+    };
     let menu = OwnedMenu(raw_menu);
 
-    let open_label = encode_wide("Open frame-rust");
-    let pause_label = encode_wide(if paused {
-        "Resume Wallpaper"
-    } else {
-        "Pause Wallpaper"
-    });
-    let mute_label = encode_wide(if muted { "Unmute Audio" } else { "Mute Audio" });
-    let reload_label = encode_wide("Reload Wallpaper");
-    let exit_label = encode_wide("Exit frame-rust");
+    // SAFETY: All handles (`menu.0`, `bg_brush_raw`, `hwnd`) remain valid throughout `TrackPopupMenu`.
+    let chosen = unsafe {
+        let mi = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND | MIM_STYLE,
+            dwStyle: MNS_NOCHECK,
+            hbrBack: bg_brush_raw,
+            ..Default::default()
+        };
+        let _ = SetMenuInfo(menu.0, &mi);
 
-    // SAFETY: All UTF-16 label buffers live through `AppendMenuW` and `TrackPopupMenu`.
-    unsafe {
-        if has_ui {
-            let _ = AppendMenuW(
-                menu.0,
-                MF_STRING,
-                CMD_OPEN_UI,
-                PCWSTR::from_raw(open_label.as_ptr()),
-            );
-            let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        for idx in 0..item_count {
+            let (id, is_sep) = {
+                let st = state_cell.borrow();
+                let item = &st.active_menu.as_ref().unwrap().items[idx];
+                (item.id, item.is_separator)
+            };
+            let flags = if is_sep {
+                MF_OWNERDRAW | MF_DISABLED | MF_GRAYED
+            } else {
+                MF_OWNERDRAW | MF_ENABLED
+            };
+            // For `MF_OWNERDRAW`, Win32 stores `lpNewItem` verbatim as `itemData` without dereferencing it.
+            let _ = AppendMenuW(menu.0, flags, id, PCWSTR::from_raw(idx as *const u16));
         }
-        let _ = AppendMenuW(
-            menu.0,
-            MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
-            CMD_TOGGLE_PAUSE,
-            PCWSTR::from_raw(pause_label.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu.0,
-            MF_STRING | if muted { MF_CHECKED } else { MF_UNCHECKED },
-            CMD_TOGGLE_MUTE,
-            PCWSTR::from_raw(mute_label.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu.0,
-            MF_STRING,
-            CMD_RELOAD,
-            PCWSTR::from_raw(reload_label.as_ptr()),
-        );
-        let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu.0,
-            MF_STRING,
-            CMD_EXIT,
-            PCWSTR::from_raw(exit_label.as_ptr()),
-        );
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
         // Per Microsoft Learn (Q135788), call `SetForegroundWindow` before `TrackPopupMenu`
         // and post `WM_NULL` afterward so clicking outside cleanly dismisses the menu.
         let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
+        let res = TrackPopupMenu(
             menu.0,
-            TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
             pt.x,
             pt.y,
             Some(0),
@@ -393,15 +769,20 @@ fn show_tray_context_menu(
             None,
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        res
+    };
 
-        match chosen.0 as usize {
-            CMD_OPEN_UI => Some(TrayCommand::OpenUi),
-            CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
-            CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
-            CMD_RELOAD => Some(TrayCommand::Reload),
-            CMD_EXIT => Some(TrayCommand::Exit),
-            _ => None,
-        }
+    // Release menu first so Windows no longer references `bg_brush_raw`, then drop GDI resources.
+    drop(menu);
+    state_cell.borrow_mut().active_menu = None;
+
+    match chosen.0 as usize {
+        CMD_OPEN_UI => Some(TrayCommand::OpenUi),
+        CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
+        CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
+        CMD_RELOAD => Some(TrayCommand::Reload),
+        CMD_EXIT => Some(TrayCommand::Exit),
+        _ => None,
     }
 }
 
@@ -418,9 +799,23 @@ mod tests {
         // On interactive Windows desktops `Shell_NotifyIconW` succeeds; tolerate headless sessions
         // where explorer taskbar is absent while still exercising the full lifecycle when present.
         if let Ok(mut tray) = SystemTrayIcon::new("frame-rust test") {
-            tray.update_status(true, false, "frame-rust test (paused)");
+            tray.update_status(true, false, "frame-rust paused");
             assert!(tray.poll_commands().is_empty());
-            drop(tray);
         }
+    }
+
+    #[test]
+    fn dark_tray_menu_items_reflect_ui_pause_and_mute_state() {
+        let items = build_menu_items(true, true, true);
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[0].id, CMD_OPEN_UI);
+        assert!(items[0].is_primary);
+        assert!(items[1].is_separator);
+        assert_eq!(items[2].id, CMD_TOGGLE_PAUSE);
+        assert!(items[2].checked);
+        assert_eq!(items[3].id, CMD_TOGGLE_MUTE);
+        assert!(items[3].checked);
+        assert_eq!(items[6].id, CMD_EXIT);
+        assert!(items[6].danger);
     }
 }

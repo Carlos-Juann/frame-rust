@@ -23,7 +23,7 @@ use crate::ipc::{
     build_monitor_items, resolve_existing_dir,
 };
 use crate::protocol::{
-    APP_LOGO_PNG, PreviewRegistry, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
+    PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
 };
 use crate::supervisor::WallpaperSupervisor;
 use crate::window::{
@@ -247,7 +247,7 @@ impl UiApp {
         let settings = AppSettings::load_or_default(&config_path)?;
         let previews = PreviewRegistry::default();
         let supervisor = WallpaperSupervisor::new();
-        let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(APP_LOGO_PNG)).ok();
+        let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(TRAY_LOGO_PNG)).ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
         let watcher =
