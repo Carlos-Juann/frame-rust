@@ -82,6 +82,69 @@ void main() {
 }
 "#;
 
+/// Lightweight quarter-res separable bloom shader used only when `scene.json` `general.bloom == true`.
+const SCENE_BLOOM_WGSL: &str = r#"
+struct BloomParams {
+    dir_step: vec2<f32>,
+    threshold: f32,
+    strength: f32,
+    tint: vec4<f32>,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_smp: sampler;
+@group(0) @binding(2) var<uniform> params: BloomParams;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0),
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn bright_sample(uv: vec2<f32>, thresh: f32) -> vec3<f32> {
+    let c = textureSample(src_tex, src_smp, uv).rgb;
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let knee = 0.25;
+    let soft = clamp((lum - thresh + knee) / (2.0 * knee), 0.0, 1.0);
+    let contrib = max(lum - thresh, soft * soft * knee) / max(lum, 1e-4);
+    return c * contrib;
+}
+
+@fragment
+fn fs_extract_h(in: VsOut) -> @location(0) vec4<f32> {
+    let step = params.dir_step;
+    let th = params.threshold;
+    var acc = bright_sample(in.uv, th) * 0.227027;
+    acc += (bright_sample(in.uv + step * 1.384615, th) + bright_sample(in.uv - step * 1.384615, th)) * 0.316216;
+    acc += (bright_sample(in.uv + step * 3.230769, th) + bright_sample(in.uv - step * 3.230769, th)) * 0.070270;
+    return vec4<f32>(acc, 1.0);
+}
+
+@fragment
+fn fs_blur_v_add(in: VsOut) -> @location(0) vec4<f32> {
+    let step = params.dir_step;
+    var acc = textureSample(src_tex, src_smp, in.uv).rgb * 0.227027;
+    acc += (textureSample(src_tex, src_smp, in.uv + step * 1.384615).rgb
+          + textureSample(src_tex, src_smp, in.uv - step * 1.384615).rgb) * 0.316216;
+    acc += (textureSample(src_tex, src_smp, in.uv + step * 3.230769).rgb
+          + textureSample(src_tex, src_smp, in.uv - step * 3.230769).rgb) * 0.070270;
+    return vec4<f32>(acc * params.tint.rgb * params.strength, 0.0);
+}
+"#;
+
 /// Fullscreen blit shader used only when composition layers require a `scene_rt` -> `target_view` copy.
 const SCENE_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -594,6 +657,14 @@ struct SceneBlitPass {
     bind_group: wgpu::BindGroup,
 }
 
+struct SceneBloomPass {
+    bloom_rt: Arc<GpuTexture>,
+    extract_h_pipeline: wgpu::RenderPipeline,
+    extract_h_bg: wgpu::BindGroup,
+    blur_v_add_pipeline: wgpu::RenderPipeline,
+    blur_v_add_bg: wgpu::BindGroup,
+}
+
 enum SceneNode {
     Image(Box<PreparedLayer>),
     Particle(Box<ParticleLayer>),
@@ -618,6 +689,7 @@ pub struct SceneRenderer {
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
+    scene_bloom: Option<SceneBloomPass>,
     nodes: Vec<SceneNode>,
     sound_specs: Vec<SoundLayerSpec>,
     uses_audio: bool,
@@ -763,24 +835,53 @@ impl SceneRenderer {
         gpu.queue()
             .write_buffer(&ndc_quad_vb, 0, SceneVertex::slice_as_bytes(&ndc_verts));
 
-        // Determine if any visible fullscreen composition layer requires capturing `_rt_FullFrameBuffer`.
-        let needs_scene_rt = doc.objects.iter().any(|obj| {
-            let visible = obj
-                .visible
-                .as_ref()
-                .and_then(|d| dynamic_to_bool(d, &user_props))
-                .unwrap_or(true);
-            if !visible || obj.kind() != SceneObjectKind::ImageOrModel {
-                return false;
-            }
-            let has_visible_effects = obj.effects.iter().any(|e| {
-                e.visible
+        let bloom_enabled = doc
+            .general
+            .bloom
+            .as_ref()
+            .and_then(|d| dynamic_to_bool(d, &user_props))
+            .unwrap_or(false);
+        let bloom_strength = doc
+            .general
+            .bloomstrength
+            .as_ref()
+            .and_then(|d| dynamic_to_f32(d, &user_props))
+            .unwrap_or(0.0)
+            .clamp(0.0, 4.0);
+        let bloom_threshold = doc
+            .general
+            .bloomthreshold
+            .as_ref()
+            .and_then(|d| dynamic_to_f32(d, &user_props))
+            .unwrap_or(0.65)
+            .clamp(0.0, 2.0);
+        let bloom_tint = doc
+            .general
+            .bloomtint
+            .as_ref()
+            .and_then(|d| dynamic_to_vec3(d, &user_props))
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let active_bloom = bloom_enabled && bloom_strength > 0.01;
+
+        // Determine if any visible fullscreen composition layer (or scene bloom) requires `scene_rt`.
+        let needs_scene_rt = active_bloom
+            || doc.objects.iter().any(|obj| {
+                let visible = obj
+                    .visible
                     .as_ref()
                     .and_then(|d| dynamic_to_bool(d, &user_props))
-                    .unwrap_or(true)
+                    .unwrap_or(true);
+                if !visible || obj.kind() != SceneObjectKind::ImageOrModel {
+                    return false;
+                }
+                let has_visible_effects = obj.effects.iter().any(|e| {
+                    e.visible
+                        .as_ref()
+                        .and_then(|d| dynamic_to_bool(d, &user_props))
+                        .unwrap_or(true)
+                });
+                is_fullscreen_compose_object(obj, ortho_w, ortho_h) && has_visible_effects
             });
-            is_fullscreen_compose_object(obj, ortho_w, ortho_h) && has_visible_effects
-        });
 
         let (scene_rt, scene_draw_format) = if needs_scene_rt {
             let (rt_w, rt_h) = cap_rt_dimensions_to(ortho_w, ortho_h, rt_max_dim);
@@ -1264,8 +1365,10 @@ impl SceneRenderer {
             let mut puppet_effect_output_rt: Option<Arc<GpuTexture>> = None;
 
             // If this is the very last visible drawable node and is an unconditional fullscreen
-            // compose layer, target `PassTarget::FinalSwapchain` directly to eliminate `scene_blit`!
+            // compose layer (and scene bloom does not need to sample final `scene_rt`), target
+            // `PassTarget::FinalSwapchain` directly to eliminate `scene_blit`!
             let direct_swapchain_final = scene_rt.is_some()
+                && !active_bloom
                 && last_drawable_idx == Some(idx)
                 && is_fullscreen_compose
                 && !has_puppet
@@ -1572,6 +1675,18 @@ impl SceneRenderer {
         } else {
             None
         };
+        let scene_bloom = if active_bloom && let Some(rt) = &scene_rt {
+            Some(create_scene_bloom_pass(
+                gpu,
+                rt,
+                target_format,
+                bloom_threshold,
+                bloom_strength,
+                bloom_tint,
+            ))
+        } else {
+            None
+        };
 
         let report = SceneLoadReport {
             ortho_size: (ortho_w, ortho_h),
@@ -1627,6 +1742,7 @@ impl SceneRenderer {
             ndc_quad_vb,
             scene_rt,
             scene_blit,
+            scene_bloom,
             nodes,
             sound_specs,
             uses_audio,
@@ -2400,6 +2516,54 @@ impl SceneRenderer {
             rpass.set_pipeline(&blit.pipeline);
             rpass.set_bind_group(0, &blit.bind_group, &[]);
             rpass.draw(0..3, 0..1);
+        }
+
+        // Optional lightweight quarter-res separable scene bloom (`general.bloom == true`).
+        if let Some(bloom) = &self.scene_bloom {
+            {
+                // SAFETY: Fullscreen triangle (`0..3`) covers 100% of `bloom_rt` with `REPLACE`.
+                let h_load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-bloom-extract-h"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &bloom.bloom_rt.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: h_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&bloom.extract_h_pipeline);
+                rpass.set_bind_group(0, &bloom.extract_h_bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-bloom-blur-v-add"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&bloom.blur_v_add_pipeline);
+                rpass.set_bind_group(0, &bloom.blur_v_add_bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
         }
 
         gpu.queue().submit(Some(encoder.finish()));
@@ -3729,6 +3893,213 @@ fn create_scene_blit_pass(
     }
 }
 
+fn create_scene_bloom_pass(
+    gpu: &GpuContext,
+    scene_rt: &GpuTexture,
+    target_format: wgpu::TextureFormat,
+    threshold: f32,
+    strength: f32,
+    tint: [f32; 3],
+) -> SceneBloomPass {
+    use wgpu::util::DeviceExt;
+
+    let device = gpu.device();
+    let bw = (scene_rt.texture_size.0 / 4).max(16);
+    let bh = (scene_rt.texture_size.1 / 4).max(16);
+    let bloom_rt = Arc::new(GpuTexture::render_target(
+        gpu,
+        bw,
+        bh,
+        OFFSCREEN_FORMAT,
+        "scene-bloom-quarter-rt",
+    ));
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene-bloom-shader"),
+        source: wgpu::ShaderSource::Wgsl(SCENE_BLOOM_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene-bloom-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene-bloom-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+
+    // Scale `strength` gently to match WE's soft-knee bloom glow without blowing out highlights.
+    let eff_strength = (strength * 0.45).clamp(0.0, 2.0);
+    let h_params: [f32; 8] = [
+        1.5 / bw as f32,
+        0.0,
+        threshold,
+        eff_strength,
+        tint[0],
+        tint[1],
+        tint[2],
+        1.0,
+    ];
+    let v_params: [f32; 8] = [
+        0.0,
+        1.5 / bh as f32,
+        threshold,
+        eff_strength,
+        tint[0],
+        tint[1],
+        tint[2],
+        1.0,
+    ];
+    let f32_bytes =
+        |arr: &[f32; 8]| -> Vec<u8> { arr.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let h_ubo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("scene-bloom-h-ubo"),
+        contents: &f32_bytes(&h_params),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let v_ubo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("scene-bloom-v-ubo"),
+        contents: &f32_bytes(&v_params),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+
+    let extract_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene-bloom-h-bg"),
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&scene_rt.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&scene_rt.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: h_ubo.as_entire_binding(),
+            },
+        ],
+    });
+    let blur_v_add_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene-bloom-v-bg"),
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&bloom_rt.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&bloom_rt.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: v_ubo.as_entire_binding(),
+            },
+        ],
+    });
+
+    let extract_h_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene-bloom-h-rp"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_extract_h"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: OFFSCREEN_FORMAT,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let additive = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    let blur_v_add_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene-bloom-v-rp"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_blur_v_add"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(additive),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    SceneBloomPass {
+        bloom_rt,
+        extract_h_pipeline,
+        extract_h_bg,
+        blur_v_add_pipeline,
+        blur_v_add_bg,
+    }
+}
+
 fn resolve_rt_ref(
     name: &str,
     prev_or_next_rt: &Arc<GpuTexture>,
@@ -3978,8 +4349,17 @@ fn pack_uniform_buffer_into(
                     ctx.alpha,
                 ],
             ),
+            "g_Color" | "g_Color3" => write_f32s(
+                buf,
+                off,
+                &[
+                    ctx.color[0] * ctx.brightness,
+                    ctx.color[1] * ctx.brightness,
+                    ctx.color[2] * ctx.brightness,
+                ],
+            ),
             "g_Brightness" => write_f32s(buf, off, &[ctx.brightness]),
-            "g_UserAlpha" => write_f32s(buf, off, &[ctx.alpha]),
+            "g_UserAlpha" | "g_Alpha" => write_f32s(buf, off, &[ctx.alpha]),
             "g_Time" => write_f32s(buf, off, &[ctx.time_sec]),
             "g_Daytime" => write_f32s(buf, off, &[0.5]),
             "g_Frametime" => write_f32s(buf, off, &[1.0 / 60.0]),

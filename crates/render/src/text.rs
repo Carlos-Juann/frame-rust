@@ -714,9 +714,14 @@ pub fn rasterize_text_rgba(
                 if cov == 0 {
                     continue;
                 }
+                // Apply DirectWrite-style gamma boost so thin light-on-dark glyphs (`RobotoMono`)
+                // retain full stroke weight through post-processing / ACES tonemapping.
+                let cov_gamma = ((f32::from(cov) / 255.0).powf(0.72) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
                 let dst_idx = (py as usize * w + px as usize) * 4;
                 if cfg.opaque_background {
-                    let a = f32::from(cov) / 255.0;
+                    let a = f32::from(cov_gamma) / 255.0;
                     let inv = 1.0 - a;
                     out_rgba[dst_idx] = (255.0 * a + f32::from(out_rgba[dst_idx]) * inv) as u8;
                     out_rgba[dst_idx + 1] =
@@ -728,7 +733,7 @@ pub fn rasterize_text_rgba(
                     out_rgba[dst_idx] = 255;
                     out_rgba[dst_idx + 1] = 255;
                     out_rgba[dst_idx + 2] = 255;
-                    out_rgba[dst_idx + 3] = out_rgba[dst_idx + 3].max(cov);
+                    out_rgba[dst_idx + 3] = out_rgba[dst_idx + 3].max(cov_gamma);
                 }
             }
         }
