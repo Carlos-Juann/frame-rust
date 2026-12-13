@@ -7,6 +7,7 @@ pub mod compare;
 pub mod context;
 pub mod error;
 pub mod particles;
+pub mod puppet;
 pub mod scene_renderer;
 pub mod texture;
 pub mod we_shader;

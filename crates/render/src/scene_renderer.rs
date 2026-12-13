@@ -15,7 +15,7 @@ use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
 
-use frame_pkg::TexFile;
+use frame_pkg::{MdlFile, TexFile};
 use frame_scene::{
     DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass, ModelDefinition,
     SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
@@ -26,6 +26,7 @@ use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
 use crate::error::{RenderError, Result, SurfaceAcquireFailure};
 use crate::particles::ParticleLayer;
+use crate::puppet::PuppetRig;
 use crate::texture::GpuTexture;
 use crate::we_shader::{
     ReflectedUniform, TranslatedShader, extract_sampler_annotations, translate_we_shader_pair,
@@ -40,12 +41,27 @@ const MAX_RT_DIM: u32 = 2048;
 /// unavailable on disk (e.g., synthetic tests without a local Steam WE installation).
 const FALLBACK_SPRITE_VERT_WE: &str = r#"
 uniform mat4 g_ModelViewProjectionMatrix;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+#endif
 attribute vec3 a_Position;
 attribute vec2 a_TexCoord;
+#if SKINNING
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
 varying vec2 v_TexCoord;
 
 void main() {
-    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    vec3 localPos = a_Position;
+#if SKINNING
+    localPos = mul(vec4(localPos, 1.0),
+        g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+        g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+        g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+        g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+    gl_Position = mul(vec4(localPos, 1.0), g_ModelViewProjectionMatrix);
     v_TexCoord = a_TexCoord;
 }
 "#;
@@ -97,6 +113,8 @@ struct SceneVertex {
     uv: [f32; 2],
     normal: [f32; 3],
     color: [f32; 4],
+    blend_indices: [u32; 4],
+    blend_weights: [f32; 4],
 }
 
 impl SceneVertex {
@@ -107,6 +125,8 @@ impl SceneVertex {
                 "a_Position" => (wgpu::VertexFormat::Float32x3, 0),
                 "a_TexCoord" => (wgpu::VertexFormat::Float32x2, 12),
                 "a_Normal" => (wgpu::VertexFormat::Float32x3, 20),
+                "a_BlendIndices" => (wgpu::VertexFormat::Uint32x4, 48),
+                "a_BlendWeights" => (wgpu::VertexFormat::Float32x4, 64),
                 _ => (wgpu::VertexFormat::Float32x4, 32),
             };
             attrs.push(wgpu::VertexAttribute {
@@ -267,6 +287,8 @@ pub struct SceneLoadReport {
     pub effect_passes_compiled: usize,
     /// Number of active particle emitter layers loaded.
     pub particles_loaded: usize,
+    /// Number of `.mdl` puppet mesh layers loaded (Stage S5).
+    pub puppets_loaded: usize,
     /// Any effects that could not be loaded/compiled (reported explicitly, never silent).
     pub effects_skipped: Vec<String>,
 }
@@ -281,6 +303,8 @@ enum PassTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassGeometry {
+    /// Skinned or static `.mdl` puppet triangle mesh (`puppet_vb` + `puppet_ib`).
+    PuppetMesh,
     /// Layer's aligned quad (with `local_ortho` for offscreen or world `vp * model` for SceneOutput).
     LayerQuad,
     /// Fullscreen clip-space NDC quad (`[-1..+1, -1..+1, 0]`).
@@ -319,6 +343,11 @@ struct PreparedLayer {
     /// If `Some(rt)`, copy the current `scene_rt` into `rt` before executing this layer's passes.
     capture_scene_into: Option<Arc<GpuTexture>>,
     vertex_buffer: wgpu::Buffer,
+    /// Optional `.mdl` puppet mesh vertex/index buffers and skeletal rig evaluator (Stage S5).
+    puppet_vb: Option<wgpu::Buffer>,
+    puppet_ib: Option<wgpu::Buffer>,
+    puppet_index_count: u32,
+    puppet_rig: Option<PuppetRig>,
     passes: Vec<CompiledPass>,
 }
 
@@ -637,6 +666,41 @@ impl SceneRenderer {
             gpu.queue()
                 .write_buffer(&vertex_buffer, 0, SceneVertex::slice_as_bytes(&quad_verts));
 
+            // Load optional `.mdl` puppet mesh & skeletal rig (Stage S5).
+            let loaded_puppet = if !is_compose
+                && let Some(mdl_path) = model_def.as_ref().and_then(|m| m.puppet.as_deref())
+            {
+                assets
+                    .read_bytes(mdl_path)
+                    .and_then(|bytes| match MdlFile::from_bytes(&bytes) {
+                        Ok(mdl) => {
+                            let sub = mdl.primary_submesh()?.clone();
+                            if sub.vertices.is_empty() || sub.indices.is_empty() {
+                                None
+                            } else {
+                                let rig = if sub.is_skinned() {
+                                    PuppetRig::from_mdl(&mdl, &obj.animationlayers, &user_props)
+                                } else {
+                                    None
+                                };
+                                Some((sub, rig))
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                layer = %obj.name,
+                                mdl = %mdl_path,
+                                error = %err,
+                                "failed to parse .mdl puppet mesh; falling back to flat quad"
+                            );
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            let has_puppet = loaded_puppet.is_some();
+
             // Attempt to build multi-pass effect graph if the layer has visible effects.
             let (rt_w, rt_h) = if is_compose {
                 scene_rt
@@ -651,6 +715,7 @@ impl SceneRenderer {
 
             let mut prepared_passes: Vec<CompiledPass> = Vec::new();
             let mut capture_scene_into: Option<Arc<GpuTexture>> = None;
+            let mut puppet_effect_output_rt: Option<Arc<GpuTexture>> = None;
 
             if !visible_effects.is_empty() {
                 let ping_a = Arc::new(GpuTexture::render_target(
@@ -668,8 +733,10 @@ impl SceneRenderer {
                     &format!("layer-{}-ping-b", obj.name),
                 ));
 
-                // Compile all valid effects into passes targeting ping-pong RTs -> final SceneOutput.
-                let mut eff_passes = build_layer_effect_passes(
+                // Compile all valid effects into passes targeting ping-pong RTs.
+                // For puppet layers, effects run in unskinned atlas UV space into an offscreen RT,
+                // and the final skinned puppet mesh pass samples that RT directly to `SceneOutput`.
+                let (mut eff_passes, final_rt) = build_layer_effect_passes(
                     gpu,
                     assets,
                     &obj.name,
@@ -681,6 +748,7 @@ impl SceneRenderer {
                     scene_draw_format,
                     mat_pass.blending.as_deref(),
                     is_compose,
+                    has_puppet,
                     &user_props,
                     &mut tex_cache,
                     &fallback_white,
@@ -692,7 +760,7 @@ impl SceneRenderer {
                         // Capture `scene_rt` -> `ping_a` via GPU texture copy before running effects.
                         capture_scene_into = Some(Arc::clone(&ping_a));
                     } else {
-                        // Draw base layer into `ping_a` first.
+                        // Draw base layer (unskinned atlas quad) into `ping_a` first.
                         let base_pass = compile_material_pass(
                             gpu,
                             assets,
@@ -703,6 +771,7 @@ impl SceneRenderer {
                             OFFSCREEN_FORMAT,
                             wgpu::BlendState::REPLACE,
                             PassTarget::Offscreen(Arc::clone(&ping_a)),
+                            None,
                             &mut tex_cache,
                             &fallback_white,
                             &mut stats,
@@ -710,6 +779,9 @@ impl SceneRenderer {
                         prepared_passes.push(base_pass);
                     }
                     prepared_passes.append(&mut eff_passes);
+                    if has_puppet {
+                        puppet_effect_output_rt = Some(final_rt);
+                    }
                 } else if is_compose {
                     skipped_layers.push(format!(
                         "[{idx}] {:?} (composition layer had no compilable effect passes)",
@@ -719,8 +791,102 @@ impl SceneRenderer {
                 }
             }
 
-            // If no effect passes were compiled (or layer has 0 effects), draw base pass straight to SceneOutput.
-            if prepared_passes.is_empty() {
+            let mut puppet_vb: Option<wgpu::Buffer> = None;
+            let mut puppet_ib: Option<wgpu::Buffer> = None;
+            let mut puppet_index_count: u32 = 0;
+            let mut puppet_rig: Option<PuppetRig> = None;
+
+            if let Some((submesh, rig)) = loaded_puppet {
+                // If effects ran into an offscreen RT, that RT is already unpadded `[0..1]`;
+                // otherwise apply `primary_tex.uv_scale` directly to puppet UVs.
+                let uv_scale = if puppet_effect_output_rt.is_some() {
+                    [1.0, 1.0]
+                } else {
+                    primary_tex.uv_scale
+                };
+                let pverts: Vec<SceneVertex> = submesh
+                    .vertices
+                    .iter()
+                    .map(|v| SceneVertex {
+                        pos: v.position,
+                        uv: [v.tex_coord[0] * uv_scale[0], v.tex_coord[1] * uv_scale[1]],
+                        normal: v.normal,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        blend_indices: v.blend_indices,
+                        blend_weights: v.blend_weights,
+                    })
+                    .collect();
+
+                let pvb = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("puppet-vb-{}", obj.name)),
+                    size: (pverts.len() * size_of::<SceneVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                gpu.queue()
+                    .write_buffer(&pvb, 0, SceneVertex::slice_as_bytes(&pverts));
+
+                // `wgpu::Queue::write_buffer` requires 4-byte aligned byte slice length.
+                let mut padded_indices = submesh.indices.clone();
+                if padded_indices.len() % 2 != 0 {
+                    padded_indices.push(0);
+                }
+                let ib_bytes: Vec<u8> = padded_indices
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect();
+                let pib = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("puppet-ib-{}", obj.name)),
+                    size: ib_bytes.len() as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                gpu.queue().write_buffer(&pib, 0, &ib_bytes);
+
+                let mut puppet_mat = mat_pass.clone();
+                puppet_mat.cullmode = Some("nocull".to_string());
+                if let Some(ref r) = rig {
+                    puppet_mat
+                        .combos
+                        .insert("SKINNING".to_string(), Value::from(1));
+                    puppet_mat
+                        .combos
+                        .insert("BONECOUNT".to_string(), Value::from(r.bone_count() as u64));
+                }
+
+                let mut final_puppet_textures = base_textures;
+                if let Some(eff_rt) = puppet_effect_output_rt {
+                    if final_puppet_textures.is_empty() {
+                        final_puppet_textures.push(eff_rt);
+                    } else {
+                        final_puppet_textures[0] = eff_rt;
+                    }
+                }
+
+                let blend = blend_state_from_we(mat_pass.blending.as_deref());
+                let puppet_pass = compile_material_pass(
+                    gpu,
+                    assets,
+                    &format!("puppet-{}", obj.name),
+                    &puppet_mat,
+                    final_puppet_textures,
+                    &user_props,
+                    scene_draw_format,
+                    blend,
+                    PassTarget::SceneOutput,
+                    Some(PassGeometry::PuppetMesh),
+                    &mut tex_cache,
+                    &fallback_white,
+                    &mut stats,
+                )?;
+                prepared_passes.push(puppet_pass);
+                puppet_vb = Some(pvb);
+                puppet_ib = Some(pib);
+                puppet_index_count = submesh.indices.len() as u32;
+                puppet_rig = rig;
+                stats.puppets_loaded += 1;
+            } else if prepared_passes.is_empty() {
+                // Non-puppet layer with 0 compiled effect passes: draw base quad straight to SceneOutput.
                 let blend = blend_state_from_we(mat_pass.blending.as_deref());
                 let base_pass = compile_material_pass(
                     gpu,
@@ -732,6 +898,7 @@ impl SceneRenderer {
                     scene_draw_format,
                     blend,
                     PassTarget::SceneOutput,
+                    None,
                     &mut tex_cache,
                     &fallback_white,
                     &mut stats,
@@ -792,6 +959,10 @@ impl SceneRenderer {
                 fullscreen,
                 capture_scene_into,
                 vertex_buffer,
+                puppet_vb,
+                puppet_ib,
+                puppet_index_count,
+                puppet_rig,
                 passes: prepared_passes,
             })));
         }
@@ -807,6 +978,7 @@ impl SceneRenderer {
             effects_loaded: stats.effects_loaded,
             effect_passes_compiled: stats.effect_passes_compiled,
             particles_loaded: stats.particles_loaded,
+            puppets_loaded: stats.puppets_loaded,
             effects_skipped: stats.effects_skipped,
         };
 
@@ -1007,6 +1179,11 @@ impl SceneRenderer {
                 );
             }
 
+            let puppet_bones_bytes = layer
+                .puppet_rig
+                .as_ref()
+                .map(|rig| rig.evaluate_bones_std140(time_sec));
+
             for cpass in &layer.passes {
                 if let Some((src, dst)) = &cpass.pre_copy
                     && src.texture_size == dst.texture_size
@@ -1033,7 +1210,10 @@ impl SceneRenderer {
                 }
 
                 let (pass_mvp, pass_viewport) = match (&cpass.target, cpass.geometry) {
-                    (PassTarget::Offscreen(rt), PassGeometry::LayerQuad) => (
+                    (
+                        PassTarget::Offscreen(rt),
+                        PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
+                    ) => (
                         layer.local_ortho,
                         [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
                     ),
@@ -1041,7 +1221,10 @@ impl SceneRenderer {
                         Mat4::identity(),
                         [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
                     ),
-                    (PassTarget::SceneOutput, PassGeometry::LayerQuad) => (world_mvp, [vw, vh]),
+                    (
+                        PassTarget::SceneOutput,
+                        PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
+                    ) => (world_mvp, [vw, vh]),
                     (PassTarget::SceneOutput, PassGeometry::NdcQuad) => {
                         (Mat4::identity(), [vw, vh])
                     }
@@ -1060,6 +1243,7 @@ impl SceneRenderer {
                     pointer: [mouse_x, 1.0 - mouse_y],
                     textures: &cpass.textures,
                     constants: &cpass.constants,
+                    bones_std140: puppet_bones_bytes.as_deref(),
                 };
 
                 if let Some(ubo) = &cpass.vs_ubo {
@@ -1085,10 +1269,6 @@ impl SceneRenderer {
                     }
                     PassTarget::SceneOutput => (scene_view, wgpu::LoadOp::Load),
                 };
-                let vb = match cpass.geometry {
-                    PassGeometry::LayerQuad => &layer.vertex_buffer,
-                    PassGeometry::NdcQuad => &self.ndc_quad_vb,
-                };
 
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene-layer-pass"),
@@ -1109,8 +1289,23 @@ impl SceneRenderer {
                 rpass.set_pipeline(&cpass.pipeline);
                 rpass.set_bind_group(0, &cpass.vs_bind_group, &[]);
                 rpass.set_bind_group(1, &cpass.fs_bind_group, &[]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.draw(0..6, 0..1);
+                match cpass.geometry {
+                    PassGeometry::PuppetMesh => {
+                        if let (Some(pvb), Some(pib)) = (&layer.puppet_vb, &layer.puppet_ib) {
+                            rpass.set_vertex_buffer(0, pvb.slice(..));
+                            rpass.set_index_buffer(pib.slice(..), wgpu::IndexFormat::Uint16);
+                            rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
+                        }
+                    }
+                    PassGeometry::LayerQuad => {
+                        rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
+                        rpass.draw(0..6, 0..1);
+                    }
+                    PassGeometry::NdcQuad => {
+                        rpass.set_vertex_buffer(0, self.ndc_quad_vb.slice(..));
+                        rpass.draw(0..6, 0..1);
+                    }
+                }
             }
         }
 
@@ -1374,6 +1569,7 @@ struct LoadStats {
     effects_loaded: usize,
     effect_passes_compiled: usize,
     particles_loaded: usize,
+    puppets_loaded: usize,
     effects_skipped: Vec<String>,
 }
 
@@ -1390,11 +1586,12 @@ fn build_layer_effect_passes(
     scene_draw_format: wgpu::TextureFormat,
     layer_blending: Option<&str>,
     is_compose: bool,
+    final_to_offscreen: bool,
     user_props: &BTreeMap<String, Value>,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
     fallback_white: &Arc<GpuTexture>,
     stats: &mut LoadStats,
-) -> Vec<CompiledPass> {
+) -> (Vec<CompiledPass>, Arc<GpuTexture>) {
     // Parse all effect definitions upfront so we know which effect is truly the final one.
     let mut parsed_effects: Vec<(&frame_scene::SceneEffect, EffectDefinition)> = Vec::new();
     for &eff in visible_effects {
@@ -1417,7 +1614,7 @@ fn build_layer_effect_passes(
     }
 
     if parsed_effects.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Arc::clone(ping_a));
     }
 
     let mut all_passes: Vec<CompiledPass> = Vec::new();
@@ -1678,7 +1875,7 @@ fn build_layer_effect_passes(
                     OFFSCREEN_FORMAT,
                     wgpu::BlendState::REPLACE,
                 )
-            } else if is_last_effect && is_last_pass_of_effect {
+            } else if is_last_effect && is_last_pass_of_effect && !final_to_offscreen {
                 let blend = if is_compose {
                     wgpu::BlendState::REPLACE
                 } else {
@@ -1743,8 +1940,10 @@ fn build_layer_effect_passes(
     }
 
     // Safety guarantee: if a later effect failed after an earlier effect wrote to `prev_rt`
-    // (ping-pong), ensure the last pass actually writes to `SceneOutput`!
-    if let Some(last) = all_passes.last()
+    // (ping-pong), ensure the last pass actually writes to `SceneOutput` (unless caller
+    // requested `final_to_offscreen` for a downstream puppet mesh pass)!
+    if !final_to_offscreen
+        && let Some(last) = all_passes.last()
         && matches!(last.target, PassTarget::Offscreen(_))
     {
         // Append a lightweight passthrough sprite draw from `prev_rt` -> `SceneOutput`.
@@ -1764,7 +1963,7 @@ fn build_layer_effect_passes(
                 &format!("eff-final-{layer_name}"),
                 vs_meta,
                 fs_meta,
-                vec![prev_rt],
+                vec![Arc::clone(&prev_rt)],
                 BTreeMap::new(),
                 scene_draw_format,
                 blend,
@@ -1779,7 +1978,7 @@ fn build_layer_effect_passes(
         }
     }
 
-    all_passes
+    (all_passes, prev_rt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1793,6 +1992,7 @@ fn compile_material_pass(
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
     pass_target: PassTarget,
+    geometry_override: Option<PassGeometry>,
     _tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
     fallback_white: &Arc<GpuTexture>,
     stats: &mut LoadStats,
@@ -1810,11 +2010,11 @@ fn compile_material_pass(
         constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
     }
 
-    let geometry = if uses_mvp {
+    let geometry = geometry_override.unwrap_or(if uses_mvp {
         PassGeometry::LayerQuad
     } else {
         PassGeometry::NdcQuad
-    };
+    });
 
     build_compiled_pass(
         gpu.device(),
@@ -2132,6 +2332,7 @@ struct UniformEvalContext<'a> {
     pointer: [f32; 2],
     textures: &'a [Arc<GpuTexture>],
     constants: &'a BTreeMap<String, Value>,
+    bones_std140: Option<&'a [u8]>,
 }
 
 fn pack_uniform_buffer(
@@ -2157,6 +2358,19 @@ fn pack_uniform_buffer(
             }
             "g_ViewProjectionMatrix" | "g_AltViewProjectionMatrix" => {
                 write_bytes(&mut buf, off, ctx.vp.as_bytes())
+            }
+            "g_Bones" => {
+                if let Some(bones) = ctx.bones_std140 {
+                    let len = bones.len().min(u.size as usize);
+                    write_bytes(&mut buf, off, &bones[..len]);
+                }
+            }
+            "g_BonesAlpha" => {
+                // Default all bone skinning alpha entries to 1.0 (std140 float[] stride = 16 bytes).
+                let count = (u.size as usize) / 16;
+                for i in 0..count {
+                    write_f32s(&mut buf, off + i * 16, &[1.0]);
+                }
             }
             "g_Texture0Rotation" => write_f32s(&mut buf, off, &[1.0, 0.0, 0.0, 1.0]),
             "g_Texture0Translation" => write_f32s(&mut buf, off, &[0.0, 0.0]),
@@ -2432,7 +2646,7 @@ fn compile_pass_shader_pair(
     let (vs, fs) = translate_we_shader_pair(
         FALLBACK_SPRITE_VERT_WE,
         FALLBACK_SPRITE_FRAG_WE,
-        &BTreeMap::new(),
+        &combos,
         |_| None,
     )
     .map_err(|e| RenderError::ShaderCompile(format!("fallback sprite shader failed: {e}")))?;
@@ -2517,29 +2731,39 @@ fn build_quad_from_bounds(
     let v1 = uv_scale[1];
     let normal = [0.0, 0.0, 1.0];
     let color = [1.0, 1.0, 1.0, 1.0];
+    let blend_indices = [0u32; 4];
+    let blend_weights = [1.0, 0.0, 0.0, 0.0];
     let tl = SceneVertex {
         pos: [x0, y1, 0.0],
         uv: [0.0, 0.0],
         normal,
         color,
+        blend_indices,
+        blend_weights,
     };
     let tr = SceneVertex {
         pos: [x1, y1, 0.0],
         uv: [u1, 0.0],
         normal,
         color,
+        blend_indices,
+        blend_weights,
     };
     let br = SceneVertex {
         pos: [x1, y0, 0.0],
         uv: [u1, v1],
         normal,
         color,
+        blend_indices,
+        blend_weights,
     };
     let bl = SceneVertex {
         pos: [x0, y0, 0.0],
         uv: [0.0, v1],
         normal,
         color,
+        blend_indices,
+        blend_weights,
     };
     [tl, bl, br, tl, br, tr]
 }
@@ -2997,6 +3221,134 @@ void main() {
             diff.mae > 1.0,
             "expected particle motion between t=0 and t=1, got mae={}",
             diff.mae
+        );
+    }
+
+    #[test]
+    fn puppet_mesh_assembles_atlas_and_animates_via_gpu_skinning() {
+        use frame_pkg::{
+            MdlBoneKeyframe, MdlVertex, SyntheticMdlAnimation, build_synthetic_puppet_mdl,
+        };
+
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless GPU context");
+
+        let red_tex =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[220, 40, 40, 255].repeat(16));
+
+        // Quad sits in bind-pose at x in [-28, -12], y in [-8, 8] (left side of atlas),
+        // controlled 100% by bone 0 (`bind_pos = (-20, 0)`).
+        // `default_local_poses` moves bone 0 to `(+12, 0)` (right of center), and animation 77
+        // slides bone 0 across from `(+12, 0)` to `(-12, 0)` over 1 second (30 frames @ 30 fps).
+        let mk_v = |x: f32, y: f32, u: f32, v: f32| MdlVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord: [u, v],
+            tex_coord_extra: [0.0, 0.0],
+            blend_indices: [0, 0, 0, 0],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let verts = vec![
+            mk_v(-28.0, 8.0, 0.0, 0.0),
+            mk_v(-28.0, -8.0, 0.0, 1.0),
+            mk_v(-12.0, -8.0, 1.0, 1.0),
+            mk_v(-12.0, 8.0, 1.0, 0.0),
+        ];
+        let indices = vec![0u16, 1, 2, 0, 2, 3];
+        let bind_m = Mat4::translate(-20.0, 0.0, 0.0).0;
+        let default_m = Mat4::translate(12.0, 0.0, 0.0).0;
+        let kf_start = MdlBoneKeyframe {
+            position: [12.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        };
+        let kf_end = MdlBoneKeyframe {
+            position: [-12.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        };
+        let mdl_bytes = build_synthetic_puppet_mdl(
+            "materials/cat.json",
+            &verts,
+            &indices,
+            &[(-1, bind_m, default_m)],
+            &[SyntheticMdlAnimation {
+                id: 77,
+                name: "Slide",
+                mode: "single",
+                fps: 1.0,
+                frame_count: 1,
+                bone_tracks: vec![vec![kf_start, kf_end]],
+            }],
+        );
+
+        let scene_json = br#"{
+            "general": {
+                "orthogonalprojection": { "width": 64, "height": 64 },
+                "clearcolor": "0 0 0"
+            },
+            "objects": [{
+                "id": 1,
+                "name": "PuppetCat",
+                "image": "models/cat.json",
+                "origin": "32 32 0",
+                "size": "64 64",
+                "animationlayers": [{
+                    "animation": 77,
+                    "additive": true,
+                    "blend": 1.0,
+                    "rate": 1.0,
+                    "visible": true
+                }]
+            }]
+        }"#;
+        let model_json = br#"{"material":"materials/cat.json","puppet":"models/cat_puppet.mdl"}"#;
+        let mat_json = br#"{"passes":[{"shader":"fallback_test","textures":["cat"]}]}"#;
+
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("models/cat.json", model_json),
+                ("models/cat_puppet.mdl", &mdl_bytes),
+                ("materials/cat.json", mat_json),
+                ("materials/cat.tex", &red_tex),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load puppet scene");
+        assert_eq!(renderer.report().puppets_loaded, 1);
+
+        // At t=0.0: assembled default pose centers quad at (32 + 12, 32) = (44, 32) -> right side is red!
+        let frame_t0 = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let px_right_t0 = (32 * 64 + 44) * 4;
+        let px_left_t0 = (32 * 64 + 20) * 4;
+        assert!(
+            frame_t0[px_right_t0] > 200,
+            "expected puppet assembled on right at t=0, got R={}",
+            frame_t0[px_right_t0]
+        );
+        assert!(
+            frame_t0[px_left_t0] < 10,
+            "expected left side empty at t=0, got R={}",
+            frame_t0[px_left_t0]
+        );
+
+        // At t=1.0: animation moves bone 0 to (-12, 0) -> world (20, 32) -> left side is red!
+        let frame_t1 = renderer.render_to_rgba(&gpu, 64, 64, 1.0, None).unwrap();
+        assert!(
+            frame_t1[px_left_t0] > 200,
+            "expected puppet animated to left at t=1, got R={}",
+            frame_t1[px_left_t0]
+        );
+        assert!(
+            frame_t1[px_right_t0] < 10,
+            "expected right side empty at t=1, got R={}",
+            frame_t1[px_right_t0]
         );
     }
 }
