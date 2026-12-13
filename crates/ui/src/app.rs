@@ -19,6 +19,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
+use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
 use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
     build_monitor_items, resolve_existing_dir,
@@ -27,13 +28,16 @@ use crate::protocol::{
     PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
 };
 use crate::supervisor::WallpaperSupervisor;
+use crate::updater::{
+    CURRENT_VERSION, UpdateCheckResult, check_for_updates, download_and_launch_msi,
+};
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
     pick_wallpaper_file_dialog, read_windows_accent_palette, wait_for_ui_messages,
 };
 use crate::workshop::{
     WorkshopFolderWatcher, WorkshopPageResult, detect_workshop_dir, fetch_workshop_page,
-    open_in_steam_client,
+    open_external_uri, open_in_browser, open_in_steam_client,
 };
 
 /// Startup configuration for [`UiApp`].
@@ -228,6 +232,12 @@ pub struct UiApp {
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
     workshop_tx: Sender<WorkshopPageResult>,
     workshop_rx: Receiver<WorkshopPageResult>,
+    update_tx: Sender<UpdateCheckResult>,
+    update_rx: Receiver<UpdateCheckResult>,
+    install_update_tx: Sender<Result<PathBuf, String>>,
+    install_update_rx: Receiver<Result<PathBuf, String>>,
+    latest_update: Option<UpdateCheckResult>,
+    we_installed: bool,
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
     running: bool,
@@ -253,9 +263,15 @@ impl UiApp {
         let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(TRAY_LOGO_PNG)).ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
-        let watcher =
-            WorkshopFolderWatcher::new(detect_workshop_dir(settings.we_assets_override.as_deref()));
+        let (update_tx, update_rx) = mpsc::channel();
+        let (install_update_tx, install_update_rx) = mpsc::channel();
+        let ws_dir = detect_workshop_dir(settings.we_assets_override.as_deref());
+        let we_installed = ws_dir.is_some()
+            || frame_scene::resolve_we_assets_dir(settings.we_assets_override.as_deref()).is_some();
+        let watcher = WorkshopFolderWatcher::new(ws_dir);
         let accent = read_windows_accent_palette();
+
+        let auto_check_updates = settings.check_for_updates && config.max_seconds.is_none();
 
         let mut app = Self {
             config,
@@ -270,11 +286,25 @@ impl UiApp {
             ipc_inbox,
             workshop_tx,
             workshop_rx,
+            update_tx,
+            update_rx,
+            install_update_tx,
+            install_update_rx,
+            latest_update: None,
+            we_installed,
             watcher,
             accent,
             running: true,
             _com: com,
         };
+
+        if auto_check_updates {
+            let tx = app.update_tx.clone();
+            std::thread::spawn(move || {
+                let res = check_for_updates();
+                let _ = tx.send(res);
+            });
+        }
 
         app.rescan_library();
 
@@ -369,16 +399,65 @@ impl UiApp {
                 self.handle_tray(cmd);
             }
 
-            // 4. Drain any completed background Steam Workshop fetch results.
+            // 4. Drain completed background Steam Workshop, update check, and MSI download results.
             while let Ok(page_res) = self.workshop_rx.try_recv() {
                 if let Some(ref session) = self.session {
                     session.push_workshop_page(&page_res);
                 }
             }
+            while let Ok(upd) = self.update_rx.try_recv() {
+                let notify_toast = if let Some(ref err) = upd.error {
+                    tracing::warn!("update check failed: {err}");
+                    None
+                } else if upd.update_available {
+                    Some(UiToast {
+                        kind: "info".into(),
+                        message: format!(
+                            "Update {} is available",
+                            upd.latest_version.as_deref().unwrap_or("new")
+                        ),
+                    })
+                } else {
+                    None
+                };
+                self.latest_update = Some(upd);
+                if self.session.is_some() {
+                    self.push_state_to_ui(notify_toast);
+                }
+            }
+            while let Ok(dl_res) = self.install_update_rx.try_recv() {
+                let toast = match dl_res {
+                    Ok(msi_path) => UiToast {
+                        kind: "ok".into(),
+                        message: format!(
+                            "Installer launched ({}). Follow the setup wizard to finish upgrading.",
+                            msi_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("setup.msi")
+                        ),
+                    },
+                    Err(err) => UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    },
+                };
+                self.push_state_to_ui(Some(toast));
+            }
 
-            // 5. Watch Steam Workshop folder so newly subscribed wallpapers appear automatically.
+            // 5. Watch Steam Workshop download & content folders for automatic live import.
             if last_workshop_watch.elapsed() >= Duration::from_secs(3) {
                 last_workshop_watch = Instant::now();
+                let started_dl = self.watcher.poll_downloading();
+                if !started_dl.is_empty() && self.session.is_some() {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: format!(
+                            "Steam is downloading Workshop item {} — it will appear in Installed automatically",
+                            started_dl[0]
+                        ),
+                    }));
+                }
                 if let Some(added_ids) = self.watcher.poll_changes() {
                     self.rescan_library();
                     let msg = if added_ids.len() == 1 {
@@ -502,6 +581,7 @@ impl UiApp {
             return;
         };
         let monitors = enumerate_monitors().unwrap_or_default();
+        let installed_ids: BTreeSet<String> = self.library.iter().map(|w| w.id.clone()).collect();
         let snapshot = UiStateSnapshot {
             library: self.library.clone(),
             scanned_roots: self.scanned_roots.clone(),
@@ -510,6 +590,10 @@ impl UiApp {
             status: self.supervisor.status(&self.settings),
             accent: self.accent.clone(),
             config_path: self.config_path.to_string_lossy().into_owned(),
+            app_version: CURRENT_VERSION.to_string(),
+            we_installed: self.we_installed,
+            catalog: list_free_catalog(&installed_ids),
+            update_info: self.latest_update.clone(),
             toast,
         };
         session.push_state(&snapshot);
@@ -751,6 +835,7 @@ impl UiApp {
                 high_perf_gpu,
                 close_to_tray,
                 start_with_windows,
+                check_for_updates,
                 playlist_interval_minutes,
                 playlist_favorites_only,
                 playlist_shuffle,
@@ -778,6 +863,9 @@ impl UiApp {
                         Ok(()) => self.settings.start_with_windows = sw,
                         Err(err) => autostart_err = Some(err),
                     }
+                }
+                if let Some(upd_chk) = check_for_updates {
+                    self.settings.check_for_updates = upd_chk;
                 }
                 if let Some(mins) = playlist_interval_minutes {
                     self.settings.playlist_interval_minutes = mins.min(1440);
@@ -937,7 +1025,7 @@ impl UiApp {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "info".into(),
                         message:
-                            "Opened in Steam — subscribe to auto-import when download finishes"
+                            "Opened in Steam client — subscribe to auto-import when download finishes"
                                 .into(),
                     }));
                 }
@@ -948,6 +1036,100 @@ impl UiApp {
                     }));
                 }
             },
+            UiRequest::OpenSteamWorkshopBrowser { id } => match open_in_browser(&id) {
+                Ok(()) => {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: "Opened Steam Workshop page in browser".into(),
+                    }));
+                }
+                Err(err) => {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    }));
+                }
+            },
+            UiRequest::InstallCatalogItem { id, apply } => match install_catalog_wallpaper(&id) {
+                Ok((dir, title)) => {
+                    self.rescan_library();
+                    let toast = if apply {
+                        self.settings.set_monitor_wallpaper("default", dir.clone());
+                        let _ = self.settings.save(&self.config_path);
+                        match self
+                            .supervisor
+                            .apply(dir, Some(title.clone()), &self.settings)
+                        {
+                            Ok(()) => {
+                                self.sync_tray_tooltip();
+                                UiToast {
+                                    kind: "ok".into(),
+                                    message: format!("Installed & applied {title}"),
+                                }
+                            }
+                            Err(err) => UiToast {
+                                kind: "error".into(),
+                                message: format!("Installed {title}, launch failed: {err}"),
+                            },
+                        }
+                    } else {
+                        UiToast {
+                            kind: "ok".into(),
+                            message: format!("Installed {title} into library"),
+                        }
+                    };
+                    self.push_state_to_ui(Some(toast));
+                }
+                Err(err) => {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    }));
+                }
+            },
+            UiRequest::CheckForUpdates => {
+                let tx = self.update_tx.clone();
+                self.push_state_to_ui(Some(UiToast {
+                    kind: "info".into(),
+                    message: "Checking GitHub Releases for updates…".into(),
+                }));
+                std::thread::spawn(move || {
+                    let res = check_for_updates();
+                    let _ = tx.send(res);
+                });
+            }
+            UiRequest::InstallUpdate {
+                msi_url,
+                msi_name,
+                release_url,
+            } => {
+                if let Some(url) = msi_url {
+                    let tx = self.install_update_tx.clone();
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: "Downloading Windows installer (.msi)…".into(),
+                    }));
+                    std::thread::spawn(move || {
+                        let res = download_and_launch_msi(&url, msi_name.as_deref());
+                        let _ = tx.send(res);
+                    });
+                } else if let Some(url) = release_url {
+                    let _ = open_external_uri(&url);
+                }
+            }
+            UiRequest::OpenExternalUrl { url } => {
+                if let Err(err) = open_external_uri(&url) {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: err,
+                    }));
+                }
+            }
+            UiRequest::OpenLogsFolder => {
+                let dir = crate::logs_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = Command::new("explorer.exe").arg(&dir).spawn();
+            }
             UiRequest::OpenFolder { path } => {
                 if let Some(dir) = resolve_existing_dir(&path) {
                     let _ = Command::new("explorer.exe").arg(dir).spawn();

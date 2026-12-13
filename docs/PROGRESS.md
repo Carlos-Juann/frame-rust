@@ -1,9 +1,15 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Full 28-Scene + Web Parity Audit (`v0.2.1-beta` -> 100% Zero-Fallback Parity)** — Complete! All 28 installed Scene wallpapers (16 WE presets + 12 Workshop scenes) render with `0` crashes, `0` skipped effects, and `0` fallback shaders.
+- **Milestone: `v1.0.0` Stable Release (GUI Subsystem, Windows `.msi` Installer, Auto-Updater, Free Open Catalog, Upgraded Workshop, File Diagnostics & GitHub Actions CI/Release)** — Complete!
 
 ## Completed
+- **`v1.0.0` Production Polish**:
+  - Windows GUI subsystem (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`) with `AttachConsole` fallback for CLI flags (`--help`, `--probe-workshop`) — zero background CMD window on launch.
+  - Native WinHTTP GitHub Releases auto-updater (`crates/ui/src/updater.rs`) with SemVer comparison, non-intrusive update banner, and verified `.msi` download + `msiexec` upgrade launch.
+  - Built-in MIT **Free Open Catalog** (`crates/ui/src/catalog.rs`, 6 customizable interactive live wallpapers with 1-click install into `%LOCALAPPDATA%\frame-rust\catalog`) + upgraded **Steam Workshop** (`ShellExecuteW`, Browser fallback, live download folder watching, WE-installed detection).
+  - Rolling file logger (`%LOCALAPPDATA%\frame-rust\logs\frame-rust.log`, 2 MiB rotation) + Settings **Open Logs Folder** & **Check Now** controls.
+  - Per-user WiX v5 Windows Installer (`installer/frame-rust.wxs`, `scripts/build-release.ps1`) + GitHub Actions CI (`.github/workflows/ci.yml`) & tag-triggered Release pipeline (`.github/workflows/release.yml`).
 - **Full 28-Scene + Web Parity Sweep (`ccb9aff` -> latest)**:
   - Fixed legacy `project.json` type inference (`audiophile`, `techno`), WebView2 `WebContext` isolation + 30 Hz IPC pacing (`corsair_collection` freeze), on-demand Raw Input left-click capture + 3D cursor world-space scale (`dino_run` jump, `3477054430` cat head tracking), sampler `#define` aliases + `a_TexCoordVec4`/`a_Tangent4` locations + 3D opaque `"normal"` blend (`arsenal` 6/6 real WE PBR), unpacked scalar uniform arrays + HLSL `uint` `%` + `obj.color_blend_mode` + `LocalComposeCapture` + `nocull` mirrored 2D + `getTextureAnimation().setFrame` (`3299228616` 15/15 effects), and DX12 `desired_maximum_frame_latency = 2` (`neon_sunset` tear-free).
   - Added first-class `sprite` billboard objects (`SceneObject.sprite` + `camerarelative` + `g_ViewRight/Up/Forward` + `billboard4`), eliminating the white square on `ricepod` (`11/11` WE shaders, `fallback=0`).

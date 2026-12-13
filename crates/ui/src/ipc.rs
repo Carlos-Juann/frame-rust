@@ -12,7 +12,9 @@ use frame_scene::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::catalog::CatalogItem;
 use crate::supervisor::SupervisorStatus;
+use crate::updater::UpdateCheckResult;
 use crate::window::WindowsAccentPalette;
 use crate::workshop::WorkshopQuery;
 
@@ -90,6 +92,9 @@ pub enum UiRequest {
         close_to_tray: Option<bool>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
+        /// Automatically check GitHub Releases for updates on startup.
+        #[serde(default)]
+        check_for_updates: Option<bool>,
         /// Playlist auto-rotation interval in minutes (`0` = disabled).
         playlist_interval_minutes: Option<u32>,
         /// Rotate only through Favorite wallpapers.
@@ -130,6 +135,40 @@ pub enum UiRequest {
         /// Steam Workshop `publishedfileid`.
         id: String,
     },
+    /// Open a Steam Workshop item page in the default web browser (`steamcommunity.com`).
+    OpenSteamWorkshopBrowser {
+        /// Steam Workshop `publishedfileid`.
+        id: String,
+    },
+    /// Install (and optionally immediately apply) a Free Open Catalog wallpaper by slug ID.
+    InstallCatalogItem {
+        /// Free Catalog slug ID (e.g. `"aurora-borealis"`).
+        id: String,
+        /// Immediately apply on the desktop after installing.
+        #[serde(default)]
+        apply: bool,
+    },
+    /// Manually trigger a GitHub Releases update check.
+    CheckForUpdates,
+    /// Download and launch a newer `.msi` installer (or open the release page).
+    InstallUpdate {
+        /// Direct GitHub `.msi` download URL, if available.
+        #[serde(default)]
+        msi_url: Option<String>,
+        /// Suggested `.msi` filename.
+        #[serde(default)]
+        msi_name: Option<String>,
+        /// Fallback GitHub release HTML URL.
+        #[serde(default)]
+        release_url: Option<String>,
+    },
+    /// Open a validated `https://` or `steam://` URL in the OS handler.
+    OpenExternalUrl {
+        /// Target URL.
+        url: String,
+    },
+    /// Open the `%LOCALAPPDATA%\frame-rust\logs` diagnostics directory in File Explorer.
+    OpenLogsFolder,
     /// Open a folder in Windows Explorer (`explorer.exe`).
     OpenFolder {
         /// Folder path on disk.
@@ -155,6 +194,14 @@ pub struct UiStateSnapshot {
     pub accent: WindowsAccentPalette,
     /// Path to `settings.json` on disk.
     pub config_path: String,
+    /// Compiled `frame-rust` semantic version (e.g. `"1.0.0"`).
+    pub app_version: String,
+    /// Whether a local Steam Wallpaper Engine installation/workshop folder was detected.
+    pub we_installed: bool,
+    /// Built-in 100% free MIT live wallpaper catalog entries.
+    pub catalog: Vec<CatalogItem>,
+    /// Latest auto-update check snapshot, if completed.
+    pub update_info: Option<UpdateCheckResult>,
     /// Optional transient feedback banner message.
     pub toast: Option<UiToast>,
 }
@@ -293,6 +340,8 @@ pub struct UiSettingsDto {
     pub close_to_tray: bool,
     /// Launch minimized in tray when signing into Windows.
     pub start_with_windows: bool,
+    /// Automatically check GitHub Releases for newer versions on startup.
+    pub check_for_updates: bool,
     /// Automatic playlist rotation interval in minutes (`0` = Off).
     pub playlist_interval_minutes: u32,
     /// Rotate only Favorite wallpapers.
@@ -317,6 +366,7 @@ impl From<&AppSettings> for UiSettingsDto {
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
+            check_for_updates: s.check_for_updates,
             playlist_interval_minutes: s.playlist_interval_minutes,
             playlist_favorites_only: s.playlist_favorites_only,
             playlist_shuffle: s.playlist_shuffle,

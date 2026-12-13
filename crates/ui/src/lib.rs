@@ -5,11 +5,22 @@
 
 pub mod app;
 pub mod autostart;
+pub mod catalog;
 pub mod ipc;
 pub mod protocol;
 pub mod supervisor;
+pub mod updater;
 pub mod window;
 pub mod workshop;
+
+/// Returns the per-user diagnostics log directory (`%LOCALAPPDATA%\frame-rust\logs`).
+#[must_use]
+pub fn logs_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("logs")
+}
 
 pub use app::{UiApp, UiAppConfig};
 pub use supervisor::{SupervisorStatus, WallpaperSupervisor};

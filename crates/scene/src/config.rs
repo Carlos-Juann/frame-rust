@@ -59,6 +59,8 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
     pub start_with_windows: bool,
+    /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
+    pub check_for_updates: bool,
     /// Automatic playlist wallpaper rotation interval in minutes (`0` = disabled).
     pub playlist_interval_minutes: u32,
     /// Rotate only through Favorite wallpapers when playlist auto-cycle is enabled.
@@ -102,6 +104,7 @@ impl Default for AppSettings {
             high_perf_gpu: false,
             close_to_tray: true,
             start_with_windows: false,
+            check_for_updates: true,
             playlist_interval_minutes: 0,
             playlist_favorites_only: false,
             playlist_shuffle: true,

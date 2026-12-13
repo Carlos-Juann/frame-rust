@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +19,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 const STEAM_HOST: &str = "steamcommunity.com";
@@ -199,38 +200,116 @@ pub fn fetch_workshop_page(
     }
 }
 
+/// Launches a validated `steam://` or `https://` URI using Win32 `ShellExecuteW` so the
+/// target application (Steam client or default browser) activates cleanly in the foreground.
+pub fn open_external_uri(uri: &str) -> Result<(), String> {
+    let trimmed = uri.trim();
+    if !(trimmed.starts_with("steam://") || trimmed.starts_with("https://")) {
+        return Err(format!("refusing unsupported URI scheme `{trimmed}`"));
+    }
+    let verb = encode_wide("open");
+    let target = encode_wide(trimmed);
+    // SAFETY: Valid NUL-terminated UTF-16 strings passed to `ShellExecuteW`.
+    let code = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR::from_raw(verb.as_ptr()),
+            PCWSTR::from_raw(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+    };
+    if code <= 32 {
+        return Err(format!(
+            "ShellExecuteW failed for `{trimmed}` (code={code})"
+        ));
+    }
+    Ok(())
+}
+
 /// Opens a Steam Workshop item directly in the user's installed Steam client via `steam://` URI
-/// so they can legally subscribe & download it with one click.
+/// so WE owners can legally subscribe & download it with one click.
 pub fn open_in_steam_client(workshop_id: &str) -> Result<(), String> {
     if !workshop_id.chars().all(|c| c.is_ascii_digit()) || workshop_id.is_empty() {
         return Err(format!("invalid Steam Workshop ID `{workshop_id}`"));
     }
-    let uri = format!("steam://url/CommunityFilePage/{workshop_id}");
-    Command::new("explorer.exe")
-        .arg(&uri)
-        .spawn()
-        .map_err(|e| format!("failed to launch Steam URI `{uri}`: {e}"))?;
-    Ok(())
+    open_external_uri(&format!("steam://url/CommunityFilePage/{workshop_id}"))
 }
 
-/// Lightweight snapshot watcher for `steamapps/workshop/content/431960` so newly subscribed
-/// Steam Workshop downloads automatically appear in `Installed` without manual Refresh.
+/// Opens a Steam Workshop item page in the user's default web browser (`steamcommunity.com`).
+pub fn open_in_browser(workshop_id: &str) -> Result<(), String> {
+    if !workshop_id.chars().all(|c| c.is_ascii_digit()) || workshop_id.is_empty() {
+        return Err(format!("invalid Steam Workshop ID `{workshop_id}`"));
+    }
+    open_external_uri(&format!(
+        "https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
+    ))
+}
+
+/// Lightweight snapshot watcher for `steamapps/workshop/content/431960` and
+/// `steamapps/workshop/downloads/431960` so newly subscribed Steam Workshop downloads
+/// report live download activity and automatically appear in `Installed` without manual Refresh.
 #[derive(Debug, Default)]
 pub struct WorkshopFolderWatcher {
     root: Option<PathBuf>,
+    downloads_root: Option<PathBuf>,
     known_ready_ids: BTreeSet<String>,
+    known_downloading_ids: BTreeSet<String>,
 }
 
 impl WorkshopFolderWatcher {
     /// Initializes the watcher from the detected Steam Workshop `431960` directory, if present.
     #[must_use]
     pub fn new(root: Option<PathBuf>) -> Self {
+        let downloads_root = root
+            .as_ref()
+            .and_then(|r| r.parent()) // content
+            .and_then(|p| p.parent()) // workshop
+            .map(|ws| ws.join("downloads").join("431960"));
         let mut w = Self {
             root,
+            downloads_root,
             known_ready_ids: BTreeSet::new(),
+            known_downloading_ids: BTreeSet::new(),
         };
         w.known_ready_ids = w.scan_ready_ids();
+        w.known_downloading_ids = w.scan_downloading_ids();
         w
+    }
+
+    /// Detects newly started Steam Workshop downloads in `steamapps/workshop/downloads/431960`.
+    pub fn poll_downloading(&mut self) -> Vec<String> {
+        let current = self.scan_downloading_ids();
+        if current == self.known_downloading_ids {
+            return Vec::new();
+        }
+        let started: Vec<String> = current
+            .difference(&self.known_downloading_ids)
+            .cloned()
+            .collect();
+        self.known_downloading_ids = current;
+        started
+    }
+
+    fn scan_downloading_ids(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let Some(ref root) = self.downloads_root else {
+            return out;
+        };
+        let Ok(entries) = fs::read_dir(root) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_digit())
+            {
+                out.insert(name.to_string());
+            }
+        }
+        out
     }
 
     /// Re-scans the Workshop directory and returns any newly completed Workshop item IDs

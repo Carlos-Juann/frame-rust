@@ -60,6 +60,13 @@
     draftProps: {},
     extraDirsDraft: [],
     toastTimer: null,
+    appVersion: "1.0.0",
+    weInstalled: false,
+    catalog: [],
+    catalogSelectedId: null,
+    discoverSource: "free",
+    updateInfo: null,
+    updateDismissed: false,
 
     // Installed / Favorites Filter Results drawer state
     libFilters: {
@@ -174,6 +181,15 @@
     state.settings = snapshot.settings || state.settings;
     state.status = snapshot.status || state.status;
     state.configPath = snapshot.configPath || state.configPath;
+    state.appVersion = snapshot.appVersion || state.appVersion;
+    state.weInstalled = Boolean(snapshot.weInstalled);
+    state.catalog = snapshot.catalog || [];
+    if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
+      state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
+    }
+    if (snapshot.updateInfo !== undefined) {
+      state.updateInfo = snapshot.updateInfo;
+    }
 
     if (state.settings) {
       state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
@@ -414,15 +430,161 @@
   }
 
   function renderAll() {
+    renderUpdateBanner();
     renderNavCounts();
     renderTopLiveStatus();
     renderGrid();
     renderInspector();
-    renderWorkshop();
+    renderDiscover();
     renderDisplays();
     renderSettings();
     renderStatusbar();
     updateFilterBadges();
+  }
+
+  function renderUpdateBanner() {
+    const banner = document.getElementById("update-banner");
+    const text = document.getElementById("update-banner-text");
+    const installBtn = document.getElementById("btn-update-install");
+    const upd = state.updateInfo;
+    if (!upd || !upd.updateAvailable || state.updateDismissed) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    text.textContent = `frame-rust ${upd.latestVersion || "update"} is available (current: v${state.appVersion})`;
+    installBtn.textContent = upd.msiUrl ? "Download & Install (.msi)" : "Open Download Page";
+  }
+
+  function setDiscoverSource(src) {
+    state.discoverSource = src === "workshop" ? "workshop" : "free";
+    document.querySelectorAll("#discover-source-pivot .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.discoverSrc === state.discoverSource);
+    });
+    const isWs = state.discoverSource === "workshop";
+    document.getElementById("ws-search-wrap").hidden = !isWs;
+    document.getElementById("ws-btn-search").hidden = !isWs;
+    document.getElementById("btn-ws-filters").hidden = !isWs;
+    document.getElementById("ws-sort").hidden = !isWs;
+    document.getElementById("ws-pager").hidden = !isWs;
+    document.getElementById("discover-free-note").hidden = isWs;
+    document.getElementById("ws-we-notice").hidden = !(isWs && !state.weInstalled);
+    const drawer = document.getElementById("ws-filter-drawer");
+    if (!isWs) {
+      drawer.hidden = true;
+    } else {
+      const btn = document.getElementById("btn-ws-filters");
+      drawer.hidden = !btn.classList.contains("is-open");
+      if (!state.workshop.loaded && !state.workshop.loading) {
+        fetchWorkshop(1);
+      }
+    }
+    renderDiscover();
+  }
+
+  function renderDiscover() {
+    if (state.discoverSource === "free") {
+      renderFreeCatalog();
+    } else {
+      renderWorkshop();
+    }
+  }
+
+  function renderFreeCatalog() {
+    const grid = document.getElementById("ws-grid");
+    const loading = document.getElementById("ws-loading");
+    const empty = document.getElementById("ws-empty");
+    loading.hidden = true;
+    grid.innerHTML = "";
+    empty.hidden = state.catalog.length > 0;
+
+    const frag = document.createDocumentFragment();
+    for (const item of state.catalog) {
+      const card = document.createElement("div");
+      card.className = "wp-card";
+      if (item.id === state.catalogSelectedId) card.classList.add("is-selected");
+      card.tabIndex = 0;
+
+      const img = document.createElement("img");
+      img.className = "wp-card-img";
+      img.src = item.previewDataUri;
+      img.alt = item.title;
+      card.appendChild(img);
+
+      const footer = document.createElement("div");
+      footer.className = "wp-card-footer";
+      if (item.installed) {
+        const dot = document.createElement("span");
+        dot.className = "card-live-dot";
+        dot.title = "Installed in library";
+        footer.appendChild(dot);
+      }
+      const t = document.createElement("div");
+      t.className = "wp-card-title";
+      t.textContent = item.title;
+      footer.appendChild(t);
+      card.appendChild(footer);
+
+      card.addEventListener("click", () => {
+        state.catalogSelectedId = item.id;
+        renderFreeCatalog();
+      });
+      card.addEventListener("dblclick", () => {
+        state.catalogSelectedId = item.id;
+        post({ cmd: "installCatalogItem", id: item.id, apply: true });
+      });
+
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+    renderFreeCatalogInspector();
+  }
+
+  function renderFreeCatalogInspector() {
+    const empty = document.getElementById("ws-insp-empty");
+    const body = document.getElementById("ws-insp-body");
+    const item = state.catalog.find((c) => c.id === state.catalogSelectedId);
+    if (!item) {
+      empty.hidden = false;
+      body.hidden = true;
+      return;
+    }
+    empty.hidden = true;
+    body.hidden = false;
+
+    const img = document.getElementById("ws-insp-preview");
+    if (img.src !== item.previewDataUri) img.src = item.previewDataUri;
+    img.alt = item.title;
+    document.getElementById("ws-insp-title").textContent = item.title;
+    document.getElementById("ws-insp-type").textContent = item.wallpaperType;
+    const resEl = document.getElementById("ws-insp-res");
+    resEl.hidden = false;
+    resEl.textContent = "Free · MIT";
+    document.getElementById("ws-insp-size").textContent = item.audioReactive ? "Audio Reactive" : "Interactive";
+    document.getElementById("ws-insp-subs").textContent = item.installed ? "Installed" : "Ready";
+    document.getElementById("ws-insp-desc").textContent = item.description || "";
+    document.getElementById("ws-insp-id").textContent = `Catalog ID: ${item.id}`;
+
+    const tagsEl = document.getElementById("ws-insp-tags");
+    tagsEl.innerHTML = "";
+    for (const tag of item.tags || []) {
+      const chip = document.createElement("span");
+      chip.className = "meta-chip";
+      chip.textContent = tag;
+      tagsEl.appendChild(chip);
+    }
+
+    const subBtn = document.getElementById("ws-btn-subscribe");
+    const browserBtn = document.getElementById("ws-btn-browser");
+    const hint = document.getElementById("ws-insp-hint");
+    browserBtn.hidden = true;
+    if (item.installed) {
+      subBtn.textContent = "Apply Wallpaper";
+      hint.textContent = "Installed locally — customizable colors & controls are available in Installed.";
+    } else {
+      subBtn.textContent = "Install & Apply";
+      hint.textContent = "Installs instantly into your library with 1 click — no Steam or Wallpaper Engine required.";
+    }
   }
 
   function renderNavCounts() {
@@ -731,13 +893,18 @@
     }
 
     const subBtn = document.getElementById("ws-btn-subscribe");
+    const browserBtn = document.getElementById("ws-btn-browser");
     const hint = document.getElementById("ws-insp-hint");
+    browserBtn.hidden = false;
     if (item.installed) {
       subBtn.textContent = "Apply Installed Wallpaper";
       hint.textContent = "Already downloaded in your local Steam Workshop library.";
+    } else if (!state.weInstalled) {
+      subBtn.textContent = "Open in Steam";
+      hint.textContent = "Steam requires owning Wallpaper Engine to subscribe to Workshop items. Try the Free Catalog tab for instant 1-click wallpapers.";
     } else {
       subBtn.textContent = "Subscribe in Steam";
-      hint.textContent = "Opens in your Steam client. Once subscribed, frame-rust automatically detects the download and adds it to Installed.";
+      hint.textContent = "Opens in your Steam client (or use Browser). Once subscribed, frame-rust detects the Steam download and adds it to Installed automatically.";
     }
   }
 
@@ -1095,7 +1262,20 @@
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
     document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
+    document.getElementById("set-check-updates").checked = state.settings.checkForUpdates !== false;
     document.getElementById("set-we-assets").value = state.settings.weAssetsOverride || "";
+    const updDesc = document.getElementById("update-status-desc");
+    if (state.updateInfo && !state.updateInfo.error) {
+      if (state.updateInfo.updateAvailable) {
+        updDesc.textContent = `Current v${state.appVersion} · Update ${state.updateInfo.latestVersion} available`;
+      } else {
+        updDesc.textContent = `frame-rust v${state.appVersion} · Up to date`;
+      }
+    } else if (state.updateInfo && state.updateInfo.error) {
+      updDesc.textContent = `frame-rust v${state.appVersion} · Check failed (offline or rate-limited)`;
+    } else {
+      updDesc.textContent = `frame-rust v${state.appVersion} · Queries GitHub Releases on startup`;
+    }
     renderExtraDirs();
   }
 
@@ -1158,9 +1338,7 @@
     if (isLib) {
       renderGrid();
     } else if (viewName === "discover") {
-      if (!state.workshop.loaded && !state.workshop.loading) {
-        fetchWorkshop(1);
-      }
+      setDiscoverSource(state.discoverSource);
     } else if (viewName === "displays") {
       requestAnimationFrame(renderDisplays);
     }
@@ -1376,8 +1554,51 @@
       if (state.workshop.page < state.workshop.totalPages) fetchWorkshop(state.workshop.page + 1);
     });
     document.getElementById("ws-btn-subscribe").addEventListener("click", () => {
+      if (state.discoverSource === "free") {
+        const item = state.catalog.find((c) => c.id === state.catalogSelectedId);
+        if (item) post({ cmd: "installCatalogItem", id: item.id, apply: true });
+        return;
+      }
       const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
       triggerWorkshopPrimaryAction(item);
+    });
+
+    document.getElementById("ws-btn-browser").addEventListener("click", () => {
+      const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
+      if (item) post({ cmd: "openSteamWorkshopBrowser", id: item.id });
+    });
+
+    document.querySelectorAll("#discover-source-pivot .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => setDiscoverSource(btn.dataset.discoverSrc));
+    });
+    document.getElementById("btn-switch-free-catalog").addEventListener("click", () => {
+      setDiscoverSource("free");
+    });
+
+    document.getElementById("btn-update-install").addEventListener("click", () => {
+      if (!state.updateInfo) return;
+      post({
+        cmd: "installUpdate",
+        msi_url: state.updateInfo.msiUrl || null,
+        msi_name: state.updateInfo.msiName || null,
+        release_url: state.updateInfo.releaseUrl || null,
+      });
+    });
+    document.getElementById("btn-update-notes").addEventListener("click", () => {
+      if (state.updateInfo && state.updateInfo.releaseUrl) {
+        post({ cmd: "openExternalUrl", url: state.updateInfo.releaseUrl });
+      }
+    });
+    document.getElementById("btn-update-dismiss").addEventListener("click", () => {
+      state.updateDismissed = true;
+      renderUpdateBanner();
+    });
+    document.getElementById("btn-check-updates").addEventListener("click", () => {
+      state.updateDismissed = false;
+      post({ cmd: "checkForUpdates" });
+    });
+    document.getElementById("btn-open-logs").addEventListener("click", () => {
+      post({ cmd: "openLogsFolder" });
     });
 
     document.querySelectorAll("#density-group .win-seg").forEach((btn) => {
@@ -1519,6 +1740,7 @@
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
         close_to_tray: document.getElementById("set-close-tray").checked,
         start_with_windows: document.getElementById("set-start-windows").checked,
+        check_for_updates: document.getElementById("set-check-updates").checked,
         playlist_interval_minutes: Number(document.getElementById("set-playlist-interval").value) || 0,
         playlist_favorites_only: document.getElementById("set-playlist-fav").checked,
         playlist_shuffle: document.getElementById("set-playlist-shuffle").checked,

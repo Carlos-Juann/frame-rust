@@ -102,6 +102,16 @@
       </div>
     </header>
 
+    <!-- Non-intrusive Auto-Update Banner (shown only when a newer GitHub Release exists) -->
+    <div class="update-banner" id="update-banner" hidden>
+      <span class="update-banner-text" id="update-banner-text">Update available</span>
+      <div class="update-banner-actions">
+        <button class="win-btn-accent btn-sm" id="btn-update-install">Download &amp; Install</button>
+        <button class="win-btn btn-sm" id="btn-update-notes">Release Notes</button>
+        <button class="update-dismiss" id="btn-update-dismiss" title="Dismiss">&times;</button>
+      </div>
+    </div>
+
     <!-- Main Content Surface -->
     <div class="content-frame">
       <!-- View 1: Installed & Favorites Library -->
@@ -269,11 +279,16 @@
         </aside>
       </main>
 
-      <!-- View 2: Steam Workshop Discover Browser with Authentic WE Filter Results Drawer -->
+      <!-- View 2: Dual-Source Discover (Free Open Catalog + Steam Workshop) -->
       <main class="view view-split" id="view-discover">
         <section class="library-pane">
           <div class="command-bar">
-            <div class="we-search">
+            <div class="win-pivot" id="discover-source-pivot">
+              <button class="win-seg is-active" data-discover-src="free" title="100% free open-source live wallpapers — instant 1-click install, no Steam required">Free Catalog</button>
+              <button class="win-seg" data-discover-src="workshop" title="Browse Wallpaper Engine Steam Workshop (requires Wallpaper Engine on Steam)">Steam Workshop</button>
+            </div>
+
+            <div class="we-search" id="ws-search-wrap" hidden>
               <input type="text" id="ws-search-input" placeholder="Search Steam Workshop…" autocomplete="off" spellcheck="false" />
               <button class="search-clear" id="ws-search-clear" title="Clear" hidden>&times;</button>
               <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -281,9 +296,9 @@
               </svg>
             </div>
 
-            <button class="win-btn-accent" id="ws-btn-search">Search</button>
+            <button class="win-btn-accent" id="ws-btn-search" hidden>Search</button>
 
-            <button class="filter-toggle-btn is-open" id="btn-ws-filters" title="Toggle Workshop Filter Results sidebar">
+            <button class="filter-toggle-btn is-open" id="btn-ws-filters" title="Toggle Workshop Filter Results sidebar" hidden>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M2 4H14M4 8H12M6 12H10" stroke-linecap="round"/>
               </svg>
@@ -292,23 +307,30 @@
 
             <div class="toolbar-spacer"></div>
 
-            <select class="win-select" id="ws-sort" aria-label="Workshop Sort">
+            <span class="discover-free-note" id="discover-free-note">MIT Open Catalog · Instant 1-Click Install</span>
+
+            <select class="win-select" id="ws-sort" aria-label="Workshop Sort" hidden>
               <option value="trend">Trending (7 Days)</option>
               <option value="toprated">Top Rated</option>
               <option value="totaluniquesubscribers">Most Subscribed</option>
               <option value="mostrecent">Most Recent</option>
             </select>
 
-            <div class="pager">
+            <div class="pager" id="ws-pager" hidden>
               <button class="win-btn btn-sm" id="ws-prev" disabled>Prev</button>
               <span class="pager-label" id="ws-page-label">Page 1</span>
               <button class="win-btn btn-sm" id="ws-next" disabled>Next</button>
             </div>
           </div>
 
+          <div class="ws-notice-bar" id="ws-we-notice" hidden>
+            <span>Steam Workshop subscriptions require a Wallpaper Engine license on Steam. Without one, use <strong>Free Catalog</strong> (instant 1-click install) or click <strong>Import</strong> to load your own Video, Web, or Image files.</span>
+            <button class="win-btn btn-sm" id="btn-switch-free-catalog">Open Free Catalog</button>
+          </div>
+
           <div class="pane-body-row">
             <!-- Wallpaper Engine-Style Collapsible Steam Workshop Filter Sidebar -->
-            <aside class="filter-drawer" id="ws-filter-drawer">
+            <aside class="filter-drawer" id="ws-filter-drawer" hidden>
               <button class="win-btn-accent filter-reset-btn" id="ws-filter-reset">Reset Filters</button>
 
               <fieldset class="filter-box">
@@ -377,9 +399,12 @@
             </div>
 
             <div class="insp-card">
-              <button class="win-btn-accent" id="ws-btn-subscribe">Subscribe in Steam</button>
+              <div class="action-buttons">
+                <button class="win-btn-accent" id="ws-btn-subscribe">Install &amp; Apply</button>
+                <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser" hidden>Browser</button>
+              </div>
               <p class="ws-hint" id="ws-insp-hint">
-                Opens in your Steam client. Once subscribed, frame-rust automatically detects the download and adds it to Installed.
+                Installs instantly into your local library with zero external account required.
               </p>
             </div>
 
@@ -630,6 +655,38 @@
                 <button class="win-btn" id="btn-browse-dir">Add Folder…</button>
               </div>
               <ul class="dir-list" id="dir-list"></ul>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Updates &amp; Diagnostics</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M9 3V11M6 8L9 11L12 8M3.5 14.5H14.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Check for updates automatically</div>
+                  <div class="setting-desc" id="update-status-desc">frame-rust · Queries GitHub Releases on startup</div>
+                </div>
+              </div>
+              <div class="header-actions">
+                <button class="win-btn btn-sm" id="btn-check-updates">Check Now</button>
+                <label class="win-toggle"><input type="checkbox" id="set-check-updates" checked /><span class="win-toggle-track"></span></label>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M4 3H11L14 6V15H4V3Z" stroke-linejoin="round"/><path d="M6.5 9H11.5M6.5 12H10" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Diagnostic logs</div>
+                  <div class="setting-desc">Open rolling application logs for bug reports &amp; troubleshooting</div>
+                </div>
+              </div>
+              <button class="win-btn" id="btn-open-logs">Open Logs Folder</button>
             </div>
           </div>
         </div>

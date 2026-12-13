@@ -898,6 +898,47 @@ html, body {
 .ctx-item.is-danger { color: var(--status-error); }
 .ctx-sep { height: 1px; margin: 3px 6px; background: var(--stroke-subtle); }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  background: var(--accent-subtle);
+  border-bottom: 1px solid var(--stroke-subtle);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.update-banner[hidden] { display: none; }
+.update-banner-actions { display: flex; align-items: center; gap: 8px; }
+.update-dismiss {
+  width: 24px; height: 24px;
+  border: none; border-radius: 4px;
+  background: transparent; color: var(--text-secondary);
+  font-size: 16px; cursor: pointer;
+}
+.update-dismiss:hover { background: var(--control-hover); color: var(--text-primary); }
+
+.ws-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid var(--stroke-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.ws-notice-bar[hidden] { display: none; }
+.ws-notice-bar strong { color: var(--text-primary); font-weight: 600; }
+
+.discover-free-note {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.discover-free-note[hidden] { display: none; }
+
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }

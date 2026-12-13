@@ -2,28 +2,34 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows-ci:
-    name: Windows (fmt, clippy, test)
+  check-and-test:
+    name: Windows fmt + clippy + test
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace CI (fmt, clippy -D warnings, test)
-        shell: pwsh
-        run: cargo xtask ci
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny all warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
