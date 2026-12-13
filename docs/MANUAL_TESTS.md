@@ -2,7 +2,7 @@
 
 Some behaviors cannot be reliably verified in headless or sandboxed agent sessions because they depend on the live interactive Windows Explorer desktop (`Progman`/`SHELLDLL_DefView`/`WorkerW`), physical monitors, GPU drivers, and external local media/DLLs.
 
-Execute these commands from a normal Windows PowerShell terminal in `c:\Data\Projects\frame-rust` and record Pass/Fail.
+Execute these commands from a normal Windows PowerShell terminal in the repository root and record Pass/Fail.
 
 ---
 
@@ -53,9 +53,9 @@ cargo run --release -p frame-tools -- run-color --child-style layered --presenta
 
 ### Required External Files (Gitignored — Do Not Commit)
 1. **LGPL-2.1 `libmpv` DLL**: Place an LGPL-only Windows x64 `libmpv-2.dll` (or `mpv-2.dll`) at:
-   `c:\Data\Projects\frame-rust\third_party\mpv\libmpv-2.dll`
+   `third_party\mpv\libmpv-2.dll`
 2. **Sample Video Wallpaper Fixture**: Place a short 5–10s looping `.mp4` or `.webm` + minimal `project.json` at:
-   `c:\Data\Projects\frame-rust\tests\fixtures\video\sample_video\`
+   `tests\fixtures\video\sample_video\`
    (or pass any local `.mp4` path directly!)
 
 ### Commands to Run
@@ -88,7 +88,7 @@ cargo run --release -p frame-tools -- run-video tests/fixtures/video/sample_vide
 
 ### Required Local Fixture (Gitignored — Do Not Commit)
 Place a Wallpaper Engine web wallpaper folder (containing `project.json` + `index.html` and assets) at:
-`c:\Data\Projects\frame-rust\tests\fixtures\web\<wallpaper_folder>\`
+`tests\fixtures\web\<wallpaper_folder>\`
 
 ### Commands to Run
 ```powershell
@@ -117,7 +117,7 @@ cargo run --release -p frame-tools -- run-web tests/fixtures/web/<wallpaper_fold
 
 ### Required Local Fixture (Gitignored — Do Not Commit)
 Place a Wallpaper Engine scene wallpaper folder (containing `project.json` + `scene.pkg` or `scene.json`) at:
-`c:\Data\Projects\frame-rust\tests\fixtures\scene\<wallpaper_folder>\`
+`tests\fixtures\scene\<wallpaper_folder>\`
 
 ### Commands to Run
 ```powershell
@@ -159,7 +159,7 @@ cargo run --release -p frame-tools -- compare ref.png tests/output/s3_java_t0.pn
 
 ## Phase 4d — Particle Systems (Stage S4) & `.mdl` Puppet Mesh / Skeletal Animation (Stage S5)
 
-Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell to verify particles and animated puppets live behind your desktop icons (`Ctrl-C` to exit each test):
+Run these commands from the repository root in Windows PowerShell to verify particles and animated puppets live behind your desktop icons (`Ctrl-C` to exit each test):
 
 ```powershell
 # 1. Stray Feline (3085606089): 21-bone .mdl puppet + blinking/breathing/ears/head-sway + whisker sway + rain particles
@@ -182,7 +182,7 @@ cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\st
 
 ## Phase 4e — WASAPI Loopback Audio FFT (`frame-audio`), SceneScript (`frame-script`), `Text` Layers & Parity Fixes
 
-Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell (`Ctrl-C` to exit live desktop tests):
+Run these commands from the repository root in Windows PowerShell (`Ctrl-C` to exit live desktop tests):
 
 ```powershell
 # 1. Test live Windows WASAPI loopback audio spectrum (play music or YouTube while running!)
@@ -209,7 +209,7 @@ cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\st
 
 ## Phase 4f — Windows SMTC Media Integration, Scene Sound (`rodio`), Scripted Effect Uniforms, Lights & 3D Camera
 
-Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell (`Ctrl-C` to exit live desktop tests):
+Run these commands from the repository root in Windows PowerShell (`Ctrl-C` to exit live desktop tests):
 
 ```powershell
 # 1. Lofi Rainy Cabin (2447397404): Live ambient Lofi MP3 soundtrack (rodio) + live clock + 27 effects + rain & leaves
@@ -233,7 +233,7 @@ cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\st
 
 ## Phase 5 — Application Wallpapers, System Tray, Library Discovery, Persistent Config & Visual Polish
 
-Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell:
+Run these commands from the repository root in Windows PowerShell:
 
 ```powershell
 # 1. List all discovered Steam Workshop & local WE wallpapers in your library:

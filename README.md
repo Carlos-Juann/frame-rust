@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/status-v0.1.0--alpha-d97706.svg" alt="Status: v0.1.0-alpha" />
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(incl.%2024H2)-0078D4.svg" alt="Platform: Windows 10/11" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024" />
@@ -19,7 +20,9 @@
 
 `frame-rust` plays Wallpaper Engine **Scene** (2D and 3D `.pkg`/`.tex`/`.mdl`/`scene.json`), **Video**, **Web**, and **Application** wallpapers behind Windows desktop icons—including Windows 11 24H2's raised-desktop compositor—while prioritizing low RAM usage, iGPU-first scheduling, and zero idle overhead when fullscreen or maximized windows are active.
 
-No Wallpaper Engine assets, shaders, or binaries are bundled in this repository. Stock shaders and default presets are read at runtime from the user's own Steam installation.
+> **Early Alpha (`v0.1.0-alpha`):** Everyday Windows desktop playback (2D/3D Scenes, Video, Web, Application, multi-monitor, Workshop Discover, per-wallpaper Properties & Audio) is working and tested against real Wallpaper Engine. Features still on the roadmap include real-time 3D shadow maps (`LIGHTS_SHADOW_MAPPING`), SSAO, runtime `thisScene.createLayer` spawning, embedded MP4 `.tex` video textures, and a Windows auto-start toggle.
+>
+> **No proprietary assets bundled:** This repository contains zero Wallpaper Engine shaders, presets, or binaries. Stock shaders and Steam Workshop wallpapers are loaded at runtime from your own legal Steam Wallpaper Engine installation.
 
 ---
 
@@ -95,8 +98,8 @@ Measured on **Windows 11 Pro Build 26200** (`AMD Ryzen 9 8945H`, `AMD Radeon 780
 
 | Wallpaper Type | Implementation | Status |
 | --- | --- | --- |
-| **Scene (2D)** | Clean-room `.pkg` (`PKGV####`), `.tex` (`TEXV`/`TEXB0001–0004`, LZ4, BC1–BC3, R8/RG88, multi-page `TEXS` spritesheets), multi-pass `effect.json` FBO graphs, CPU/instanced particles (`sprite` & `spritetrail`), `.mdl` skeletal puppet warp (`SKINNING`), `fontdue` text layers, `rquickjs` SceneScript, WASAPI 2048-pt stereo FFT, Windows SMTC media metadata, `rodio` ambient sound, bloom | Working & visually verified against WE |
-| **Scene (3D)** | `MDLV0004`/`0014`/`0017`/`0019`/`0023`/`0026` multi-submesh loader, 3D camera objects & animated `camera.paths`, planar floor reflections (`_rt_Reflection`), on-demand `Depth32Float`, pre-baked `.tex` mipmaps, `#require LightingV1` direct PBR 4-light shading (`g_LightsColorPremultiplied` & `g_LightsColorRadius`), normal/emissive/PBR masks, distance fog, JSONC materials, `usershadervalues` & `USERCOLORBLEND` | Working (`LIGHTS_SHADOW_MAPPING` & `SCENESSAO` deferred) |
+| **Scene (2D)** | Clean-room `.pkg` (`PKGV####`), `.tex` (`TEXV`/`TEXB0001–0004`, LZ4, BC1–BC3, R8/RG88, multi-page `TEXS` spritesheets), multi-pass `effect.json` FBO graphs, CPU/instanced particles (`sprite` & `spritetrail`), `.mdl` skeletal puppet warp (`SKINNING`), `fontdue` text layers, interactive `rquickjs` SceneScript (`cursorDown`/`cursorUp`, cross-layer `getLayer` mutations, `localStorage`), WASAPI 2048-pt stereo FFT, Windows SMTC media metadata, `rodio` ambient sound, bloom | Working & visually verified against WE |
+| **Scene (3D)** | `MDLV0004`/`0014`/`0017`/`0019`/`0023`/`0026` multi-submesh loader, universal right-handed 3D camera rotation & animated `camera.paths`, planar floor reflections (`_rt_Reflection`), on-demand `Depth32Float`, pre-baked `.tex` mipmaps, `#require LightingV1` direct PBR 4-light shading (`g_LightsColorPremultiplied` & `g_LightsColorRadius`), normal/emissive/PBR masks, distance fog, JSONC materials, `usershadervalues` & `USERCOLORBLEND` | Working (`LIGHTS_SHADOW_MAPPING` & `SCENESSAO` deferred) |
 | **Video & Image** | Thin LGPL-safe dynamic `libmpv-2.dll` loader (`libloading`) with D3D11VA zero-copy hardware decoding (`gpu-next`) and `fill`/`fit`/`stretch`/`center` scaling | Working (requires user-supplied `libmpv-2.dll`) |
 | **Web** | Child WebView2 (`wry`) over `https://frame.localhost/` with WE JS API preload shim (`wallpaperPropertyListener`, audio listener, SMTC media events, directory queries, `--mute-audio`) | Working |
 | **Application** | Child `.exe` window reparenting behind desktop icons inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job Object (zero orphaned processes on exit) | Working |
@@ -104,7 +107,7 @@ Measured on **Windows 11 Pro Build 26200** (`AMD Ryzen 9 8945H`, `AMD Radeon 780
 ### Desktop Manager (`frame-ui`)
 
 - Native Win32 dark window (Windows 11 Mica/rounded corners, live DWM accent adaptation, mixed-DPI `WM_DPICHANGED`, native `IFileOpenDialog` file/folder pickers).
-- Wallpaper Engine–style single-row folder-tab bar (`Installed`, `Discover`, `Favorites`, `Import`, `Displays`, `Settings`) and collapsible **Filter Results** sidebar (`Type`, `Age Rating`, `Resolution`, `Genre`, `Audio`, `Customizable`).
+- Wallpaper Engine–style single-row folder-tab bar (`Installed`, `Discover`, `Favorites`, `Import`, `Displays`, `Settings`) and collapsible **Filter Results** sidebar (`Type`, `Age Rating`, `Resolution`, `Genre`, `Audio`, `Customizable`, **Hide Anime**).
 - Live **Steam Workshop Discover** browser over native `WinHttp` (zero API key) with 1-click `steam://` subscribe handoff and automatic local Workshop folder watching.
 - Per-wallpaper **Audio Mute & Volume** and dynamic `project.json` **Properties** editor (persisted to `%APPDATA%\frame-rust\settings.json`).
 - Independent per-monitor wallpaper workers, persistent **Playlist Auto-Cycle**, and a cropped copper-`F` system tray icon with left-click / right-click matte-dark custom popup menu.
@@ -140,11 +143,17 @@ frame-rust/
 ### Prerequisites
 
 - **Windows 10 or Windows 11** (including **24H2**).
-- **Rust** stable toolchain (`rust-toolchain.toml` pinned, edition 2024) + MSVC Build Tools.
 - **Wallpaper Engine** installed via Steam (auto-detected via `libraryfolders.vdf`; override anytime in Settings or via `--we-assets <path>`).
 - *(Optional, for video wallpapers)* Place an LGPL build of `libmpv-2.dll` in `third_party/mpv/` or next to the executables.
 
-### Build & Run
+### Option 1: Portable Release (No Rust Required)
+
+1. Download `frame-rust-v0.1.0-alpha-win64.zip` from **GitHub Releases** and extract both `frame-ui.exe` and `frame-tools.exe` into the same folder.
+2. Double-click `frame-ui.exe` to open the desktop manager (or run `frame-ui.exe --minimized` to start directly in the system tray).
+
+### Option 2: Build from Source
+
+Requires the **Rust** stable toolchain (`rust-toolchain.toml` pinned, edition 2024) + MSVC Build Tools:
 
 ```powershell
 # Build both the desktop GUI and isolated wallpaper worker
