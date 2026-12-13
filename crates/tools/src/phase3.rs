@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use frame_audio::WasapiLoopbackCapture;
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
 };
@@ -267,6 +268,9 @@ fn run_web_event_loop(
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
+    let audio_enabled = project.is_none_or(|p| p.general.supportsaudioprocessing);
+    let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
+    let mut sent_silent_audio = true;
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -333,11 +337,29 @@ fn run_web_event_loop(
             let _ = view.forward_mouse_move(cursor.local_px.0, cursor.local_px.1);
         }
 
+        if let Some(ref audio) = audio_capture
+            && !events.all_monitors_paused()
+        {
+            let snap = audio.snapshot();
+            if !snap.is_silent() || !sent_silent_audio {
+                let arr = snap.to_we_web_128();
+                for view in views.values() {
+                    if !view.is_paused() {
+                        let _ = view.push_audio_spectrum(&arr);
+                    }
+                }
+                sent_silent_audio = snap.is_silent();
+            }
+        }
+
         host.wait_for_events(if events.all_monitors_paused() {
             250
         } else {
             33
         });
+    }
+    if let Some(ref mut audio) = audio_capture {
+        audio.stop();
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use frame_audio::WasapiLoopbackCapture;
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
     enable_per_monitor_dpi_awareness,
@@ -339,6 +340,10 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     println!("Target FPS   : {fps} | Monitors: {}", bundle.surfaces.len());
     println!("Press Ctrl-C to exit cleanly.");
 
+    let mut audio_capture = bundle
+        .renderer
+        .uses_audio()
+        .then(WasapiLoopbackCapture::start);
     let start = Instant::now();
     let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
     let pause_poll_interval = Duration::from_millis(500);
@@ -378,6 +383,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
 
         let elapsed = start.elapsed().as_secs_f32();
+        if let Some(ref audio) = audio_capture {
+            bundle.renderer.set_audio_spectrum(audio.snapshot());
+        }
         let cursor = host.last_cursor().cloned();
         let mut any_rendered = false;
 
@@ -413,6 +421,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Some(ref mut audio) = audio_capture {
+        audio.stop();
+    }
     // Explicit teardown ordering: drop wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
     drop(bundle);
     drop(host);

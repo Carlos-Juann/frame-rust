@@ -1,6 +1,12 @@
 //! WASAPI loopback audio capture and FFT spectrum extraction matching
 //! Wallpaper Engine's 128-band stereo audio array format.
 
+pub mod fft;
+pub mod wasapi;
+
+pub use fft::{AudioSpectrumSnapshot, BANDS_PER_CHANNEL, FFT_SIZE, SpectrumAnalyzer};
+pub use wasapi::WasapiLoopbackCapture;
+
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]
 pub const fn crate_name() -> &'static str {

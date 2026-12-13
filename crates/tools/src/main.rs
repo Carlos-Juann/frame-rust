@@ -50,6 +50,7 @@ fn main() -> ExitCode {
         "run-scene" => phase4b::cmd_run_scene(&args[1..]),
         "run-web" => phase3::cmd_run_web(&args[1..]),
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
+        "probe-audio" => cmd_probe_audio(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -934,6 +935,35 @@ fn cmd_bench_video(args: &[String]) -> Result<(), String> {
         drop(win);
     }
 
+    Ok(())
+}
+
+fn cmd_probe_audio(args: &[String]) -> Result<(), String> {
+    let seconds = parse_u64_flag(args, "--seconds", 2).clamp(1, 30);
+    let mut cap = frame_audio::WasapiLoopbackCapture::start();
+    let start = Instant::now();
+    let mut max_peak = 0.0f32;
+    let mut ticks = 0u32;
+    println!("Probing Windows WASAPI loopback audio for {seconds}s...");
+    while start.elapsed() < Duration::from_secs(seconds) {
+        thread::sleep(Duration::from_millis(200));
+        let snap = cap.snapshot();
+        max_peak = max_peak.max(snap.peak);
+        let (l16, r16) = snap.downsample_16();
+        let l_avg: f32 = l16.iter().sum::<f32>() / 16.0;
+        let r_avg: f32 = r16.iter().sum::<f32>() / 16.0;
+        ticks += 1;
+        println!(
+            "  [{:2}] peak={:.4}  L_avg={:.4}  R_avg={:.4}  silent={}",
+            ticks,
+            snap.peak,
+            l_avg,
+            r_avg,
+            snap.is_silent()
+        );
+    }
+    cap.stop();
+    println!("WASAPI probe complete: ticks={ticks}, max_peak={max_peak:.4}");
     Ok(())
 }
 

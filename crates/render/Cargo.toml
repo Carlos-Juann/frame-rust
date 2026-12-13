@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+frame-audio = { version = "0.1.0", path = "../audio" }
 frame-pkg = { version = "0.1.0", path = "../pkg" }
 frame-scene = { version = "0.1.0", path = "../scene" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

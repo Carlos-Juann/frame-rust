@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 ctrlc = "3.5.4"
+frame-audio = { version = "0.1.0", path = "../audio" }
 frame-desktop-host = { path = "../desktop-host" }
 frame-pkg = { path = "../pkg" }
 frame-render = { path = "../render" }

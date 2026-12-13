@@ -1,0 +1,422 @@
+//! Windows WASAPI loopback audio capture (`AUDCLNT_STREAMFLAGS_LOOPBACK`) with
+//! RAII COM lifecycle management, near-zero idle CPU usage, and device-change recovery.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
+use windows::core::GUID;
+
+use crate::fft::{AudioSpectrumSnapshot, SpectrumAnalyzer};
+
+/// `WAVE_FORMAT_PCM` (`0x0001`).
+const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+/// `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`).
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+/// `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`).
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`00000003-0000-0010-8000-00aa00389b71`).
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+/// `KSDATAFORMAT_SUBTYPE_PCM` (`00000001-0000-0010-8000-00aa00389b71`).
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
+/// RAII guard for COM apartment initialization on the WASAPI worker thread.
+struct ComApartmentGuard {
+    should_uninit: bool,
+}
+
+impl ComApartmentGuard {
+    fn init_mta() -> Result<Self, String> {
+        // SAFETY: `CoInitializeEx(None, COINIT_MULTITHREADED)` initializes COM on the current
+        // worker thread and is paired with `CoUninitialize()` in `Drop`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed: {hr:?}"))
+        }
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired with a successful `CoInitializeEx` call on the same thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// RAII guard for COM task-memory buffers returned by `IAudioClient::GetMixFormat`.
+struct CoTaskMemGuard<T> {
+    ptr: *mut T,
+}
+
+impl<T> CoTaskMemGuard<T> {
+    const fn new(ptr: *mut T) -> Self {
+        Self { ptr }
+    }
+
+    const fn as_ptr(&self) -> *const T {
+        self.ptr
+    }
+}
+
+impl<T> Drop for CoTaskMemGuard<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr` was allocated by COM (`CoTaskMemAlloc` inside `GetMixFormat`)
+            // and is freed exactly once here.
+            unsafe {
+                CoTaskMemFree(Some(self.ptr.cast::<c_void>()));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleEncoding {
+    Float32,
+    Int16,
+    Unsupported,
+}
+
+/// Live background WASAPI loopback capture producing Wallpaper Engine–compatible stereo FFT data.
+pub struct WasapiLoopbackCapture {
+    stop: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<AudioSpectrumSnapshot>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WasapiLoopbackCapture {
+    /// Starts capturing the default Windows render endpoint in loopback mode on a low-overhead
+    /// background thread.
+    ///
+    /// Never fails hard if no audio device is present: it simply reports silence and retries
+    /// periodically until a render endpoint becomes available.
+    #[must_use]
+    pub fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(Mutex::new(AudioSpectrumSnapshot::SILENT));
+
+        let stop_bg = Arc::clone(&stop);
+        let snap_bg = Arc::clone(&snapshot);
+        let thread = thread::Builder::new()
+            .name("frame-audio-wasapi".to_string())
+            .spawn(move || capture_thread_main(stop_bg, snap_bg))
+            .ok();
+
+        Self {
+            stop,
+            snapshot,
+            thread,
+        }
+    }
+
+    /// Returns the latest stereo 64-band FFT spectrum snapshot (non-blocking, fast copy).
+    #[must_use]
+    pub fn snapshot(&self) -> AudioSpectrumSnapshot {
+        self.snapshot
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(AudioSpectrumSnapshot::SILENT)
+    }
+
+    /// Signals the background capture thread to stop and waits for clean shutdown.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WasapiLoopbackCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn capture_thread_main(stop: Arc<AtomicBool>, shared_snap: Arc<Mutex<AudioSpectrumSnapshot>>) {
+    let Ok(_com) = ComApartmentGuard::init_mta() else {
+        tracing::warn!("WASAPI audio thread failed to initialize COM; audio spectrum disabled");
+        return;
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        if let Err(err) = run_capture_session(&stop, &shared_snap) {
+            tracing::debug!(error = %err, "WASAPI loopback session ended; retrying if active");
+            if let Ok(mut guard) = shared_snap.lock() {
+                *guard = AudioSpectrumSnapshot::SILENT;
+            }
+            // Wait up to 1s before attempting to re-open the default render endpoint.
+            for _ in 0..20 {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn run_capture_session(
+    stop: &Arc<AtomicBool>,
+    shared_snap: &Arc<Mutex<AudioSpectrumSnapshot>>,
+) -> Result<(), String> {
+    // SAFETY: COM is initialized on this thread via `ComApartmentGuard`.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
+
+    // SAFETY: `enumerator` is a valid COM interface pointer.
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+
+    // SAFETY: `device` is a valid `IMMDevice` interface pointer.
+    let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("IMMDevice::Activate(IAudioClient): {e}"))?;
+
+    // SAFETY: `GetMixFormat` returns a COM-allocated `WAVEFORMATEX*` freed by `CoTaskMemGuard`.
+    let raw_fmt = unsafe { audio_client.GetMixFormat() }
+        .map_err(|e| format!("IAudioClient::GetMixFormat: {e}"))?;
+    let fmt_guard = CoTaskMemGuard::new(raw_fmt);
+
+    // SAFETY: `raw_fmt` is non-null after `GetMixFormat` succeeded; reading packed struct fields
+    // via `read_unaligned` is safe regardless of struct alignment.
+    let (channels, sample_rate, bits_per_sample, encoding) =
+        unsafe { inspect_wave_format(fmt_guard.as_ptr()) };
+    if channels == 0 || encoding == SampleEncoding::Unsupported {
+        return Err(format!(
+            "Unsupported WASAPI mix format (ch={channels}, sr={sample_rate}, bps={bits_per_sample})"
+        ));
+    }
+
+    // 100 ms buffer (100-ns reference time units: 1_000_000 = 100 ms).
+    let buffer_duration_hns: i64 = 1_000_000;
+    // SAFETY: `fmt_guard.as_ptr()` is valid for the duration of `Initialize`.
+    unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            buffer_duration_hns,
+            0,
+            fmt_guard.as_ptr(),
+            None,
+        )
+    }
+    .map_err(|e| format!("IAudioClient::Initialize(LOOPBACK): {e}"))?;
+
+    // SAFETY: `audio_client` was successfully initialized above.
+    let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
+        .map_err(|e| format!("IAudioClient::GetService(IAudioCaptureClient): {e}"))?;
+
+    // SAFETY: Starts WASAPI loopback capture on the initialized client.
+    unsafe { audio_client.Start() }.map_err(|e| format!("IAudioClient::Start: {e}"))?;
+
+    let mut analyzer = SpectrumAnalyzer::new(sample_rate);
+    let mut scratch_lr: Vec<f32> = Vec::with_capacity(4096);
+    let mut was_silent = true;
+
+    while !stop.load(Ordering::Acquire) {
+        let mut received_audio = false;
+
+        loop {
+            // SAFETY: `capture_client` is active and valid on this COM thread.
+            let packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                    // SAFETY: Stop client before dropping and reconnecting.
+                    let _ = unsafe { audio_client.Stop() };
+                    return Err("audio device invalidated".to_string());
+                }
+                Err(e) => {
+                    // SAFETY: Best-effort stop on unexpected capture error.
+                    let _ = unsafe { audio_client.Stop() };
+                    return Err(format!("GetNextPacketSize: {e}"));
+                }
+            };
+            if packet_frames == 0 {
+                break;
+            }
+
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            let mut num_frames: u32 = 0;
+            let mut flags: u32 = 0;
+
+            // SAFETY: Output pointers are valid stack locations; `ReleaseBuffer` is called right after.
+            let get_res = unsafe {
+                capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            };
+            if let Err(e) = get_res {
+                // SAFETY: Best-effort stop on buffer acquisition failure.
+                let _ = unsafe { audio_client.Stop() };
+                return Err(format!("GetBuffer: {e}"));
+            }
+
+            let frames = num_frames as usize;
+            let silent_flag = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+            if frames > 0 {
+                if silent_flag || data_ptr.is_null() {
+                    analyzer.push_silence(frames);
+                } else {
+                    scratch_lr.clear();
+                    // SAFETY: WASAPI guarantees `data_ptr` holds `frames * channels * (bits_per_sample / 8)`
+                    // valid bytes until `ReleaseBuffer(num_frames)` is called below.
+                    unsafe {
+                        decode_to_stereo_f32(data_ptr, frames, channels, encoding, &mut scratch_lr);
+                    }
+                    analyzer.push_stereo(&scratch_lr);
+                    received_audio = true;
+                }
+            }
+
+            // SAFETY: Releases the exact buffer acquired from `GetBuffer` above.
+            let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
+        }
+
+        if received_audio {
+            let snap = analyzer.compute_snapshot();
+            was_silent = snap.is_silent();
+            if let Ok(mut guard) = shared_snap.lock() {
+                *guard = snap;
+            }
+        } else if !was_silent {
+            // Smoothly decay bars to zero, then skip FFT work entirely during silence (`0%` CPU).
+            let snap = analyzer.decay_silence();
+            was_silent = snap.is_silent();
+            if let Ok(mut guard) = shared_snap.lock() {
+                *guard = snap;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(16));
+    }
+
+    // SAFETY: Cleanly stops the active audio stream before releasing COM interfaces.
+    let _ = unsafe { audio_client.Stop() };
+    Ok(())
+}
+
+/// Inspects a COM `WAVEFORMATEX*` (and optional `WAVEFORMATEXTENSIBLE` subformat GUID).
+///
+/// # Safety
+/// `ptr` must point to a valid `WAVEFORMATEX` (and `WAVEFORMATEXTENSIBLE` when `wFormatTag == 0xFFFE`).
+unsafe fn inspect_wave_format(ptr: *const WAVEFORMATEX) -> (usize, u32, u16, SampleEncoding) {
+    // SAFETY: Caller guarantees `ptr` points to a valid `WAVEFORMATEX`.
+    let base = unsafe { std::ptr::read_unaligned(ptr) };
+    let channels = base.nChannels as usize;
+    let sample_rate = base.nSamplesPerSec;
+    let bits = base.wBitsPerSample;
+
+    let encoding = match base.wFormatTag {
+        WAVE_FORMAT_IEEE_FLOAT_TAG if bits == 32 => SampleEncoding::Float32,
+        WAVE_FORMAT_PCM_TAG if bits == 16 => SampleEncoding::Int16,
+        WAVE_FORMAT_EXTENSIBLE_TAG if base.cbSize >= 22 => {
+            // SAFETY: `wFormatTag == WAVE_FORMAT_EXTENSIBLE` and `cbSize >= 22` guarantees
+            // a full `WAVEFORMATEXTENSIBLE` struct is readable at `ptr`.
+            let ext = unsafe { std::ptr::read_unaligned(ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
+            let sub = ext.SubFormat;
+            if sub == SUBTYPE_IEEE_FLOAT && bits == 32 {
+                SampleEncoding::Float32
+            } else if sub == SUBTYPE_PCM && bits == 16 {
+                SampleEncoding::Int16
+            } else {
+                SampleEncoding::Unsupported
+            }
+        }
+        _ => SampleEncoding::Unsupported,
+    };
+
+    (channels, sample_rate, bits, encoding)
+}
+
+/// Converts raw interleaved WASAPI capture frames into interleaved stereo `f32` (`[-1, 1]`).
+///
+/// # Safety
+/// `data_ptr` must be valid for `frames * channels * sample_bytes` bytes.
+unsafe fn decode_to_stereo_f32(
+    data_ptr: *const u8,
+    frames: usize,
+    channels: usize,
+    encoding: SampleEncoding,
+    out_lr: &mut Vec<f32>,
+) {
+    out_lr.reserve(frames * 2);
+    match encoding {
+        SampleEncoding::Float32 => {
+            let total_bytes = frames * channels * 4;
+            // SAFETY: Caller guarantees `data_ptr` has `total_bytes` valid readable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(data_ptr, total_bytes) };
+            for f in 0..frames {
+                let base = f * channels * 4;
+                let l = f32::from_le_bytes([
+                    bytes[base],
+                    bytes[base + 1],
+                    bytes[base + 2],
+                    bytes[base + 3],
+                ]);
+                let r = if channels >= 2 {
+                    f32::from_le_bytes([
+                        bytes[base + 4],
+                        bytes[base + 5],
+                        bytes[base + 6],
+                        bytes[base + 7],
+                    ])
+                } else {
+                    l
+                };
+                out_lr.push(l);
+                out_lr.push(r);
+            }
+        }
+        SampleEncoding::Int16 => {
+            let total_bytes = frames * channels * 2;
+            // SAFETY: Caller guarantees `data_ptr` has `total_bytes` valid readable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(data_ptr, total_bytes) };
+            const INV_I16: f32 = 1.0 / 32768.0;
+            for f in 0..frames {
+                let base = f * channels * 2;
+                let l = f32::from(i16::from_le_bytes([bytes[base], bytes[base + 1]])) * INV_I16;
+                let r = if channels >= 2 {
+                    f32::from(i16::from_le_bytes([bytes[base + 2], bytes[base + 3]])) * INV_I16
+                } else {
+                    l
+                };
+                out_lr.push(l);
+                out_lr.push(r);
+            }
+        }
+        SampleEncoding::Unsupported => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasapi_loopback_capture_starts_polls_and_shuts_down_cleanly() {
+        let mut cap = WasapiLoopbackCapture::start();
+        thread::sleep(Duration::from_millis(60));
+        let snap = cap.snapshot();
+        assert!(snap.peak.is_finite());
+        assert!(snap.peak >= 0.0);
+        cap.stop();
+    }
+}

@@ -542,6 +542,10 @@ dependencies = [
 [[package]]
 name = "frame-audio"
 version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows 0.101.0",
+]
 
 [[package]]
 name = "frame-desktop-host"
@@ -564,6 +568,7 @@ dependencies = [
 name = "frame-render"
 version = "0.1.0"
 dependencies = [
+ "frame-audio",
  "frame-pkg",
  "frame-scene",
  "image",
@@ -592,6 +597,7 @@ name = "frame-tools"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "frame-audio",
  "frame-desktop-host",
  "frame-pkg",
  "frame-render",

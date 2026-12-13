@@ -10,11 +10,13 @@
 //! - Deterministic off-screen PNG export (`render_to_png`) and live multi-monitor
 //!   DX12 DirectComposition swapchains (`SceneMonitorSurface`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
 
+use frame_audio::AudioSpectrumSnapshot;
 use frame_pkg::{MdlFile, TexFile};
 use frame_scene::{
     DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass, ModelDefinition,
@@ -376,6 +378,8 @@ pub struct SceneRenderer {
     scene_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
     nodes: Vec<SceneNode>,
+    uses_audio: bool,
+    audio_spectrum: RefCell<AudioSpectrumSnapshot>,
     report: SceneLoadReport,
 }
 
@@ -983,6 +987,17 @@ impl SceneRenderer {
             effects_skipped: stats.effects_skipped,
         };
 
+        let uses_audio = nodes.iter().any(|n| match n {
+            SceneNode::Image(layer) => layer.passes.iter().any(|p| {
+                p.vs_meta
+                    .uniforms
+                    .iter()
+                    .chain(p.fs_meta.uniforms.iter())
+                    .any(|u| u.name.starts_with("g_AudioSpectrum"))
+            }),
+            SceneNode::Particle(_) => false,
+        });
+
         Ok(Self {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
@@ -997,8 +1012,21 @@ impl SceneRenderer {
             scene_rt,
             scene_blit,
             nodes,
+            uses_audio,
+            audio_spectrum: RefCell::new(AudioSpectrumSnapshot::SILENT),
             report,
         })
+    }
+
+    /// Returns `true` if any compiled shader in this scene references `g_AudioSpectrum*` uniforms.
+    #[must_use]
+    pub const fn uses_audio(&self) -> bool {
+        self.uses_audio
+    }
+
+    /// Updates the live stereo audio spectrum snapshot consumed by `g_AudioSpectrum*` shader uniforms.
+    pub fn set_audio_spectrum(&self, snapshot: AudioSpectrumSnapshot) {
+        *self.audio_spectrum.borrow_mut() = snapshot;
     }
 
     /// Returns the load summary report (layers, textures, compiled effects, skipped items).
@@ -1231,6 +1259,7 @@ impl SceneRenderer {
                     }
                 };
 
+                let audio_snap = *self.audio_spectrum.borrow();
                 let ctx = UniformEvalContext {
                     mvp: pass_mvp,
                     effect_mvp: world_mvp,
@@ -1245,6 +1274,7 @@ impl SceneRenderer {
                     textures: &cpass.textures,
                     constants: &cpass.constants,
                     bones_std140: puppet_bones_bytes.as_deref(),
+                    audio: &audio_snap,
                 };
 
                 if let Some(ubo) = &cpass.vs_ubo {
@@ -2336,6 +2366,7 @@ struct UniformEvalContext<'a> {
     textures: &'a [Arc<GpuTexture>],
     constants: &'a BTreeMap<String, Value>,
     bones_std140: Option<&'a [u8]>,
+    audio: &'a AudioSpectrumSnapshot,
 }
 
 fn pack_uniform_buffer(
@@ -2374,6 +2405,28 @@ fn pack_uniform_buffer(
                 for i in 0..count {
                     write_f32s(&mut buf, off + i * 16, &[1.0]);
                 }
+            }
+            "g_AudioSpectrum16Left" => {
+                let (l, _) = ctx.audio.downsample_16();
+                write_std140_float_array(&mut buf, off, u.size as usize, &l);
+            }
+            "g_AudioSpectrum16Right" => {
+                let (_, r) = ctx.audio.downsample_16();
+                write_std140_float_array(&mut buf, off, u.size as usize, &r);
+            }
+            "g_AudioSpectrum32Left" => {
+                let (l, _) = ctx.audio.downsample_32();
+                write_std140_float_array(&mut buf, off, u.size as usize, &l);
+            }
+            "g_AudioSpectrum32Right" => {
+                let (_, r) = ctx.audio.downsample_32();
+                write_std140_float_array(&mut buf, off, u.size as usize, &r);
+            }
+            "g_AudioSpectrum64Left" => {
+                write_std140_float_array(&mut buf, off, u.size as usize, &ctx.audio.left_64);
+            }
+            "g_AudioSpectrum64Right" => {
+                write_std140_float_array(&mut buf, off, u.size as usize, &ctx.audio.right_64);
             }
             "g_Texture0Rotation" => write_f32s(&mut buf, off, &[1.0, 0.0, 0.0, 1.0]),
             "g_Texture0Translation" => write_f32s(&mut buf, off, &[0.0, 0.0]),
@@ -2480,6 +2533,14 @@ fn write_bytes(dst: &mut [u8], offset: usize, src: &[u8]) {
 fn write_f32s(dst: &mut [u8], offset: usize, vals: &[f32]) {
     for (i, v) in vals.iter().enumerate() {
         write_bytes(dst, offset + i * 4, &v.to_le_bytes());
+    }
+}
+
+/// Writes a GLSL `std140` `float[N]` array where each scalar element has a 16-byte stride.
+fn write_std140_float_array(dst: &mut [u8], offset: usize, max_bytes: usize, vals: &[f32]) {
+    let slots = (max_bytes / 16).min(vals.len());
+    for (i, &v) in vals.iter().take(slots).enumerate() {
+        write_bytes(dst, offset + i * 16, &v.to_le_bytes());
     }
 }
 
