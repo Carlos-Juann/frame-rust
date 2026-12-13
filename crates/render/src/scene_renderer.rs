@@ -671,6 +671,10 @@ struct CompiledPass {
     fs_uniforms: CompactStageUniforms,
     vs_ubo: Option<wgpu::Buffer>,
     fs_ubo: Option<wgpu::Buffer>,
+    /// Last uploaded VS UBO bytes so static passes skip redundant per-frame `queue.write_buffer`.
+    last_vs_ubo: RefCell<Vec<u8>>,
+    /// Last uploaded FS UBO bytes so static passes skip redundant per-frame `queue.write_buffer`.
+    last_fs_ubo: RefCell<Vec<u8>>,
     vs_bind_group: wgpu::BindGroup,
     fs_bind_group: wgpu::BindGroup,
     /// Optional per-page fragment bind groups for multi-page `TEXS` spritesheets (`image_id > 0`).
@@ -2866,7 +2870,12 @@ impl SceneRenderer {
                                     &ctx,
                                     &mut ubo_buf,
                                 );
-                                gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                                upload_ubo_if_changed(
+                                    gpu.queue(),
+                                    ubo,
+                                    &sub.pass.last_vs_ubo,
+                                    &ubo_buf,
+                                );
                             }
                             if let Some(ubo) = &sub.pass.fs_ubo {
                                 pack_uniform_buffer_into(
@@ -2875,7 +2884,12 @@ impl SceneRenderer {
                                     &ctx,
                                     &mut ubo_buf,
                                 );
-                                gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                                upload_ubo_if_changed(
+                                    gpu.queue(),
+                                    ubo,
+                                    &sub.pass.last_fs_ubo,
+                                    &ubo_buf,
+                                );
                             }
                             pending_draws.push(SceneOutputDraw::ModelSubmesh { submesh: sub });
                         }
@@ -3171,7 +3185,7 @@ impl SceneRenderer {
                             &ctx,
                             &mut ubo_buf,
                         );
-                        gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                        upload_ubo_if_changed(gpu.queue(), ubo, &cpass.last_vs_ubo, &ubo_buf);
                     }
                     if let Some(ubo) = &cpass.fs_ubo {
                         pack_uniform_buffer_into(
@@ -3180,7 +3194,7 @@ impl SceneRenderer {
                             &ctx,
                             &mut ubo_buf,
                         );
-                        gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                        upload_ubo_if_changed(gpu.queue(), ubo, &cpass.last_fs_ubo, &ubo_buf);
                     }
 
                     let active_fs_page = if pass_idx == 0 { ss_page } else { 0 };
@@ -4960,6 +4974,8 @@ fn build_compiled_pass(
         },
         vs_ubo,
         fs_ubo,
+        last_vs_ubo: RefCell::new(Vec::new()),
+        last_fs_ubo: RefCell::new(Vec::new()),
         vs_bind_group,
         fs_bind_group,
         page_fs_bind_groups,
@@ -4970,6 +4986,23 @@ fn build_compiled_pass(
         target,
         pre_copy,
     })
+}
+
+/// Uploads `packed` into `ubo` only when its exact byte contents differ from the previous frame,
+/// avoiding redundant DX12/Vulkan staging-ring writes on static layers and meshes.
+fn upload_ubo_if_changed(
+    queue: &wgpu::Queue,
+    ubo: &wgpu::Buffer,
+    cache: &RefCell<Vec<u8>>,
+    packed: &[u8],
+) {
+    let mut prev = cache.borrow_mut();
+    if prev.as_slice() == packed {
+        return;
+    }
+    prev.clear();
+    prev.extend_from_slice(packed);
+    queue.write_buffer(ubo, 0, packed);
 }
 
 fn create_scene_blit_pass(

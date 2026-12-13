@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use frame_desktop_host::{
     SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, enumerate_monitors,
+    trim_process_working_set,
 };
 use frame_scene::{AppSettings, normalize_wallpaper_key, scan_wallpaper_library};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -339,6 +340,7 @@ impl UiApp {
                     if self.settings.close_to_tray && self.tray.is_some() {
                         tracing::info!("closing UI window to system tray (0 MB UI RAM)");
                         self.session = None;
+                        trim_process_working_set();
                     } else {
                         self.running = false;
                     }
