@@ -20,6 +20,7 @@ fn main() {
             search: String::new(),
             wallpaper_type: String::new(),
             age_rating: "Everyone".to_string(),
+            required_tags: Vec::new(),
             page: 1,
         };
         let res = frame_ui::workshop::fetch_workshop_page(&q, &std::collections::BTreeSet::new());

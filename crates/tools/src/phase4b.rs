@@ -363,6 +363,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
+        target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
     };
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
 

@@ -517,6 +517,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         pause_policy,
         enable_raw_mouse_input: true,
         synthetic_host: synthetic,
+        target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
     };
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
 
@@ -720,6 +721,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
+        target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
     })
     .map_err(|e| e.to_string())?;
 

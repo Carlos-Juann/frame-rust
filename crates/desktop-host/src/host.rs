@@ -91,7 +91,7 @@ impl HostFrameEvents {
 }
 
 /// Configuration for [`DesktopHost`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DesktopHostConfig {
     /// Composition style applied to child wallpaper windows on Windows 11 24H2.
     pub composition_hint: SurfaceCompositionHint,
@@ -101,6 +101,9 @@ pub struct DesktopHostConfig {
     pub enable_raw_mouse_input: bool,
     /// Use a synthetic 24H2 host window instead of live Explorer `Progman` (for tests/sandboxes).
     pub synthetic_host: bool,
+    /// Optional Windows display device name (e.g. `\\.\DISPLAY1`) to bind only one monitor
+    /// when running independent per-monitor wallpaper workers.
+    pub target_monitor: Option<String>,
 }
 
 impl Default for DesktopHostConfig {
@@ -110,6 +113,7 @@ impl Default for DesktopHostConfig {
             pause_policy: PausePolicy::default(),
             enable_raw_mouse_input: true,
             synthetic_host: false,
+            target_monitor: None,
         }
     }
 }
@@ -152,7 +156,13 @@ impl DesktopHost {
             (Some(synth), target, vec![mon])
         } else {
             let target = probe_and_prepare_desktop()?;
-            let monitors = enumerate_monitors()?;
+            let mut monitors = enumerate_monitors()?;
+            if let Some(ref only_dev) = config.target_monitor {
+                monitors.retain(|m| m.device_name.eq_ignore_ascii_case(only_dev));
+                if monitors.is_empty() {
+                    return Err(DesktopHostError::NoMonitorsFound);
+                }
+            }
             (None, target, monitors)
         };
 
@@ -316,7 +326,10 @@ impl DesktopHost {
 
     fn reconcile_monitors(&mut self) -> Result<MonitorTopologyDiff> {
         let previous: Vec<MonitorInfo> = self.windows.iter().map(|w| w.monitor().clone()).collect();
-        let current = enumerate_monitors()?;
+        let mut current = enumerate_monitors()?;
+        if let Some(ref only_dev) = self.config.target_monitor {
+            current.retain(|m| m.device_name.eq_ignore_ascii_case(only_dev));
+        }
         let diff = MonitorTopologyDiff::compute(&previous, &current);
 
         if diff.is_empty() {

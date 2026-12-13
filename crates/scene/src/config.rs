@@ -46,6 +46,12 @@ pub struct AppSettings {
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
+    /// Automatic playlist wallpaper rotation interval in minutes (`0` = disabled).
+    pub playlist_interval_minutes: u32,
+    /// Rotate only through Favorite wallpapers when playlist auto-cycle is enabled.
+    pub playlist_favorites_only: bool,
+    /// Pick next playlist wallpaper randomly instead of sequentially.
+    pub playlist_shuffle: bool,
     /// Favorite wallpaper normalized keys (`normalize_wallpaper_key`).
     #[serde(default)]
     pub favorites: Vec<String>,
@@ -78,6 +84,9 @@ impl Default for AppSettings {
             pause_on_battery_saver: true,
             high_perf_gpu: false,
             close_to_tray: true,
+            playlist_interval_minutes: 0,
+            playlist_favorites_only: false,
+            playlist_shuffle: true,
             favorites: Vec::new(),
             we_assets_override: None,
             extra_library_dirs: Vec::new(),

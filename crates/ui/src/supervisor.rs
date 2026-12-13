@@ -1,10 +1,11 @@
 //! Live background wallpaper worker supervisor backed by a Win32 RAII Job Object.
 //!
-//! Spawns `frame-tools.exe run-wallpaper <path> --no-tray ...` with `CREATE_NO_WINDOW` inside a
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job so switching between Scene (DX12), Video (`libmpv`),
-//! Web (WebView2), and Application wallpapers is 100% leak-free and crash-isolated, and no
-//! worker process can ever survive after `frame-ui` exits.
+//! Supports both single all-displays playback (`"default"`) and **independent per-monitor**
+//! workers (`\\.\DISPLAY1`, `\\.\DISPLAY2`, ...) so multi-monitor users can run different
+//! Scene, Video, Web, or Application wallpapers on each display simultaneously with 100%
+//! crash isolation and zero leaked processes.
 
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -30,13 +31,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct SupervisorStatus {
     /// `"running"`, `"paused"`, `"stopped"`, or `"error"`.
     pub state: String,
-    /// Currently assigned wallpaper folder/file path, if any.
+    /// Primary active wallpaper path (or first running monitor's wallpaper).
     pub active_path: Option<String>,
-    /// Human-readable title of the active wallpaper.
+    /// Human-readable title of the active wallpaper(s).
     pub active_title: Option<String>,
-    /// Active worker process ID when running.
+    /// Number of active independent wallpaper workers.
+    pub worker_count: usize,
+    /// Primary active worker PID when running.
     pub pid: Option<u32>,
-    /// Live working-set RAM of the active wallpaper worker in MiB, if running.
+    /// Total live Working Set RAM across all running wallpaper workers in MiB.
     pub memory_mb: Option<f32>,
     /// Whether playback is manually paused.
     pub paused: bool,
@@ -44,6 +47,13 @@ pub struct SupervisorStatus {
     pub muted: bool,
     /// Most recent launch or exit diagnostic, if any.
     pub last_error: Option<String>,
+}
+
+struct WorkerSlot {
+    monitor_key: String,
+    wallpaper_path: PathBuf,
+    title: String,
+    child: Option<Child>,
 }
 
 /// RAII Win32 Job Object ensuring all spawned wallpaper workers terminate on drop.
@@ -87,7 +97,7 @@ impl OwnedJobObject {
 impl Drop for OwnedJobObject {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: Closing the Job Object triggers `KILL_ON_JOB_CLOSE` for any live worker.
+            // SAFETY: Closing the Job Object triggers `KILL_ON_JOB_CLOSE` for all live workers.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -95,13 +105,11 @@ impl Drop for OwnedJobObject {
     }
 }
 
-/// Manages the lifecycle of the live background wallpaper worker process.
+/// Manages one or more isolated background wallpaper worker processes (all-displays or per-monitor).
 pub struct WallpaperSupervisor {
     worker_exe: PathBuf,
     job: Option<OwnedJobObject>,
-    child: Option<Child>,
-    active_path: Option<PathBuf>,
-    active_title: Option<String>,
+    workers: BTreeMap<String, WorkerSlot>,
     paused: bool,
     last_error: Option<String>,
 }
@@ -115,9 +123,7 @@ impl WallpaperSupervisor {
         Self {
             worker_exe,
             job,
-            child: None,
-            active_path: None,
-            active_title: None,
+            workers: BTreeMap::new(),
             paused: false,
             last_error: None,
         }
@@ -129,72 +135,132 @@ impl WallpaperSupervisor {
         &self.worker_exe
     }
 
-    /// Launches (or replaces) the active wallpaper using current persistent `settings`.
+    /// Launches (or replaces) the wallpaper on `monitor_key` (`"default"` for all monitors, or a
+    /// specific Windows display device name like `\\.\DISPLAY1`).
+    pub fn apply_on_monitor(
+        &mut self,
+        monitor_key: &str,
+        wallpaper_path: PathBuf,
+        title: Option<String>,
+        settings: &AppSettings,
+    ) -> Result<(), String> {
+        let key = if monitor_key.trim().is_empty() {
+            "default".to_string()
+        } else {
+            monitor_key.trim().to_string()
+        };
+
+        if key == "default" {
+            self.terminate_all_children();
+            self.workers.clear();
+        } else {
+            // Switching from an all-displays `"default"` worker to per-monitor mode stops `"default"`.
+            if let Some(mut old_default) = self.workers.remove("default") {
+                terminate_slot(&mut old_default);
+            }
+            if let Some(mut old_slot) = self.workers.remove(&key) {
+                terminate_slot(&mut old_slot);
+            }
+        }
+
+        let resolved_title = title.unwrap_or_else(|| {
+            wallpaper_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Wallpaper")
+                .to_string()
+        });
+
+        self.paused = false;
+        self.last_error = None;
+
+        let child = self.spawn_worker_process(&key, &wallpaper_path, settings)?;
+        self.workers.insert(
+            key.clone(),
+            WorkerSlot {
+                monitor_key: key,
+                wallpaper_path,
+                title: resolved_title,
+                child: Some(child),
+            },
+        );
+        Ok(())
+    }
+
+    /// Launches a wallpaper across all displays (`"default"`).
     pub fn apply(
         &mut self,
         wallpaper_path: PathBuf,
         title: Option<String>,
         settings: &AppSettings,
     ) -> Result<(), String> {
-        self.terminate_child();
-        self.active_path = Some(wallpaper_path.clone());
-        self.active_title = title.or_else(|| {
-            wallpaper_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        });
-        self.paused = false;
-        self.last_error = None;
-        self.spawn_worker(&wallpaper_path, settings)
+        self.apply_on_monitor("default", wallpaper_path, title, settings)
     }
 
-    /// Stops any active wallpaper and clears the active selection.
+    /// Stops all active wallpaper workers and clears assignments.
     pub fn stop(&mut self) {
-        self.terminate_child();
-        self.active_path = None;
-        self.active_title = None;
+        self.terminate_all_children();
+        self.workers.clear();
         self.paused = false;
         self.last_error = None;
     }
 
-    /// Pauses or resumes the active wallpaper.
-    ///
-    /// Pausing cleanly stops the background worker so GPU and RAM usage drop to 0 while paused;
-    /// resuming relaunches the remembered wallpaper with the latest settings.
+    /// Pauses or resumes all active wallpapers (stopping workers while paused for guaranteed 0% GPU).
     pub fn set_paused(&mut self, paused: bool, settings: &AppSettings) -> Result<(), String> {
         if self.paused == paused {
             return Ok(());
         }
         self.paused = paused;
         if paused {
-            self.terminate_child();
+            self.terminate_all_children();
             Ok(())
-        } else if let Some(path) = self.active_path.clone() {
-            self.last_error = None;
-            self.spawn_worker(&path, settings)
         } else {
+            self.last_error = None;
+            let keys: Vec<String> = self.workers.keys().cloned().collect();
+            for key in keys {
+                let path = self.workers[&key].wallpaper_path.clone();
+                let child = self.spawn_worker_process(&key, &path, settings)?;
+                if let Some(slot) = self.workers.get_mut(&key) {
+                    slot.child = Some(child);
+                }
+            }
             Ok(())
         }
     }
 
-    /// Restarts the currently active wallpaper so updated properties or settings take effect.
+    /// Restarts all active wallpaper workers so updated properties or settings take effect.
     pub fn reload(&mut self, settings: &AppSettings) -> Result<(), String> {
-        let Some(path) = self.active_path.clone() else {
-            return Ok(());
-        };
-        if self.paused {
+        if self.workers.is_empty() || self.paused {
             return Ok(());
         }
-        self.terminate_child();
+        self.terminate_all_children();
         self.last_error = None;
-        self.spawn_worker(&path, settings)
+        let keys: Vec<String> = self.workers.keys().cloned().collect();
+        for key in keys {
+            let path = self.workers[&key].wallpaper_path.clone();
+            let child = self.spawn_worker_process(&key, &path, settings)?;
+            if let Some(slot) = self.workers.get_mut(&key) {
+                slot.child = Some(child);
+            }
+        }
+        Ok(())
     }
 
-    /// Returns the currently assigned wallpaper path, if any.
+    /// Returns the primary active wallpaper path, if any.
     #[must_use]
     pub fn active_path(&self) -> Option<&Path> {
-        self.active_path.as_deref()
+        self.workers
+            .get("default")
+            .or_else(|| self.workers.values().next())
+            .map(|s| s.wallpaper_path.as_path())
+    }
+
+    /// Returns `true` if `path` is currently assigned to any running or paused worker.
+    #[must_use]
+    pub fn has_active_path(&self, normalized_key: &str) -> bool {
+        self.workers
+            .values()
+            .any(|s| frame_scene::normalize_wallpaper_key(&s.wallpaper_path) == normalized_key)
     }
 
     /// Returns whether manual pause is enabled.
@@ -203,69 +269,96 @@ impl WallpaperSupervisor {
         self.paused
     }
 
-    /// Polls child liveness; returns `true` if the worker state changed since the last poll.
+    /// Polls liveness of all active worker children; returns `true` if any worker exited.
     pub fn poll(&mut self) -> bool {
-        let Some(child) = self.child.as_mut() else {
-            return false;
-        };
-        match child.try_wait() {
-            Ok(Some(exit)) => {
-                self.child = None;
-                if !exit.success() {
-                    self.last_error = Some(format!("Wallpaper worker exited with status {exit}"));
+        let mut changed = false;
+        for slot in self.workers.values_mut() {
+            let Some(child) = slot.child.as_mut() else {
+                continue;
+            };
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    slot.child = None;
+                    if !exit.success() {
+                        self.last_error = Some(format!(
+                            "Worker ({}) exited with status {exit}",
+                            slot.monitor_key
+                        ));
+                    }
+                    changed = true;
                 }
-                true
-            }
-            Ok(None) => false,
-            Err(e) => {
-                self.child = None;
-                self.last_error = Some(format!("Failed to poll worker process: {e}"));
-                true
+                Ok(None) => {}
+                Err(e) => {
+                    slot.child = None;
+                    self.last_error = Some(format!("Failed to poll worker process: {e}"));
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
-    /// Queries the live Working Set memory of the active wallpaper worker in MiB.
+    /// Queries total live Working Set memory across all running workers in MiB.
     #[must_use]
     pub fn worker_memory_mb(&self) -> Option<f32> {
-        let child = self.child.as_ref()?;
-        let handle = HANDLE(child.as_raw_handle());
-        let mut pmc = PROCESS_MEMORY_COUNTERS {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `handle` is our live child process handle and `pmc.cb` matches the struct size.
-        let ok = unsafe {
-            GetProcessMemoryInfo(
-                handle,
-                &mut pmc,
-                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            )
+        let mut total_bytes: usize = 0;
+        let mut any = false;
+        for slot in self.workers.values() {
+            let Some(child) = slot.child.as_ref() else {
+                continue;
+            };
+            let handle = HANDLE(child.as_raw_handle());
+            let mut pmc = PROCESS_MEMORY_COUNTERS {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `handle` is a live child process handle and `pmc.cb` matches the struct size.
+            if unsafe {
+                GetProcessMemoryInfo(
+                    handle,
+                    &mut pmc,
+                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                )
+            }
+            .is_ok()
+            {
+                total_bytes = total_bytes.saturating_add(pmc.WorkingSetSize);
+                any = true;
+            }
         }
-        .is_ok();
-        ok.then(|| (pmc.WorkingSetSize as f32) / (1024.0 * 1024.0))
+        any.then(|| (total_bytes as f32) / (1024.0 * 1024.0))
     }
 
     /// Builds a serializable snapshot of the supervisor state for the UI.
     #[must_use]
     pub fn status(&self, settings: &AppSettings) -> SupervisorStatus {
-        let state = if self.paused && self.active_path.is_some() {
+        let running_count = self.workers.values().filter(|s| s.child.is_some()).count();
+        let state = if self.paused && !self.workers.is_empty() {
             "paused"
-        } else if self.child.is_some() {
+        } else if running_count > 0 {
             "running"
         } else if self.last_error.is_some() {
             "error"
         } else {
             "stopped"
         };
+
+        let first = self
+            .workers
+            .get("default")
+            .or_else(|| self.workers.values().next());
+        let active_title = if self.workers.len() > 1 {
+            Some(format!("{} displays active", self.workers.len()))
+        } else {
+            first.map(|s| s.title.clone())
+        };
+
         SupervisorStatus {
             state: state.to_string(),
-            active_path: self
-                .active_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            active_title: self.active_title.clone(),
-            pid: self.child.as_ref().map(Child::id),
+            active_path: first.map(|s| s.wallpaper_path.to_string_lossy().into_owned()),
+            active_title,
+            worker_count: running_count,
+            pid: first.and_then(|s| s.child.as_ref().map(Child::id)),
             memory_mb: self.worker_memory_mb(),
             paused: self.paused,
             muted: settings.muted,
@@ -273,11 +366,12 @@ impl WallpaperSupervisor {
         }
     }
 
-    fn spawn_worker(
+    fn spawn_worker_process(
         &mut self,
+        monitor_key: &str,
         wallpaper_path: &Path,
         settings: &AppSettings,
-    ) -> Result<(), String> {
+    ) -> Result<Child, String> {
         if !self.worker_exe.is_file() {
             let msg = format!(
                 "Wallpaper worker `{}` not found. Build workspace with `cargo build --release -p frame-tools -p frame-ui`.",
@@ -295,6 +389,9 @@ impl WallpaperSupervisor {
             .arg(settings.target_fps.to_string())
             .arg("--volume")
             .arg(settings.master_volume.to_string());
+        if monitor_key != "default" {
+            cmd.arg("--monitor").arg(monitor_key);
+        }
         if settings.muted {
             cmd.arg("--mute");
         } else {
@@ -319,15 +416,20 @@ impl WallpaperSupervisor {
         if let Some(job) = &self.job {
             job.assign(&child);
         }
-        self.child = Some(child);
-        Ok(())
+        Ok(child)
     }
 
-    fn terminate_child(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    fn terminate_all_children(&mut self) {
+        for slot in self.workers.values_mut() {
+            terminate_slot(slot);
         }
+    }
+}
+
+fn terminate_slot(slot: &mut WorkerSlot) {
+    if let Some(mut child) = slot.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -339,7 +441,7 @@ impl Default for WallpaperSupervisor {
 
 impl Drop for WallpaperSupervisor {
     fn drop(&mut self) {
-        self.terminate_child();
+        self.terminate_all_children();
     }
 }
 
@@ -377,6 +479,7 @@ mod tests {
         let settings = AppSettings::default();
         let st = sup.status(&settings);
         assert_eq!(st.state, "stopped");
+        assert_eq!(st.worker_count, 0);
         assert!(st.pid.is_none());
         assert!(!st.paused);
     }

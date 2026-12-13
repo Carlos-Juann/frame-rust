@@ -1,8 +1,41 @@
 (() => {
   "use strict";
 
+  const WE_TYPES = ["Scene", "Video", "Web", "Application"];
+  const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
+  const WE_RESOLUTIONS = [
+    "1920 x 1080",
+    "2560 x 1440",
+    "3840 x 2160",
+    "3440 x 1440",
+    "3840 x 1080",
+    "Portrait",
+  ];
+  const WE_GENRES = [
+    "Abstract",
+    "Animal",
+    "Anime",
+    "Cartoon",
+    "CGI",
+    "Cyberpunk",
+    "Fantasy",
+    "Game",
+    "Landscape",
+    "Medieval",
+    "Meme",
+    "Music",
+    "Nature",
+    "Pixel art",
+    "Relaxing",
+    "Retro",
+    "Sci-Fi",
+    "Space",
+    "Technology",
+    "Vehicle",
+  ];
+
   const state = {
-    view: "installed", // "installed" | "discover" | "favorites" | "displays" | "settings"
+    view: "installed",
     library: [],
     scannedRoots: [],
     monitors: [],
@@ -11,6 +44,7 @@
       state: "stopped",
       activePath: null,
       activeTitle: null,
+      workerCount: 0,
       pid: null,
       memoryMb: null,
       paused: false,
@@ -20,8 +54,6 @@
     configPath: "",
     selectedKey: null,
     ctxTargetKey: null,
-    filterType: "all",
-    filterAudio: false,
     sortBy: "title",
     density: "medium",
     search: "",
@@ -29,7 +61,17 @@
     extraDirsDraft: [],
     toastTimer: null,
 
-    // Steam Workshop Discover state
+    // Installed / Favorites Filter Results drawer state
+    libFilters: {
+      audioOnly: false,
+      mediaOnly: false,
+      customizableOnly: false,
+      types: new Set(WE_TYPES),
+      ratings: new Set(WE_RATINGS),
+      tags: new Set(), // empty = all tags allowed
+    },
+
+    // Steam Workshop Discover state + Filter Results drawer state
     workshop: {
       loaded: false,
       loading: false,
@@ -39,6 +81,15 @@
       items: [],
       selectedId: null,
       error: null,
+      filters: {
+        approved: false,
+        audio: false,
+        customizable: false,
+        types: new Set(),
+        rating: "Everyone",
+        resolution: "",
+        genres: new Set(),
+      },
     },
   };
 
@@ -110,9 +161,7 @@
     el.className = `toast is-${kind || "info"}`;
     el.textContent = message;
     if (state.toastTimer) clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
-      el.hidden = true;
-    }, 3600);
+    state.toastTimer = setTimeout(() => { el.hidden = true; }, 3600);
   }
 
   window.__frameReceiveState = function (snapshot) {
@@ -128,7 +177,6 @@
       state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
     }
 
-    // Sync installed flags on currently displayed Workshop items.
     if (state.workshop.items.length > 0) {
       const ids = new Set(state.library.map((w) => w.id));
       state.workshop.items.forEach((it) => { it.installed = ids.has(it.id); });
@@ -173,17 +221,177 @@
     renderWorkshop();
   };
 
+  function buildFilterDrawers() {
+    // 1. Installed Filter Drawer checkboxes
+    const libTypesEl = document.getElementById("lib-f-types");
+    libTypesEl.innerHTML = "";
+    for (const t of WE_TYPES) {
+      libTypesEl.appendChild(makeCheckbox(t, state.libFilters.types.has(t), (checked) => {
+        if (checked) state.libFilters.types.add(t); else state.libFilters.types.delete(t);
+        updateFilterBadges();
+        renderGrid();
+      }));
+    }
+
+    const libRatingsEl = document.getElementById("lib-f-ratings");
+    libRatingsEl.innerHTML = "";
+    for (const r of WE_RATINGS) {
+      libRatingsEl.appendChild(makeCheckbox(r, state.libFilters.ratings.has(r), (checked) => {
+        if (checked) state.libFilters.ratings.add(r); else state.libFilters.ratings.delete(r);
+        updateFilterBadges();
+        renderGrid();
+      }));
+    }
+
+    const libTagsEl = document.getElementById("lib-f-tags");
+    libTagsEl.innerHTML = "";
+    for (const g of WE_GENRES) {
+      libTagsEl.appendChild(makeCheckbox(g, state.libFilters.tags.has(g), (checked) => {
+        if (checked) state.libFilters.tags.add(g); else state.libFilters.tags.delete(g);
+        updateFilterBadges();
+        renderGrid();
+      }));
+    }
+
+    // 2. Steam Workshop Filter Drawer checkboxes
+    const wsTypesEl = document.getElementById("ws-f-types");
+    wsTypesEl.innerHTML = "";
+    for (const t of WE_TYPES) {
+      wsTypesEl.appendChild(makeCheckbox(t, state.workshop.filters.types.has(t), (checked) => {
+        if (checked) state.workshop.filters.types.add(t); else state.workshop.filters.types.delete(t);
+        updateFilterBadges();
+        fetchWorkshop(1);
+      }));
+    }
+
+    const wsRatingsEl = document.getElementById("ws-f-ratings");
+    wsRatingsEl.innerHTML = "";
+    for (const r of ["Everyone", "Questionable", "Mature", "All"]) {
+      const lbl = document.createElement("label");
+      lbl.className = "we-check";
+      const inp = document.createElement("input");
+      inp.type = "radio";
+      inp.name = "ws-rating-radio";
+      inp.value = r;
+      inp.checked = state.workshop.filters.rating === r;
+      inp.addEventListener("change", () => {
+        state.workshop.filters.rating = r;
+        updateFilterBadges();
+        fetchWorkshop(1);
+      });
+      const sp = document.createElement("span");
+      sp.textContent = r;
+      lbl.appendChild(inp);
+      lbl.appendChild(sp);
+      wsRatingsEl.appendChild(lbl);
+    }
+
+    const wsResEl = document.getElementById("ws-f-resolutions");
+    wsResEl.innerHTML = "";
+    for (const res of WE_RESOLUTIONS) {
+      wsResEl.appendChild(makeCheckbox(res, state.workshop.filters.resolution === res, (checked) => {
+        state.workshop.filters.resolution = checked ? res : "";
+        // Single-select resolution for clean Steam tag query
+        wsResEl.querySelectorAll("input").forEach((box) => {
+          if (box.dataset.val !== res) box.checked = false;
+        });
+        updateFilterBadges();
+        fetchWorkshop(1);
+      }));
+    }
+
+    const wsGenresEl = document.getElementById("ws-f-genres");
+    wsGenresEl.innerHTML = "";
+    for (const g of WE_GENRES) {
+      wsGenresEl.appendChild(makeCheckbox(g, state.workshop.filters.genres.has(g), (checked) => {
+        if (checked) state.workshop.filters.genres.add(g); else state.workshop.filters.genres.delete(g);
+        updateFilterBadges();
+        fetchWorkshop(1);
+      }));
+    }
+  }
+
+  function makeCheckbox(labelText, initialChecked, onChange) {
+    const lbl = document.createElement("label");
+    lbl.className = "we-check";
+    const inp = document.createElement("input");
+    inp.type = "checkbox";
+    inp.checked = initialChecked;
+    inp.dataset.val = labelText;
+    inp.addEventListener("change", () => onChange(inp.checked));
+    const sp = document.createElement("span");
+    sp.textContent = labelText;
+    lbl.appendChild(inp);
+    lbl.appendChild(sp);
+    return lbl;
+  }
+
+  function isLibFiltered() {
+    const f = state.libFilters;
+    return (
+      f.audioOnly ||
+      f.mediaOnly ||
+      f.customizableOnly ||
+      f.types.size < WE_TYPES.length ||
+      f.ratings.size < WE_RATINGS.length ||
+      f.tags.size > 0
+    );
+  }
+
+  function isWsFiltered() {
+    const f = state.workshop.filters;
+    return (
+      f.approved ||
+      f.audio ||
+      f.customizable ||
+      f.types.size > 0 ||
+      f.rating !== "Everyone" ||
+      Boolean(f.resolution) ||
+      f.genres.size > 0
+    );
+  }
+
+  function updateFilterBadges() {
+    const libBtn = document.getElementById("btn-lib-filters");
+    const libLbl = document.getElementById("lib-filter-label");
+    const lf = isLibFiltered();
+    libBtn.classList.toggle("is-filtered", lf);
+    libLbl.textContent = lf ? "Filter Results (Filtered)" : "Filter Results";
+
+    const wsBtn = document.getElementById("btn-ws-filters");
+    const wsLbl = document.getElementById("ws-filter-label");
+    const wf = isWsFiltered();
+    wsBtn.classList.toggle("is-filtered", wf);
+    wsLbl.textContent = wf ? "Filter Results (Filtered)" : "Filter Results";
+  }
+
   function fetchWorkshop(pageNum) {
     state.workshop.loading = true;
     state.workshop.error = null;
     renderWorkshop();
+
+    const f = state.workshop.filters;
+    const extraTags = [];
+    if (f.approved) extraTags.push("Approved");
+    if (f.audio) extraTags.push("Audio Responsive");
+    if (f.customizable) extraTags.push("Customizable");
+    if (f.resolution) extraTags.push(f.resolution);
+    for (const g of f.genres) extraTags.push(g);
+
+    const typeArr = [...f.types];
+    const primaryType = typeArr.length === 1 ? typeArr[0] : "";
+    if (typeArr.length > 1) {
+      for (const t of typeArr) extraTags.push(t);
+    }
+
     post({
       cmd: "fetchWorkshop",
       query: {
         sort: document.getElementById("ws-sort").value || "trend",
         search: document.getElementById("ws-search-input").value.trim(),
-        wallpaperType: document.getElementById("ws-type").value || "",
-        ageRating: document.getElementById("ws-rating").value || "Everyone",
+        wallpaperType: primaryType,
+        ageRating: f.rating || "Everyone",
+        requiredTags: extraTags,
         page: Math.max(1, pageNum || 1),
       },
     });
@@ -207,6 +415,7 @@
     renderDisplays();
     renderSettings();
     renderStatusbar();
+    updateFilterBadges();
   }
 
   function renderNavCounts() {
@@ -256,27 +465,33 @@
 
   function getFilteredLibrary() {
     const q = state.search.trim().toLowerCase();
+    const f = state.libFilters;
     const favoritesOnly = state.view === "favorites";
     const list = state.library.filter((w) => {
       if (favoritesOnly && !w.isFavorite) return false;
-      if (state.filterType !== "all" && w.wallpaperType.toLowerCase() !== state.filterType) {
-        return false;
+      if (f.audioOnly && !w.audioReactive) return false;
+      if (f.mediaOnly && !w.mediaIntegration) return false;
+      if (f.customizableOnly && (!w.properties || w.properties.length === 0)) return false;
+      if (f.types.size > 0 && !f.types.has(w.wallpaperType)) return false;
+      if (f.ratings.size < WE_RATINGS.length) {
+        const rating = w.contentRating || "Everyone";
+        if (!f.ratings.has(rating)) return false;
       }
-      if (state.filterAudio && !w.audioReactive) return false;
+      if (f.tags.size > 0) {
+        const wtags = (w.tags || []).map((t) => t.toLowerCase());
+        const hit = [...f.tags].some((t) => wtags.includes(t.toLowerCase()));
+        if (!hit) return false;
+      }
       if (q) {
-        const hay = `${w.title} ${w.id} ${w.wallpaperType} ${w.source}`.toLowerCase();
+        const hay = `${w.title} ${w.id} ${w.wallpaperType} ${w.source} ${(w.tags || []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
     list.sort((a, b) => {
-      if (state.sortBy === "type") {
-        return a.wallpaperType.localeCompare(b.wallpaperType) || a.title.localeCompare(b.title);
-      }
-      if (state.sortBy === "source") {
-        return a.source.localeCompare(b.source) || a.title.localeCompare(b.title);
-      }
+      if (state.sortBy === "type") return a.wallpaperType.localeCompare(b.wallpaperType) || a.title.localeCompare(b.title);
+      if (state.sortBy === "source") return a.source.localeCompare(b.source) || a.title.localeCompare(b.title);
       return a.title.localeCompare(b.title);
     });
     return list;
@@ -299,7 +514,7 @@
         emptySub.textContent = "Hover any wallpaper tile and click the star icon to pin favorites.";
       } else {
         emptyTitle.textContent = "No wallpapers match this filter";
-        emptySub.textContent = "Adjust your search filter or click Import to add local wallpapers.";
+        emptySub.textContent = "Adjust your search or Filter Results settings.";
       }
     }
 
@@ -412,7 +627,7 @@
     empty.hidden = ws.items.length > 0;
     if (ws.items.length === 0) {
       emptyTitle.textContent = "No matching Workshop wallpapers";
-      emptySub.textContent = "Try broadening your search keyword or changing filters.";
+      emptySub.textContent = "Try broadening your search keyword or resetting filters.";
     }
 
     const frag = document.createDocumentFragment();
@@ -745,9 +960,7 @@
     }
   }
 
-  function formatNum(v) {
-    return Number.isInteger(v) ? String(v) : v.toFixed(2);
-  }
+  function formatNum(v) { return Number.isInteger(v) ? String(v) : v.toFixed(2); }
 
   function renderDisplays() {
     const canvas = document.getElementById("monitor-canvas");
@@ -828,6 +1041,9 @@
     document.getElementById("set-pause-fs").checked = Boolean(state.settings.pauseOnFullscreen);
     document.getElementById("set-pause-max").checked = Boolean(state.settings.pauseOnMaximized);
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
+    document.getElementById("set-playlist-interval").value = String(state.settings.playlistIntervalMinutes || 0);
+    document.getElementById("set-playlist-fav").checked = Boolean(state.settings.playlistFavoritesOnly);
+    document.getElementById("set-playlist-shuffle").checked = Boolean(state.settings.playlistShuffle);
     const volInp = document.getElementById("set-volume");
     volInp.value = String(state.settings.masterVolume);
     updateSliderFill(volInp);
@@ -876,8 +1092,8 @@
   function renderStatusbar() {
     const el = document.getElementById("footer-summary");
     const ram = state.status.memoryMb != null ? ` · Worker ${state.status.memoryMb.toFixed(1)} MB` : "";
-    const pid = state.status.pid ? ` (PID ${state.status.pid})` : "";
-    el.textContent = `${state.library.length} installed · ${state.monitors.length} display(s)${ram}${pid}`;
+    const workers = state.status.workerCount > 1 ? ` (${state.status.workerCount} workers)` : "";
+    el.textContent = `${state.library.length} installed · ${state.monitors.length} display(s)${ram}${workers}`;
   }
 
   function switchView(viewName) {
@@ -919,6 +1135,8 @@
   }
 
   function wireEvents() {
+    buildFilterDrawers();
+
     window.addEventListener("contextmenu", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       if (tag !== "input" && tag !== "textarea") e.preventDefault();
@@ -928,6 +1146,105 @@
     window.addEventListener("click", (e) => {
       if (!e.target.closest("#ctx-menu")) closeContextMenu();
       if (!e.target.closest(".import-wrap")) closeImportMenu();
+    });
+
+    // Installed Filter Results drawer toggle + checkboxes
+    document.getElementById("btn-lib-filters").addEventListener("click", () => {
+      const drawer = document.getElementById("lib-filter-drawer");
+      const btn = document.getElementById("btn-lib-filters");
+      drawer.hidden = !drawer.hidden;
+      btn.classList.toggle("is-open", !drawer.hidden);
+    });
+    document.getElementById("lib-filter-reset").addEventListener("click", () => {
+      state.libFilters = {
+        audioOnly: false,
+        mediaOnly: false,
+        customizableOnly: false,
+        types: new Set(WE_TYPES),
+        ratings: new Set(WE_RATINGS),
+        tags: new Set(),
+      };
+      document.getElementById("lib-f-audio").checked = false;
+      document.getElementById("lib-f-media").checked = false;
+      document.getElementById("lib-f-custom").checked = false;
+      buildFilterDrawers();
+      updateFilterBadges();
+      renderGrid();
+    });
+    document.getElementById("lib-f-audio").addEventListener("change", (e) => {
+      state.libFilters.audioOnly = e.target.checked;
+      updateFilterBadges();
+      renderGrid();
+    });
+    document.getElementById("lib-f-media").addEventListener("change", (e) => {
+      state.libFilters.mediaOnly = e.target.checked;
+      updateFilterBadges();
+      renderGrid();
+    });
+    document.getElementById("lib-f-custom").addEventListener("change", (e) => {
+      state.libFilters.customizableOnly = e.target.checked;
+      updateFilterBadges();
+      renderGrid();
+    });
+    document.getElementById("lib-tags-all").addEventListener("click", () => {
+      state.libFilters.tags = new Set(WE_GENRES);
+      buildFilterDrawers();
+      updateFilterBadges();
+      renderGrid();
+    });
+    document.getElementById("lib-tags-none").addEventListener("click", () => {
+      state.libFilters.tags.clear();
+      buildFilterDrawers();
+      updateFilterBadges();
+      renderGrid();
+    });
+
+    // Workshop Filter Results drawer toggle + checkboxes
+    document.getElementById("btn-ws-filters").addEventListener("click", () => {
+      const drawer = document.getElementById("ws-filter-drawer");
+      const btn = document.getElementById("btn-ws-filters");
+      drawer.hidden = !drawer.hidden;
+      btn.classList.toggle("is-open", !drawer.hidden);
+    });
+    document.getElementById("ws-filter-reset").addEventListener("click", () => {
+      state.workshop.filters = {
+        approved: false,
+        audio: false,
+        customizable: false,
+        types: new Set(),
+        rating: "Everyone",
+        resolution: "",
+        genres: new Set(),
+      };
+      document.getElementById("ws-f-approved").checked = false;
+      document.getElementById("ws-f-audio").checked = false;
+      document.getElementById("ws-f-custom").checked = false;
+      document.getElementById("ws-search-input").value = "";
+      document.getElementById("ws-search-clear").hidden = true;
+      buildFilterDrawers();
+      updateFilterBadges();
+      fetchWorkshop(1);
+    });
+    document.getElementById("ws-f-approved").addEventListener("change", (e) => {
+      state.workshop.filters.approved = e.target.checked;
+      updateFilterBadges();
+      fetchWorkshop(1);
+    });
+    document.getElementById("ws-f-audio").addEventListener("change", (e) => {
+      state.workshop.filters.audio = e.target.checked;
+      updateFilterBadges();
+      fetchWorkshop(1);
+    });
+    document.getElementById("ws-f-custom").addEventListener("change", (e) => {
+      state.workshop.filters.customizable = e.target.checked;
+      updateFilterBadges();
+      fetchWorkshop(1);
+    });
+    document.getElementById("ws-tags-clear").addEventListener("click", () => {
+      state.workshop.filters.genres.clear();
+      buildFilterDrawers();
+      updateFilterBadges();
+      fetchWorkshop(1);
     });
 
     document.getElementById("btn-import").addEventListener("click", (e) => {
@@ -976,14 +1293,19 @@
       tab.addEventListener("click", () => switchView(tab.dataset.view));
     });
 
-    // Workshop Discover controls
-    document.getElementById("ws-btn-search").addEventListener("click", () => fetchWorkshop(1));
-    document.getElementById("ws-search-input").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") fetchWorkshop(1);
+    const wsSearchInp = document.getElementById("ws-search-input");
+    const wsSearchClear = document.getElementById("ws-search-clear");
+    wsSearchInp.addEventListener("input", () => {
+      wsSearchClear.hidden = wsSearchInp.value.length === 0;
     });
+    wsSearchClear.addEventListener("click", () => {
+      wsSearchInp.value = "";
+      wsSearchClear.hidden = true;
+      fetchWorkshop(1);
+    });
+    document.getElementById("ws-btn-search").addEventListener("click", () => fetchWorkshop(1));
+    wsSearchInp.addEventListener("keydown", (e) => { if (e.key === "Enter") fetchWorkshop(1); });
     document.getElementById("ws-sort").addEventListener("change", () => fetchWorkshop(1));
-    document.getElementById("ws-type").addEventListener("change", () => fetchWorkshop(1));
-    document.getElementById("ws-rating").addEventListener("change", () => fetchWorkshop(1));
     document.getElementById("ws-prev").addEventListener("click", () => {
       if (state.workshop.page > 1) fetchWorkshop(state.workshop.page - 1);
     });
@@ -995,7 +1317,6 @@
       triggerWorkshopPrimaryAction(item);
     });
 
-    // Installed library controls
     document.querySelectorAll("#density-group .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.density = btn.dataset.density;
@@ -1017,23 +1338,6 @@
       state.search = "";
       searchInp.value = "";
       searchClear.hidden = true;
-      renderGrid();
-    });
-
-    document.querySelectorAll("#type-filters .win-seg").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.filterType = btn.dataset.type;
-        document.querySelectorAll("#type-filters .win-seg").forEach((b) => {
-          b.classList.toggle("is-active", b === btn);
-        });
-        renderGrid();
-      });
-    });
-
-    const audioBtn = document.getElementById("filter-audio");
-    audioBtn.addEventListener("click", () => {
-      state.filterAudio = !state.filterAudio;
-      audioBtn.classList.toggle("is-active", state.filterAudio);
       renderGrid();
     });
 
@@ -1109,6 +1413,9 @@
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
         close_to_tray: document.getElementById("set-close-tray").checked,
+        playlist_interval_minutes: Number(document.getElementById("set-playlist-interval").value) || 0,
+        playlist_favorites_only: document.getElementById("set-playlist-fav").checked,
+        playlist_shuffle: document.getElementById("set-playlist-shuffle").checked,
         we_assets_override: weAssets.length > 0 ? weAssets : null,
         extra_library_dirs: state.extraDirsDraft,
       });
@@ -1129,9 +1436,8 @@
         }
       } else if (e.key === "/" && !typing) {
         e.preventDefault();
-        if (state.view === "discover") {
-          document.getElementById("ws-search-input").focus();
-        } else {
+        if (state.view === "discover") wsSearchInp.focus();
+        else {
           if (state.view !== "installed" && state.view !== "favorites") switchView("installed");
           searchInp.focus();
         }

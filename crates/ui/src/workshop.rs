@@ -38,9 +38,12 @@ pub struct WorkshopQuery {
     /// Optional Wallpaper type tag (`"Scene"`, `"Video"`, `"Web"`, `"Application"`, or `""`).
     #[serde(default)]
     pub wallpaper_type: String,
-    /// Age rating tag (`"Everyone"`, `"Questionable"`, or `""` for all).
+    /// Age rating tag (`"Everyone"`, `"Questionable"`, `"Mature"`, or `"All"`).
     #[serde(default = "default_rating")]
     pub age_rating: String,
+    /// Additional Steam Workshop required tags (e.g. resolution, genre, `Audio Responsive`, `Approved`).
+    #[serde(default)]
+    pub required_tags: Vec<String>,
     /// 1-based page number.
     #[serde(default = "default_page")]
     pub page: u32,
@@ -150,6 +153,13 @@ pub fn build_workshop_request_path(query: &WorkshopQuery) -> String {
     if !rating.is_empty() && !rating.eq_ignore_ascii_case("all") {
         path.push_str("&requiredtags%5B%5D=");
         path.push_str(&percent_encode(rating));
+    }
+    for tag in &query.required_tags {
+        let t = tag.trim();
+        if !t.is_empty() {
+            path.push_str("&requiredtags%5B%5D=");
+            path.push_str(&percent_encode(t));
+        }
     }
     path
 }
@@ -617,6 +627,7 @@ mod tests {
             search: "cyberpunk cat".into(),
             wallpaper_type: "Scene".into(),
             age_rating: "Everyone".into(),
+            required_tags: vec!["3840 x 2160".into(), "Anime".into()],
             page: 2,
         };
         let url = build_workshop_request_path(&q);
@@ -625,6 +636,7 @@ mod tests {
         assert!(url.contains("searchtext=cyberpunk%20cat"));
         assert!(url.contains("requiredtags%5B%5D=Scene"));
         assert!(url.contains("requiredtags%5B%5D=Everyone"));
+        assert!(url.contains("requiredtags%5B%5D=Anime"));
     }
 
     #[test]
@@ -635,6 +647,7 @@ mod tests {
             search: String::new(),
             wallpaper_type: String::new(),
             age_rating: "Everyone".into(),
+            required_tags: Vec::new(),
             page: 1,
         };
         let mut installed = BTreeSet::new();

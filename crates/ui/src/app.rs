@@ -111,7 +111,7 @@ impl UiSession {
         ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
         devtools: bool,
     ) -> Result<Self, String> {
-        let window = UiWindow::new("frame-rust", 1340, 840)?;
+        let window = UiWindow::new("frame-rust 0.1.0", 1360, 860)?;
         let (w, h) = window.client_size();
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -275,20 +275,34 @@ impl UiApp {
 
         app.rescan_library();
 
-        if app.config.auto_resume
-            && let Some(saved) = app
+        if app.config.auto_resume {
+            let assignments: Vec<(String, PathBuf)> = app
                 .settings
-                .assignment_for_monitor("default")
-                .or_else(|| app.settings.monitors.values().next())
-                .cloned()
-            && saved.wallpaper_path.exists()
-        {
-            let title = app.find_title_for_path(&saved.wallpaper_path);
-            if let Err(err) = app
-                .supervisor
-                .apply(saved.wallpaper_path, title, &app.settings)
-            {
-                tracing::warn!("auto-resume skipped: {err}");
+                .monitors
+                .iter()
+                .filter(|(_, a)| a.wallpaper_path.exists())
+                .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
+                .collect();
+            if let Some((_, default_path)) = assignments.iter().find(|(k, _)| k == "default") {
+                let title = app.find_title_for_path(default_path);
+                if let Err(err) = app.supervisor.apply_on_monitor(
+                    "default",
+                    default_path.clone(),
+                    title,
+                    &app.settings,
+                ) {
+                    tracing::warn!("auto-resume skipped: {err}");
+                }
+            } else {
+                for (mon_key, wp_path) in assignments {
+                    let title = app.find_title_for_path(&wp_path);
+                    if let Err(err) =
+                        app.supervisor
+                            .apply_on_monitor(&mon_key, wp_path, title, &app.settings)
+                    {
+                        tracing::warn!("auto-resume on {mon_key} skipped: {err}");
+                    }
+                }
             }
         }
 
@@ -307,6 +321,8 @@ impl UiApp {
         let started = Instant::now();
         let mut last_telemetry = Instant::now();
         let mut last_workshop_watch = Instant::now();
+        let mut last_playlist_cycle = Instant::now();
+        let mut playlist_cursor: usize = 0;
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -382,7 +398,17 @@ impl UiApp {
                 }
             }
 
-            // 6. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
+            // 6. Automatic Playlist rotation when enabled in Settings.
+            let cycle_mins = self.settings.playlist_interval_minutes;
+            if cycle_mins > 0
+                && !self.supervisor.is_paused()
+                && last_playlist_cycle.elapsed() >= Duration::from_secs(u64::from(cycle_mins) * 60)
+            {
+                last_playlist_cycle = Instant::now();
+                self.advance_playlist(&mut playlist_cursor);
+            }
+
+            // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(None);
@@ -566,14 +592,23 @@ impl UiApp {
                 save_default,
             } => {
                 let wp_path = PathBuf::from(&path);
+                let target_mon = monitor_key.unwrap_or_else(|| "default".to_string());
                 if save_default.unwrap_or(true) {
-                    let key = monitor_key.unwrap_or_else(|| "default".to_string());
-                    self.settings.set_monitor_wallpaper(key, wp_path.clone());
+                    if target_mon == "default" {
+                        self.settings.monitors.clear();
+                    } else {
+                        self.settings.monitors.remove("default");
+                    }
+                    self.settings
+                        .set_monitor_wallpaper(target_mon.clone(), wp_path.clone());
                     let _ = self.settings.save(&self.config_path);
                 }
-                let res = self
-                    .supervisor
-                    .apply(wp_path, title.clone(), &self.settings);
+                let res = self.supervisor.apply_on_monitor(
+                    &target_mon,
+                    wp_path,
+                    title.clone(),
+                    &self.settings,
+                );
                 self.sync_tray_tooltip();
                 let toast = match res {
                     Ok(()) => Some(UiToast {
@@ -611,9 +646,9 @@ impl UiApp {
 
                 let mut reload_err = None;
                 if apply_now.unwrap_or(true)
-                    && self.supervisor.active_path().is_some_and(|a| {
-                        normalize_wallpaper_key(a) == normalize_wallpaper_key(&wp_path)
-                    })
+                    && self
+                        .supervisor
+                        .has_active_path(&normalize_wallpaper_key(&wp_path))
                     && let Err(e) = self.supervisor.reload(&self.settings)
                 {
                     reload_err = Some(e);
@@ -644,9 +679,9 @@ impl UiApp {
                 let _ = self.settings.save(&self.config_path);
                 self.sync_library_overrides();
                 if apply_now.unwrap_or(true)
-                    && self.supervisor.active_path().is_some_and(|a| {
-                        normalize_wallpaper_key(a) == normalize_wallpaper_key(&wp_path)
-                    })
+                    && self
+                        .supervisor
+                        .has_active_path(&normalize_wallpaper_key(&wp_path))
                 {
                     let _ = self.supervisor.reload(&self.settings);
                 }
@@ -664,6 +699,9 @@ impl UiApp {
                 pause_on_battery_saver,
                 high_perf_gpu,
                 close_to_tray,
+                playlist_interval_minutes,
+                playlist_favorites_only,
+                playlist_shuffle,
                 we_assets_override,
                 extra_library_dirs,
             } => {
@@ -679,6 +717,15 @@ impl UiApp {
                 self.settings.high_perf_gpu = high_perf_gpu;
                 if let Some(ct) = close_to_tray {
                     self.settings.close_to_tray = ct;
+                }
+                if let Some(mins) = playlist_interval_minutes {
+                    self.settings.playlist_interval_minutes = mins.min(1440);
+                }
+                if let Some(fav_only) = playlist_favorites_only {
+                    self.settings.playlist_favorites_only = fav_only;
+                }
+                if let Some(shuf) = playlist_shuffle {
+                    self.settings.playlist_shuffle = shuf;
                 }
                 self.settings.we_assets_override = we_assets_override
                     .map(|s| s.trim().to_string())
@@ -858,6 +905,52 @@ impl UiApp {
             item.overrides = self
                 .settings
                 .property_overrides_for_path(std::path::Path::new(&item.path));
+        }
+    }
+
+    fn advance_playlist(&mut self, cursor: &mut usize) {
+        let pool: Vec<&UiWallpaperItem> = self
+            .library
+            .iter()
+            .filter(|w| !self.settings.playlist_favorites_only || w.is_favorite)
+            .collect();
+        if pool.len() < 2 {
+            return;
+        }
+        let current_norm = self
+            .supervisor
+            .active_path()
+            .map(normalize_wallpaper_key)
+            .unwrap_or_default();
+        let next_idx = if self.settings.playlist_shuffle {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.subsec_nanos() as usize);
+            let mut idx = nanos % pool.len();
+            if pool[idx].norm_key == current_norm {
+                idx = (idx + 1) % pool.len();
+            }
+            idx
+        } else {
+            *cursor = (*cursor + 1) % pool.len();
+            if pool[*cursor].norm_key == current_norm {
+                *cursor = (*cursor + 1) % pool.len();
+            }
+            *cursor
+        };
+        let next = pool[next_idx];
+        let next_path = PathBuf::from(&next.path);
+        let next_title = next.title.clone();
+        if self
+            .supervisor
+            .apply(next_path, Some(next_title.clone()), &self.settings)
+            .is_ok()
+        {
+            self.sync_tray_tooltip();
+            self.push_state_to_ui(Some(UiToast {
+                kind: "info".into(),
+                message: format!("Playlist switched to {next_title}"),
+            }));
         }
     }
 }

@@ -97,6 +97,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         pause_policy,
         enable_raw_mouse_input: true,
         synthetic_host: synthetic,
+        target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
     })
     .map_err(|e| e.to_string())?;
 
@@ -208,6 +209,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         pause_policy: PausePolicy::disabled(),
         enable_raw_mouse_input: false,
         synthetic_host: true,
+        target_monitor: None,
     })
     .map_err(|e| e.to_string())?;
 

@@ -150,6 +150,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
+        target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
     })
     .map_err(|e| e.to_string())?;
 
@@ -386,6 +387,10 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
     if let Some(secs) = parse_opt_u64_flag(src, "--seconds") {
         dst.push("--seconds".into());
         dst.push(secs.to_string());
+    }
+    if let Some(mon) = parse_str_flag(src, "--monitor") {
+        dst.push("--monitor".into());
+        dst.push(mon.to_string());
     }
     for flag in ["--synthetic", "--no-pause", "--no-tray", "--devtools"] {
         if has_flag(src, flag) {

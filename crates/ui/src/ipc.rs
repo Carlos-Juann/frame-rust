@@ -77,6 +77,12 @@ pub enum UiRequest {
         high_perf_gpu: bool,
         /// Close window to system tray instead of exiting (`default: true`).
         close_to_tray: Option<bool>,
+        /// Playlist auto-rotation interval in minutes (`0` = disabled).
+        playlist_interval_minutes: Option<u32>,
+        /// Rotate only through Favorite wallpapers.
+        playlist_favorites_only: Option<bool>,
+        /// Shuffle playlist rotation order.
+        playlist_shuffle: Option<bool>,
         /// Optional manual WE `assets/` path override.
         we_assets_override: Option<String>,
         /// Extra custom library directories.
@@ -202,6 +208,10 @@ pub struct UiWallpaperItem {
     pub is_favorite: bool,
     /// Whether this wallpaper was manually imported by the user (can be removed from library).
     pub is_imported: bool,
+    /// Wallpaper `project.json` tags (e.g. `Anime`, `Landscape`, `Relaxing`).
+    pub tags: Vec<String>,
+    /// Content rating from `project.json` (`Everyone`, `Questionable`, `Mature`).
+    pub content_rating: Option<String>,
     /// Content rating or description text if present.
     pub description: Option<String>,
     /// Ordered `project.json` user property definitions.
@@ -264,6 +274,12 @@ pub struct UiSettingsDto {
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
+    /// Automatic playlist rotation interval in minutes (`0` = Off).
+    pub playlist_interval_minutes: u32,
+    /// Rotate only Favorite wallpapers.
+    pub playlist_favorites_only: bool,
+    /// Randomize next playlist wallpaper.
+    pub playlist_shuffle: bool,
     /// Optional WE `assets/` path override.
     pub we_assets_override: Option<String>,
     /// Custom library folder paths.
@@ -281,6 +297,9 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_battery_saver: s.pause_on_battery_saver,
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
+            playlist_interval_minutes: s.playlist_interval_minutes,
+            playlist_favorites_only: s.playlist_favorites_only,
+            playlist_shuffle: s.playlist_shuffle,
             we_assets_override: s
                 .we_assets_override
                 .as_ref()
@@ -415,6 +434,8 @@ fn imported_path_to_ui(
                 .is_some_and(|p| p.general.supportsmultimedia),
             is_favorite: settings.is_favorite(path),
             is_imported: true,
+            tags: project.as_ref().map(|p| p.tags.clone()).unwrap_or_default(),
+            content_rating: project.as_ref().and_then(|p| p.contentrating.clone()),
             description: None,
             properties,
             overrides: settings.property_overrides_for_path(path),
@@ -459,6 +480,8 @@ fn imported_path_to_ui(
         media_integration: false,
         is_favorite: settings.is_favorite(path),
         is_imported: true,
+        tags: Vec::new(),
+        content_rating: Some("Everyone".to_string()),
         description: None,
         properties: Vec::new(),
         overrides: BTreeMap::new(),
@@ -501,6 +524,8 @@ fn wallpaper_entry_to_ui(
         media_integration: entry.project.general.supportsmultimedia,
         is_favorite: settings.is_favorite(&entry.dir),
         is_imported: false,
+        tags: entry.project.tags.clone(),
+        content_rating: entry.project.contentrating.clone(),
         description,
         properties,
         overrides,
