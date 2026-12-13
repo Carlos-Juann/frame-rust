@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! `frame-ui` desktop manager entry point.
 //!
 //! Launches the Wallpaper Engine–inspired library browser, property inspector, display map,
@@ -7,13 +9,31 @@ use std::path::PathBuf;
 
 use frame_ui::{UiApp, UiAppConfig};
 
+#[cfg(not(debug_assertions))]
+fn attach_parent_console_if_cli(args: &[String]) {
+    if args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "--probe-workshop")
+    {
+        // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` only attaches to an already-existing
+        // parent terminal when CLI flags are explicitly passed; it never creates a new CMD window.
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(debug_assertions))]
+    attach_parent_console_if_cli(&args);
+
     tracing_subscriber::fmt()
         .with_target(false)
         .with_max_level(tracing::Level::INFO)
         .init();
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--probe-workshop") {
         let q = frame_ui::workshop::WorkshopQuery {
             sort: "trend".to_string(),
