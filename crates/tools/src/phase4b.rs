@@ -653,6 +653,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         if any_rendered {
             rendered_frames += 1;
         }
+        if let Some(ref mut sp) = sound_player {
+            for sfx_name in bundle.renderer.take_sound_triggers() {
+                sp.trigger_layer(&sfx_name);
+            }
+        }
     }
 
     if let Some(ref mut sp) = sound_player {

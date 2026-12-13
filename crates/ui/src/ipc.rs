@@ -88,6 +88,8 @@ pub enum UiRequest {
         high_perf_gpu: bool,
         /// Close window to system tray instead of exiting (`default: true`).
         close_to_tray: Option<bool>,
+        /// Start `frame-ui --minimized` automatically when signing into Windows.
+        start_with_windows: Option<bool>,
         /// Playlist auto-rotation interval in minutes (`0` = disabled).
         playlist_interval_minutes: Option<u32>,
         /// Rotate only through Favorite wallpapers.
@@ -289,6 +291,8 @@ pub struct UiSettingsDto {
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
+    /// Launch minimized in tray when signing into Windows.
+    pub start_with_windows: bool,
     /// Automatic playlist rotation interval in minutes (`0` = Off).
     pub playlist_interval_minutes: u32,
     /// Rotate only Favorite wallpapers.
@@ -312,6 +316,7 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_battery_saver: s.pause_on_battery_saver,
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
+            start_with_windows: s.start_with_windows,
             playlist_interval_minutes: s.playlist_interval_minutes,
             playlist_favorites_only: s.playlist_favorites_only,
             playlist_shuffle: s.playlist_shuffle,

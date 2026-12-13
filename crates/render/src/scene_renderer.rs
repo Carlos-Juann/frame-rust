@@ -24,7 +24,7 @@ use frame_scene::{
     CameraPathsFile, DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass,
     ModelDefinition, SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
 };
-use frame_script::{SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptValue};
+use frame_script::{SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptLayerOp, ScriptValue};
 use serde_json::Value;
 
 use crate::assets::SceneAssetSource;
@@ -813,6 +813,8 @@ struct CompiledPass {
     last_vs_ubo: RefCell<Vec<u8>>,
     /// Last uploaded FS UBO bytes so static passes skip redundant per-frame `queue.write_buffer`.
     last_fs_ubo: RefCell<Vec<u8>>,
+    vs_layout: wgpu::BindGroupLayout,
+    vs_has_samplers: bool,
     vs_bind_group: wgpu::BindGroup,
     fs_bind_group: wgpu::BindGroup,
     /// Optional per-page fragment bind groups for multi-page `TEXS` spritesheets (`image_id > 0`).
@@ -951,6 +953,66 @@ struct DepthTarget {
     view: wgpu::TextureView,
 }
 
+struct DynamicImageTemplate {
+    vertex_buffer: wgpu::Buffer,
+    spritesheet: Option<SpriteSheetAnim>,
+    pass: CompiledPass,
+}
+
+enum DynamicAssetTemplate {
+    Image(Box<DynamicImageTemplate>),
+    Particle(Box<ParticleLayer>),
+}
+
+struct DynamicImageInstance {
+    name: String,
+    template_key: String,
+    sort_index: Option<usize>,
+    visible: bool,
+    origin: [f32; 3],
+    scale: [f32; 3],
+    angles: [f32; 3],
+    color: [f32; 3],
+    alpha: f32,
+    vs_ubo: Option<wgpu::Buffer>,
+    vs_bind_group: Option<wgpu::BindGroup>,
+}
+
+struct DynamicParticleInstance {
+    name: String,
+    sort_index: Option<usize>,
+    visible: bool,
+    layer: Box<ParticleLayer>,
+}
+
+enum DynamicSceneNode {
+    Image(DynamicImageInstance),
+    Particle(DynamicParticleInstance),
+}
+
+impl DynamicSceneNode {
+    fn name(&self) -> &str {
+        match self {
+            Self::Image(i) => &i.name,
+            Self::Particle(p) => &p.name,
+        }
+    }
+
+    fn sort_index(&self) -> Option<usize> {
+        match self {
+            Self::Image(i) => i.sort_index,
+            Self::Particle(p) => p.sort_index,
+        }
+    }
+
+    fn set_sort_index(&mut self, idx: usize) {
+        match self {
+            Self::Image(i) => i.sort_index = Some(idx),
+            Self::Particle(p) => p.sort_index = Some(idx),
+        }
+    }
+}
+
 enum SceneNode {
     Image(Box<PreparedLayer>),
     Model3D(Box<PreparedModel3D>),
@@ -984,6 +1046,12 @@ pub struct SceneRenderer {
     scene_blit: Option<SceneBlitPass>,
     scene_bloom: Option<SceneBloomPass>,
     nodes: Vec<SceneNode>,
+    node_doc_indices: Vec<usize>,
+    dynamic_templates: HashMap<String, DynamicAssetTemplate>,
+    dynamic_nodes: RefCell<Vec<DynamicSceneNode>>,
+    pending_layer_ops: RefCell<Vec<ScriptLayerOp>>,
+    pending_sound_triggers: RefCell<Vec<String>>,
+    dyn_seed_counter: Cell<u64>,
     sound_specs: Vec<SoundLayerSpec>,
     uses_audio: bool,
     uses_media: bool,
@@ -1359,12 +1427,18 @@ impl SceneRenderer {
         let mut stats = LoadStats::default();
         let mut skipped_layers = Vec::new();
         let mut nodes: Vec<SceneNode> = Vec::new();
+        let mut node_doc_indices: Vec<usize> = Vec::new();
         let mut lights: Vec<SceneLight> = Vec::new();
         let mut sound_specs: Vec<SoundLayerSpec> = Vec::new();
         let mut script_engine: Option<SceneScriptEngine> = None;
         let mut used_direct_swapchain_final = false;
+        let mut named_layer_cursor = 0usize;
 
         for (idx, obj) in doc.objects.iter().enumerate() {
+            let doc_layer_idx = named_layer_cursor;
+            if !obj.name.is_empty() {
+                named_layer_cursor += 1;
+            }
             let visible = obj
                 .visible
                 .as_ref()
@@ -1613,6 +1687,7 @@ impl SceneRenderer {
                     .as_ref()
                     .map_or(initial_visible, |s| s.current.get());
                 stats.models_3d_loaded += 1;
+                node_doc_indices.push(doc_layer_idx);
                 nodes.push(SceneNode::Model3D(Box::new(PreparedModel3D {
                     name: obj.name.clone(),
                     visible: Cell::new(init_vis),
@@ -1709,6 +1784,7 @@ impl SceneRenderer {
                     } else {
                         stats.uncompressed_textures += 1;
                     }
+                    node_doc_indices.push(doc_layer_idx);
                     nodes.push(SceneNode::Particle(Box::new(pl)));
                 } else {
                     skipped_layers.push(format!(
@@ -1805,6 +1881,7 @@ impl SceneRenderer {
                 ) {
                     Ok(renderer) => {
                         stats.texts_loaded += 1;
+                        node_doc_indices.push(doc_layer_idx);
                         nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
                             name: obj.name.clone(),
                             visible: Cell::new(init_vis),
@@ -1849,11 +1926,13 @@ impl SceneRenderer {
                         .and_then(|d| dynamic_to_f32(d, &user_props))
                         .unwrap_or(1.0);
                     let mode = SoundPlaybackMode::parse_str(obj.playbackmode.as_deref());
+                    let start_silent = obj.startsilent.unwrap_or(false);
                     sound_specs.push(SoundLayerSpec {
                         name: obj.name.clone(),
                         tracks,
                         volume,
                         mode,
+                        start_silent,
                     });
                     stats.sounds_loaded += 1;
                 }
@@ -2483,6 +2562,7 @@ impl SceneRenderer {
                 .as_ref()
                 .map_or(initial_visible, |s| s.current.get());
 
+            node_doc_indices.push(doc_layer_idx);
             nodes.push(SceneNode::Image(Box::new(PreparedLayer {
                 name: obj.name.clone(),
                 visible: Cell::new(init_vis),
@@ -2510,11 +2590,48 @@ impl SceneRenderer {
             })));
         }
 
+        // Pre-compile any dynamic assets referenced by `engine.registerAsset('...')` so
+        // `thisScene.createLayer(...)` spawns coins/sprites/particles at runtime with zero disk I/O
+        // and without retaining `.pkg` archive bytes in RAM.
+        let mut dynamic_templates: HashMap<String, DynamicAssetTemplate> = HashMap::new();
+        for asset_path in collect_registered_assets(&doc) {
+            let key = normalize_asset_key(&asset_path);
+            if dynamic_templates.contains_key(&key) {
+                continue;
+            }
+            if let Some(tpl) = load_dynamic_asset_template(
+                gpu,
+                assets,
+                &asset_path,
+                &user_props,
+                ortho_w,
+                ortho_h,
+                doc.general
+                    .perspectiveoverridefov
+                    .or(doc.general.fov)
+                    .unwrap_or(50.0)
+                    .clamp(10.0, 160.0),
+                scene_draw_format,
+                has_depth,
+                max_uncompressed_tex_dim,
+                &mut tex_cache,
+                &fallback_white,
+                &mut stats,
+            ) {
+                dynamic_templates.insert(key, tpl);
+            }
+        }
+
         // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
         // (e.g. selecting active character/background variants and initializing score labels).
+        let mut initial_layer_ops = Vec::new();
+        let mut initial_sound_triggers = Vec::new();
         if let Some(ref mut se) = script_engine {
+            let ops = se.take_scene_ops();
+            initial_layer_ops = ops.layer_ops;
+            initial_sound_triggers = ops.sound_triggers;
             let init_muts = se.take_layer_mutations();
-            apply_layer_mutations(&nodes, &init_muts);
+            apply_layer_mutations(&nodes, &mut [], &init_muts);
         }
 
         // Flush all texture/buffer uploads and wait once so `wgpu` reclaims load-time staging buffers.
@@ -2612,6 +2729,12 @@ impl SceneRenderer {
             scene_blit,
             scene_bloom,
             nodes,
+            node_doc_indices,
+            dynamic_templates,
+            dynamic_nodes: RefCell::new(Vec::new()),
+            pending_layer_ops: RefCell::new(initial_layer_ops),
+            pending_sound_triggers: RefCell::new(initial_sound_triggers),
+            dyn_seed_counter: Cell::new(1),
             sound_specs,
             uses_audio,
             uses_media,
@@ -2636,13 +2759,23 @@ impl SceneRenderer {
         self.uses_media
     }
 
+    /// Drains any one-shot sound layer names triggered by SceneScript `layer.play()` calls.
+    pub fn take_sound_triggers(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_sound_triggers.borrow_mut())
+    }
+
     /// Dispatches live Windows SMTC media metadata and playback state to SceneScript listeners.
     pub fn dispatch_media(&self, snapshot: &MediaMetadataSnapshot) {
         if let Some(se_cell) = &self.script_engine {
             let mut se = se_cell.borrow_mut();
             se.dispatch_media(snapshot);
+            let ops = se.take_scene_ops();
+            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
+            self.pending_sound_triggers
+                .borrow_mut()
+                .extend(ops.sound_triggers);
             let muts = se.take_layer_mutations();
-            apply_layer_mutations(&self.nodes, &muts);
+            apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
     }
 
@@ -2668,8 +2801,13 @@ impl SceneRenderer {
             let world = self.cursor_world_pos(norm_x, norm_y);
             let mut se = se_cell.borrow_mut();
             se.dispatch_cursor_down(world);
+            let ops = se.take_scene_ops();
+            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
+            self.pending_sound_triggers
+                .borrow_mut()
+                .extend(ops.sound_triggers);
             let muts = se.take_layer_mutations();
-            apply_layer_mutations(&self.nodes, &muts);
+            apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
     }
 
@@ -2679,12 +2817,95 @@ impl SceneRenderer {
             let world = self.cursor_world_pos(norm_x, norm_y);
             let mut se = se_cell.borrow_mut();
             se.dispatch_cursor_up(world);
+            let ops = se.take_scene_ops();
+            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
+            self.pending_sound_triggers
+                .borrow_mut()
+                .extend(ops.sound_triggers);
             let muts = se.take_layer_mutations();
-            apply_layer_mutations(&self.nodes, &muts);
+            apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
     }
 
-    fn step_layer_scripts(&self, se: &mut SceneScriptEngine) {
+    fn apply_layer_ops(&self, gpu: &GpuContext, ops: Vec<ScriptLayerOp>, time_sec: f32) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut dyn_nodes = self.dynamic_nodes.borrow_mut();
+        for op in ops {
+            match op {
+                ScriptLayerOp::Create { name, asset } => {
+                    let key = normalize_asset_key(&asset);
+                    let Some(tpl) = self.dynamic_templates.get(&key) else {
+                        continue;
+                    };
+                    match tpl {
+                        DynamicAssetTemplate::Image(img_tpl) => {
+                            let (vs_ubo, vs_bind_group) = if !img_tpl.pass.vs_has_samplers
+                                && img_tpl.pass.vs_ubo.is_some()
+                                && img_tpl.pass.vs_uniforms.buffer_size > 0
+                            {
+                                let size = u64::from(img_tpl.pass.vs_uniforms.buffer_size.max(16));
+                                let ubo = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                                    label: Some(&format!("dyn-vs-ubo-{name}")),
+                                    size,
+                                    usage: wgpu::BufferUsages::UNIFORM
+                                        | wgpu::BufferUsages::COPY_DST,
+                                    mapped_at_creation: false,
+                                });
+                                let bg =
+                                    gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some(&format!("dyn-vs-bg-{name}")),
+                                        layout: &img_tpl.pass.vs_layout,
+                                        entries: &[wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: ubo.as_entire_binding(),
+                                        }],
+                                    });
+                                (Some(ubo), Some(bg))
+                            } else {
+                                (None, None)
+                            };
+                            dyn_nodes.push(DynamicSceneNode::Image(DynamicImageInstance {
+                                name,
+                                template_key: key,
+                                sort_index: None,
+                                visible: true,
+                                origin: [0.0, 0.0, 0.0],
+                                scale: [1.0, 1.0, 1.0],
+                                angles: [0.0, 0.0, 0.0],
+                                color: [1.0, 1.0, 1.0],
+                                alpha: 1.0,
+                                vs_ubo,
+                                vs_bind_group,
+                            }));
+                        }
+                        DynamicAssetTemplate::Particle(ptpl) => {
+                            let seed = self.dyn_seed_counter.get().wrapping_add(1);
+                            self.dyn_seed_counter.set(seed);
+                            let inst = ptpl.spawn_instance(gpu, name.clone(), time_sec, seed);
+                            dyn_nodes.push(DynamicSceneNode::Particle(DynamicParticleInstance {
+                                name,
+                                sort_index: None,
+                                visible: true,
+                                layer: Box::new(inst),
+                            }));
+                        }
+                    }
+                }
+                ScriptLayerOp::Destroy { name } => {
+                    dyn_nodes.retain(|n| n.name() != name);
+                }
+                ScriptLayerOp::Sort { name, index } => {
+                    if let Some(n) = dyn_nodes.iter_mut().find(|n| n.name() == name) {
+                        n.set_sort_index(index);
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_layer_scripts(&self, gpu: &GpuContext, se: &mut SceneScriptEngine, time_sec: f32) {
         for node in &self.nodes {
             match node {
                 SceneNode::Particle(_) => {}
@@ -2814,8 +3035,15 @@ impl SceneRenderer {
                 }
             }
         }
+        let ops = se.take_scene_ops();
+        let mut all_ops = std::mem::take(&mut *self.pending_layer_ops.borrow_mut());
+        all_ops.extend(ops.layer_ops);
+        self.pending_sound_triggers
+            .borrow_mut()
+            .extend(ops.sound_triggers);
+        self.apply_layer_ops(gpu, all_ops, time_sec);
         let muts = se.take_layer_mutations();
-        apply_layer_mutations(&self.nodes, &muts);
+        apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
     }
 
     /// Extracts all loaded `kind=Sound` audio specs once for handoff to `SceneSoundPlayer`.
@@ -3076,7 +3304,7 @@ impl SceneRenderer {
             let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
             let mut se = se_cell.borrow_mut();
             se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
-            self.step_layer_scripts(&mut se);
+            self.step_layer_scripts(gpu, &mut se, time_sec);
         }
 
         // Ensure on-demand `Depth32Float` attachment matches `(scene_w, scene_h)` for 3D scenes only.
@@ -3134,6 +3362,11 @@ impl SceneRenderer {
             ImagePass {
                 layer: &'a PreparedLayer,
                 pass: &'a CompiledPass,
+                fs_page: usize,
+            },
+            DynamicImage {
+                template: &'a DynamicImageTemplate,
+                vs_bg: &'a wgpu::BindGroup,
                 fs_page: usize,
             },
         }
@@ -3241,12 +3474,157 @@ impl SceneRenderer {
                             }
                         }
                     }
+                    SceneOutputDraw::DynamicImage {
+                        template,
+                        vs_bg,
+                        fs_page,
+                    } => {
+                        let pass = &template.pass;
+                        let fs_bg = pass
+                            .page_fs_bind_groups
+                            .get(fs_page)
+                            .unwrap_or(&pass.fs_bind_group);
+                        rpass.set_pipeline(&pass.pipeline);
+                        rpass.set_bind_group(0, vs_bg, &[]);
+                        rpass.set_bind_group(1, fs_bg, &[]);
+                        rpass.set_vertex_buffer(0, template.vertex_buffer.slice(..));
+                        rpass.draw(0..6, 0..1);
+                    }
+                }
+            }
+        };
+
+        let dyn_nodes_ref = self.dynamic_nodes.borrow();
+        let mut dyn_drawn: Vec<bool> = vec![false; dyn_nodes_ref.len()];
+        let prepare_dynamic_draw = |di_idx: usize,
+                                    ubo_buf: &mut Vec<u8>|
+         -> Option<SceneOutputDraw<'_>> {
+            match &dyn_nodes_ref[di_idx] {
+                DynamicSceneNode::Particle(dp) => {
+                    if !dp.visible || dp.layer.alpha <= 1e-4 {
+                        return None;
+                    }
+                    let pl = &dp.layer;
+                    let local = Mat4::mul(
+                        Mat4::translate(pl.origin[0], pl.origin[1], pl.origin[2]),
+                        Mat4::mul(
+                            Mat4::rotate_euler_xyz(pl.angles[0], pl.angles[1], pl.angles[2]),
+                            Mat4::scale(pl.scale[0], pl.scale[1], pl.scale[2]),
+                        ),
+                    );
+                    let world_mvp = Mat4::mul(vp, local);
+                    let inst_count = pl.update_and_upload(gpu, world_mvp.0, time_sec);
+                    (inst_count > 0).then_some(SceneOutputDraw::Particle {
+                        layer: pl,
+                        count: inst_count,
+                    })
+                }
+                DynamicSceneNode::Image(di) => {
+                    if !di.visible || di.alpha <= 1e-4 {
+                        return None;
+                    }
+                    let Some(DynamicAssetTemplate::Image(tpl)) =
+                        self.dynamic_templates.get(&di.template_key)
+                    else {
+                        return None;
+                    };
+                    let model = Mat4::mul(
+                        Mat4::translate(di.origin[0], di.origin[1], di.origin[2]),
+                        Mat4::mul(
+                            Mat4::rotate_euler_xyz(di.angles[0], di.angles[1], di.angles[2]),
+                            Mat4::scale(di.scale[0], di.scale[1], di.scale[2]),
+                        ),
+                    );
+                    let world_mvp = Mat4::mul(vp, model);
+                    let normal_mat3 = model.normal_mat3_std140();
+                    let (ss_trans, ss_rot, ss_page) = tpl
+                        .spritesheet
+                        .as_ref()
+                        .map_or(([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], 0), |ss| {
+                            ss.evaluate(time_sec)
+                        });
+                    let ctx = UniformEvalContext {
+                        mvp: world_mvp,
+                        effect_mvp: world_mvp,
+                        model,
+                        normal_mat3,
+                        vp,
+                        eye_position,
+                        color: di.color,
+                        brightness: 1.0,
+                        alpha: di.alpha,
+                        time_sec,
+                        viewport: [vw, vh],
+                        pointer: [mouse_x, 1.0 - mouse_y],
+                        textures: &tpl.pass.textures,
+                        constants: &tpl.pass.constants,
+                        scripted_constants: &[],
+                        ambient_color: self.ambient_color,
+                        skylight_color: self.skylight_color,
+                        fog_distance_color: self.fog_distance_color,
+                        fog_distance_params: self.fog_distance_params,
+                        tex0_translation: ss_trans,
+                        tex0_rotation: ss_rot,
+                        lights: &self.lights,
+                        bones_std140: None,
+                        audio: &audio_snap,
+                    };
+                    let vs_bg = if let (Some(ubo), Some(bg)) = (&di.vs_ubo, &di.vs_bind_group) {
+                        pack_uniform_buffer_into(
+                            &tpl.pass.vs_uniforms.uniforms,
+                            tpl.pass.vs_uniforms.buffer_size,
+                            &ctx,
+                            ubo_buf,
+                        );
+                        gpu.queue().write_buffer(ubo, 0, ubo_buf);
+                        bg
+                    } else {
+                        if let Some(ubo) = &tpl.pass.vs_ubo {
+                            pack_uniform_buffer_into(
+                                &tpl.pass.vs_uniforms.uniforms,
+                                tpl.pass.vs_uniforms.buffer_size,
+                                &ctx,
+                                ubo_buf,
+                            );
+                            upload_ubo_if_changed(gpu.queue(), ubo, &tpl.pass.last_vs_ubo, ubo_buf);
+                        }
+                        &tpl.pass.vs_bind_group
+                    };
+                    if let Some(ubo) = &tpl.pass.fs_ubo {
+                        pack_uniform_buffer_into(
+                            &tpl.pass.fs_uniforms.uniforms,
+                            tpl.pass.fs_uniforms.buffer_size,
+                            &ctx,
+                            ubo_buf,
+                        );
+                        upload_ubo_if_changed(gpu.queue(), ubo, &tpl.pass.last_fs_ubo, ubo_buf);
+                    }
+                    Some(SceneOutputDraw::DynamicImage {
+                        template: tpl,
+                        vs_bg,
+                        fs_page: ss_page,
+                    })
                 }
             }
         };
 
         // Update all pass UBOs and record passes/particles/text in strict scene z-order.
-        for node in &self.nodes {
+        for (node_idx, node) in self.nodes.iter().enumerate() {
+            if !dyn_nodes_ref.is_empty() {
+                let doc_i = self
+                    .node_doc_indices
+                    .get(node_idx)
+                    .copied()
+                    .unwrap_or(node_idx);
+                for (di_idx, dn) in dyn_nodes_ref.iter().enumerate() {
+                    if !dyn_drawn[di_idx] && dn.sort_index().is_some_and(|s| s <= doc_i) {
+                        dyn_drawn[di_idx] = true;
+                        if let Some(draw) = prepare_dynamic_draw(di_idx, &mut ubo_buf) {
+                            pending_draws.push(draw);
+                        }
+                    }
+                }
+            }
             let layer = match node {
                 SceneNode::Particle(pl) => {
                     let px = pl.origin[0] + parallax_dx * pl.parallax_depth[0];
@@ -3819,6 +4197,16 @@ impl SceneRenderer {
             }
         }
 
+        // Draw any dynamic nodes that were not explicitly sorted before a static layer.
+        for (di_idx, drawn) in dyn_drawn.iter_mut().enumerate() {
+            if !*drawn {
+                *drawn = true;
+                if let Some(draw) = prepare_dynamic_draw(di_idx, &mut ubo_buf) {
+                    pending_draws.push(draw);
+                }
+            }
+        }
+
         // Flush any remaining batched `SceneOutput` draws (and ensure clear runs even for empty scenes).
         flush_scene_draws(
             &mut pending_draws,
@@ -4167,11 +4555,296 @@ fn scene_has_dynamic_layer_scripts(doc: &SceneDocument) -> bool {
     })
 }
 
+fn normalize_asset_key(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// Extracts all relative asset paths passed to `engine.registerAsset('...')` across scene scripts.
+fn collect_registered_assets(doc: &SceneDocument) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut scan_script = |dv: Option<&DynamicValue>| {
+        let Some((src, _)) = dv.and_then(DynamicValue::script_binding) else {
+            return;
+        };
+        let mut rest = src;
+        while let Some(pos) = rest.find("registerAsset") {
+            rest = &rest[pos + "registerAsset".len()..];
+            let trimmed = rest.trim_start();
+            let Some(after_paren) = trimmed.strip_prefix('(') else {
+                continue;
+            };
+            let arg = after_paren.trim_start();
+            let Some(quote) = arg.chars().next().filter(|&c| c == '\'' || c == '"') else {
+                continue;
+            };
+            let after_q = &arg[quote.len_utf8()..];
+            if let Some(end_q) = after_q.find(quote) {
+                let path = after_q[..end_q].trim();
+                if !path.is_empty() && !out.iter().any(|p: &String| p.eq_ignore_ascii_case(path)) {
+                    out.push(path.to_string());
+                }
+            }
+        }
+    };
+    for o in &doc.objects {
+        scan_script(o.visible.as_ref());
+        scan_script(o.origin.as_ref());
+        scan_script(o.scale.as_ref());
+        scan_script(o.angles.as_ref());
+        scan_script(o.alpha.as_ref());
+        scan_script(o.color.as_ref());
+        scan_script(o.text.as_ref());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dynamic_asset_template(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    asset_path: &str,
+    user_props: &BTreeMap<String, Value>,
+    ortho_w: u32,
+    ortho_h: u32,
+    perspective_fov_deg: f32,
+    scene_draw_format: wgpu::TextureFormat,
+    has_depth: bool,
+    max_uncompressed_tex_dim: Option<u32>,
+    tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    fallback_white: &Arc<GpuTexture>,
+    stats: &mut LoadStats,
+) -> Option<DynamicAssetTemplate> {
+    let lower = normalize_asset_key(asset_path);
+    if lower.starts_with("particles/") {
+        let (pl, used_bc) = ParticleLayer::load(
+            gpu,
+            assets,
+            format!("dyn-tpl-{asset_path}"),
+            asset_path,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0],
+            Mat4::identity().0,
+            [0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            1.0,
+            1.0,
+            None,
+            user_props,
+            ortho_h as f32,
+            perspective_fov_deg,
+            scene_draw_format,
+            make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
+            fallback_white,
+            777,
+        )?;
+        stats.particles_loaded += 1;
+        if used_bc {
+            stats.bc_textures += 1;
+        } else {
+            stats.uncompressed_textures += 1;
+        }
+        return Some(DynamicAssetTemplate::Particle(Box::new(pl)));
+    }
+
+    // Load a model JSON (`models/*.json`) into a reusable `DynamicImageTemplate`.
+    let model_text = assets.read_text(asset_path)?;
+    let model_def = ModelDefinition::parse_str(&model_text).ok()?;
+    let mat_path = model_def.material.as_deref()?;
+    let mat_text = assets.read_text(mat_path)?;
+    let mat_def = MaterialDefinition::parse_str(&mat_text).ok()?;
+    let mut mat_pass = mat_def.passes.into_iter().next()?;
+
+    let mut base_textures: Vec<Arc<GpuTexture>> = Vec::new();
+    let mut spritesheet_anim: Option<SpriteSheetAnim> = None;
+    let mut spritesheet_pages: Vec<Arc<GpuTexture>> = Vec::new();
+    for (slot_idx, tex_slot) in mat_pass.textures.iter().enumerate() {
+        if let Some(tex_ref) = tex_slot {
+            if slot_idx == 0
+                && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
+                && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
+                && let Some(sheet) = parsed_tex.spritesheet.as_ref()
+                && !sheet.frames.is_empty()
+            {
+                let max_page = sheet
+                    .frames
+                    .iter()
+                    .map(|f| f.image_id as usize)
+                    .max()
+                    .unwrap_or(0)
+                    .min(parsed_tex.images.len().saturating_sub(1));
+                let mut pages = Vec::with_capacity(max_page + 1);
+                let mut page_sizes = Vec::with_capacity(max_page + 1);
+                for p in 0..=max_page {
+                    if let Ok(ptex) = GpuTexture::from_tex_image_capped(
+                        gpu,
+                        &parsed_tex,
+                        p,
+                        &format!("{resolved}#p{p}"),
+                        max_uncompressed_tex_dim,
+                    ) {
+                        if ptex.is_bc_compressed {
+                            stats.bc_textures += 1;
+                        } else {
+                            stats.uncompressed_textures += 1;
+                        }
+                        page_sizes.push(ptex.texture_size);
+                        pages.push(Arc::new(ptex));
+                    }
+                }
+                if !pages.is_empty() {
+                    let total_duration: f32 = sheet
+                        .frames
+                        .iter()
+                        .map(|f| {
+                            if f.frame_time > 1e-4 {
+                                f.frame_time
+                            } else {
+                                1.0 / 30.0
+                            }
+                        })
+                        .sum();
+                    base_textures.push(Arc::clone(&pages[0]));
+                    spritesheet_pages = pages.clone();
+                    spritesheet_anim = Some(SpriteSheetAnim {
+                        frames: sheet.frames.clone(),
+                        total_duration,
+                        page_sizes,
+                        _page_textures: pages,
+                    });
+                    mat_pass
+                        .combos
+                        .entry("SPRITESHEET".to_string())
+                        .or_insert_with(|| Value::from(1));
+                    continue;
+                }
+            }
+            base_textures.push(load_or_cache_texture(
+                gpu,
+                assets,
+                tex_ref,
+                tex_cache,
+                fallback_white,
+                max_uncompressed_tex_dim,
+                stats,
+            ));
+        } else {
+            base_textures.push(Arc::clone(fallback_white));
+        }
+    }
+    if base_textures.is_empty() {
+        base_textures.push(Arc::clone(fallback_white));
+    }
+
+    let primary_tex = &base_textures[0];
+    let quad_size = if let (Some(w), Some(h)) = (model_def.width, model_def.height)
+        && w > 0.0
+        && h > 0.0
+    {
+        [w as f32, h as f32]
+    } else if let Some(ref ss) = spritesheet_anim
+        && let Some(f0) = ss.frames.first()
+    {
+        [
+            f0.width.abs().max(f0.width_y.abs()).max(1.0),
+            f0.height.abs().max(f0.height_x.abs()).max(1.0),
+        ]
+    } else {
+        [
+            primary_tex.image_size.0.max(1) as f32,
+            primary_tex.image_size.1.max(1) as f32,
+        ]
+    };
+    let (x0, x1, y0, y1) = aligned_bounds(quad_size[0], quad_size[1], Some("center"));
+    let quad_uv_scale = if spritesheet_anim.is_some() {
+        [1.0, 1.0]
+    } else {
+        primary_tex.uv_scale
+    };
+    let quad_verts = build_quad_from_bounds(x0, x1, y0, y1, quad_uv_scale);
+    let vertex_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("dyn-tpl-vb-{asset_path}")),
+        size: (quad_verts.len() * size_of::<SceneVertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue()
+        .write_buffer(&vertex_buffer, 0, SceneVertex::slice_as_bytes(&quad_verts));
+
+    let blend = blend_state_from_we(mat_pass.blending.as_deref());
+    let depth = make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual);
+    let _ = (ortho_w, ortho_h);
+    let pass = compile_material_pass(
+        gpu,
+        assets,
+        &format!("dyn-tpl-{asset_path}"),
+        &mat_pass,
+        base_textures,
+        &spritesheet_pages,
+        user_props,
+        scene_draw_format,
+        blend,
+        depth,
+        PassTarget::SceneOutput,
+        None,
+        tex_cache,
+        fallback_white,
+        stats,
+    )
+    .ok()?;
+
+    Some(DynamicAssetTemplate::Image(Box::new(
+        DynamicImageTemplate {
+            vertex_buffer,
+            spritesheet: spritesheet_anim,
+            pass,
+        },
+    )))
+}
+
 /// Applies cross-layer property mutations produced by `thisScene.getLayer(name)` / `thisLayer`
-/// assignments onto the matching live `SceneNode`s.
-fn apply_layer_mutations(nodes: &[SceneNode], muts: &HashMap<String, ScriptLayerInfo>) {
+/// assignments onto both static `SceneNode`s and runtime-created `DynamicSceneNode`s.
+fn apply_layer_mutations(
+    nodes: &[SceneNode],
+    dynamic_nodes: &mut [DynamicSceneNode],
+    muts: &HashMap<String, ScriptLayerInfo>,
+) {
     if muts.is_empty() {
         return;
+    }
+    for dn in dynamic_nodes {
+        let Some(m) = muts.get(dn.name()) else {
+            continue;
+        };
+        match dn {
+            DynamicSceneNode::Image(di) => {
+                di.visible = m.visible;
+                di.origin = m.origin;
+                di.scale = m.scale;
+                di.angles = [
+                    m.angles[0].to_radians(),
+                    m.angles[1].to_radians(),
+                    m.angles[2].to_radians(),
+                ];
+                di.alpha = m.alpha;
+                di.color = m.color;
+            }
+            DynamicSceneNode::Particle(dp) => {
+                dp.visible = m.visible;
+                dp.layer.origin = m.origin;
+                dp.layer.scale = m.scale;
+                dp.layer.angles = [
+                    m.angles[0].to_radians(),
+                    m.angles[1].to_radians(),
+                    m.angles[2].to_radians(),
+                ];
+                dp.layer.alpha = m.alpha;
+                dp.layer.color = m.color;
+            }
+        }
     }
     for node in nodes {
         match node {
@@ -5594,6 +6267,8 @@ fn build_compiled_pass(
         fs_ubo,
         last_vs_ubo: RefCell::new(Vec::new()),
         last_fs_ubo: RefCell::new(Vec::new()),
+        vs_layout,
+        vs_has_samplers: !vs_meta.samplers.is_empty(),
         vs_bind_group,
         fs_bind_group,
         page_fs_bind_groups,

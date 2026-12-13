@@ -1094,6 +1094,7 @@
     document.getElementById("set-volume-val").textContent = `${state.settings.masterVolume}%`;
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
+    document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
     document.getElementById("set-we-assets").value = state.settings.weAssetsOverride || "";
     renderExtraDirs();
   }
@@ -1517,6 +1518,7 @@
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
         close_to_tray: document.getElementById("set-close-tray").checked,
+        start_with_windows: document.getElementById("set-start-windows").checked,
         playlist_interval_minutes: Number(document.getElementById("set-playlist-interval").value) || 0,
         playlist_favorites_only: document.getElementById("set-playlist-fav").checked,
         playlist_shuffle: document.getElementById("set-playlist-shuffle").checked,

@@ -47,9 +47,9 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $stage = "dist/frame-rust-$tag-win64"
           $zip = "dist/frame-rust-$tag-win64.zip"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/frame-ui.exe" "$stage/"
-          Copy-Item "target/release/frame-tools.exe" "$stage/"
+          New-Item -ItemType Directory -Force -Path "$stage/bin" | Out-Null
+          Copy-Item "target/release/frame-ui.exe" "$stage/frame-rust.exe"
+          Copy-Item "target/release/frame-tools.exe" "$stage/bin/frame-tools.exe"
           Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()

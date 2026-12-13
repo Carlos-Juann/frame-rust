@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Universal 3D Camera Fix, Interactive SceneScript (`cursorDown` / Cross-Layer Mutations) & Hide Anime Filter** — Complete (`94/94` CI tests, `0` warnings)! Ready for owner live verification.
+- **Milestone: Road to 95%+ Parity (Step 1: Dynamic `createLayer`/`destroyLayer`, Script Sound `.play()`, Windows Auto-Start & Embedded EXE Icon)** — Complete (`96/96` CI tests, `0` warnings)!
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -71,6 +71,11 @@
     - Replaced custom camera Euler math with universal right-handed `Mat4::rotate_euler_xyz(angles[0], angles[1], angles[2])` (`forward = -col2`, `up = col1`) matching WE's exact 3D transform convention across all 3D wallpapers (visually verified 1:1 against real WE on `3477054430`).
     - Added full interactive SceneScript support: `cursorDown`/`cursorClick`/`cursorUp` desktop click forwarding (`poll_left_mouse_button`), `thisScene.getLayer(name)` property getters/setters with zero-overhead dirty mutation syncback (`__weTakeLayerMutations`), `localStorage`, `engine.registerAsset`, `applyUserProperties` on init, and loading initially hidden layers for scenes with dynamic layer scripts (visually verified `dino_run` jumping cleanly into mid-air with `vita_jump` via `--demo-click`).
     - Added **Hide Anime** filter checkbox to both **Installed** (local tag exclusion) and **Discover** (Steam Workshop `&excludedtags[]=Anime` + client-side filter).
+- **Phase 9 (Road to 95%+ Parity — Step 1)**:
+  - **Dynamic Runtime `thisScene.createLayer` / `destroyLayer` / `sortLayer`**: Pre-compiles `engine.registerAsset(...)` templates (`models/*.json` & `particles/*.json`) during scene load (retaining zero `.pkg` archive bytes in RAM) and spawns per-instance GPU UBOs / `ParticleLayer` bursts on demand in exact z-order (`sortLayer`). Visually verified on `dino_run` (`tests/output/dino_coin.png`: spinning golden coins spawn dynamically at `t=3.0s`, scroll across the screen, and trigger `particles/coinget.json` bursts).
+  - **Script Sound Triggers (`layer.play()`) & `startsilent`**: Added `SceneObject::startsilent` so trigger-only sound layers (`jump`, `coin`) stay silent at load and fire one-shot `rodio` playback on `thisScene.getLayer(name).play()`.
+  - **Windows Auto-Start (`crates/ui/src/autostart.rs`)**: Safe Win32 RAII `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` toggle (**Start with Windows (minimized to tray)**) in Settings.
+  - **Embedded Windows `.ico` & Single-Top-Level Release Layout**: Generated multi-size `crates/ui/assets/app.ico` (16–256px) and embedded it + PE product metadata into `frame-ui.exe` via `winresource`; updated `resolve_worker_executable()` and `.github/workflows/release.yml` so future releases present one clean top-level `frame-rust.exe` with `bin\frame-tools.exe` tucked underneath.
 
 ## Next Up
 1. Owner live desktop verification of all 6 fixed wallpapers, per-wallpaper Properties audio mute/volume, cropped `F` tray icon + left-click matte-dark menu, and GitHub push.
@@ -80,4 +85,3 @@
 - **Still deferred (explicitly reported, never silent)**:
   - **Real-time 3D shadow atlas (`LIGHTS_SHADOW_MAPPING`) & SSAO (`SCENESSAO`)**: 3D `.mdl` scenes render with full `Depth32Float` occlusion, direct PBR 4-light shading (`PerformLighting_V1`), normal maps, emissive maps, and distance fog; shadow-map projection (`g_Texture6`) and screen-space AO remain disabled (`0`).
   - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred (eye blinking on `3085606089` already animates via `Blink Puppet` skeletal rig).
-  - **Dynamic runtime `thisScene.createLayer(asset)` spawning**: scripted coins/particles spawned dynamically at runtime (e.g., `dino_run` coins) currently run in JS state without spawning new GPU draw nodes yet; jump physics, sprite switching (`walk` <-> `jump`), cursor following, dinosaur/level switching, and score text all run live.

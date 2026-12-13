@@ -563,9 +563,12 @@ pub struct SceneObject {
     /// Optional animation layers (puppet rigs).
     #[serde(default)]
     pub animationlayers: Vec<Value>,
-    /// Sound playback mode (`loop`, `random`, ...).
+    /// Sound playback mode (`loop`, `random`, `single`, ...).
     #[serde(default)]
     pub playbackmode: Option<String>,
+    /// Whether this sound layer stays silent at load until triggered via `layer.play()`.
+    #[serde(default)]
+    pub startsilent: Option<bool>,
     /// Sound volume.
     #[serde(default)]
     pub volume: Option<DynamicValue>,

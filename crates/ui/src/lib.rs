@@ -4,6 +4,7 @@
 //! isolated background wallpaper worker supervisor.
 
 pub mod app;
+pub mod autostart;
 pub mod ipc;
 pub mod protocol;
 pub mod supervisor;

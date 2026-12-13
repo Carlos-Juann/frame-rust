@@ -266,6 +266,9 @@ globalThis.__weScripts = [];
 globalThis.__weLayers = {};
 globalThis.__weLayerList = [];
 globalThis.__weMutatedLayers = Object.create(null);
+globalThis.__weLayerOps = [];
+globalThis.__weSoundTriggers = [];
+globalThis.__weNextDynId = 1;
 
 globalThis.localStorage = (function() {
     const store = Object.create(null);
@@ -300,25 +303,34 @@ globalThis.__weScene = {
         return globalThis.__weLayerList.slice();
     },
     createLayer(asset) {
-        return {
-            name: String(asset || '__dynamic'),
-            origin: new Vec3(0, 0, 0),
-            scale: new Vec3(1, 1, 1),
-            angles: new Vec3(0, 0, 0),
+        const name = '__dyn_' + (globalThis.__weNextDynId++);
+        const layer = globalThis.__weRegisterLayer({
+            name: name,
+            origin: [0, 0, 0],
+            scale: [1, 1, 1],
+            angles: [0, 0, 0],
             alpha: 1,
             visible: true,
-            color: new Vec3(1, 1, 1),
+            color: [1, 1, 1],
             text: '',
-            play() {},
-            stop() {},
-            pause() {},
-            isPlaying() { return false; },
-            getMaterial() { return {}; },
-            getLayer(n) { return globalThis.__weScene.getLayer(n); },
-        };
+        });
+        globalThis.__weLayerOps.push({ op: 'create', name: name, asset: String(asset || '') });
+        return layer;
     },
-    destroyLayer() {},
-    sortLayer() {},
+    destroyLayer(layer) {
+        if (!layer || typeof layer.name !== 'string') return;
+        const name = layer.name;
+        globalThis.__weLayerOps.push({ op: 'destroy', name: name });
+        delete globalThis.__weLayers[name];
+        delete globalThis.__weMutatedLayers[name];
+        const idx = globalThis.__weLayerList.indexOf(layer);
+        if (idx >= 0) globalThis.__weLayerList.splice(idx, 1);
+    },
+    sortLayer(layer, index) {
+        if (!layer || typeof layer.name !== 'string') return;
+        const idx = Math.max(0, Math.floor(Number(index) || 0));
+        globalThis.__weLayerOps.push({ op: 'sort', name: layer.name, index: idx });
+    },
 };
 
 globalThis.__weRegisterLayer = function(d) {
@@ -351,7 +363,7 @@ globalThis.__weRegisterLayer = function(d) {
         set color(v) { this.__color = new Vec3(v); markDirty(); },
         get text() { return this.__text; },
         set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
-        play() {},
+        play() { globalThis.__weSoundTriggers.push(name); },
         stop() {},
         pause() {},
         isPlaying() { return false; },
@@ -384,6 +396,19 @@ globalThis.__weTakeLayerMutations = function() {
     }
     globalThis.__weMutatedLayers = Object.create(null);
     return JSON.stringify(out);
+};
+
+globalThis.__weTakeSceneOps = function() {
+    if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundTriggers.length === 0) {
+        return null;
+    }
+    const payload = {
+        layerOps: globalThis.__weLayerOps,
+        soundTriggers: globalThis.__weSoundTriggers,
+    };
+    globalThis.__weLayerOps = [];
+    globalThis.__weSoundTriggers = [];
+    return JSON.stringify(payload);
 };
 
 globalThis.engine = {

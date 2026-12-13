@@ -295,11 +295,12 @@ pub struct ParticleLayer {
     channel_mode: f32,
 
     state: RefCell<ParticleSimState>,
-    pipeline: wgpu::RenderPipeline,
+    bgl: Arc<wgpu::BindGroupLayout>,
+    pipeline: Arc<wgpu::RenderPipeline>,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
-    _texture: Arc<GpuTexture>,
+    texture: Arc<GpuTexture>,
 }
 
 impl ParticleLayer {
@@ -441,9 +442,8 @@ impl ParticleLayer {
                 source: wgpu::ShaderSource::Wgsl(PARTICLE_WGSL.into()),
             });
 
-        let bgl = gpu
-            .device()
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bgl = Arc::new(gpu.device().create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
                 label: Some("we-particle-bgl"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
@@ -473,7 +473,8 @@ impl ParticleLayer {
                         count: None,
                     },
                 ],
-            });
+            },
+        ));
 
         let uniform_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("particle-ubo-{name}")),
@@ -505,14 +506,13 @@ impl ParticleLayer {
             .device()
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("we-particle-pl"),
-                bind_group_layouts: &[Some(&bgl)],
+                bind_group_layouts: &[Some(bgl.as_ref())],
                 immediate_size: 0,
             });
 
         let blend = particle_blend_state(mat_pass.blending.as_deref());
-        let pipeline = gpu
-            .device()
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = Arc::new(gpu.device().create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
                 label: Some(&format!("we-particle-rp-{name}")),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
@@ -540,7 +540,8 @@ impl ParticleLayer {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            });
+            },
+        ));
 
         let instance_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("particle-inst-{name}")),
@@ -599,11 +600,12 @@ impl ParticleLayer {
                 rng: FastRng::new(seed),
                 scratch_instances: Vec::with_capacity(max_count),
             }),
+            bgl,
             pipeline,
             uniform_buffer,
             bind_group,
             instance_buffer,
-            _texture: texture,
+            texture,
         };
 
         // Pre-warm continuous emitters (`rate > 0`) across one lifetime so rain/snow/fog is evenly
@@ -629,6 +631,100 @@ impl ParticleLayer {
         }
 
         Some((layer, uploaded_bc))
+    }
+
+    /// Spawns a fresh runtime particle instance sharing this template's compiled pipeline and texture
+    /// (used for `thisScene.createLayer('particles/*.json')` dynamic bursts).
+    #[must_use]
+    pub fn spawn_instance(
+        &self,
+        gpu: &GpuContext,
+        name: String,
+        spawn_time: f32,
+        seed: u64,
+    ) -> Self {
+        let uniform_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-dyn-ubo-{name}")),
+            size: size_of::<ParticleUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-dyn-bg-{name}")),
+            layout: self.bgl.as_ref(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.texture.sampler),
+                },
+            ],
+        });
+        let instance_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-dyn-inst-{name}")),
+            size: (self.max_count * size_of::<ParticleInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let inst = Self {
+            name,
+            origin: [0.0; 3],
+            scale: [1.0; 3],
+            angles: [0.0; 3],
+            parent_transform: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            parallax_depth: [0.0; 2],
+            color: self.color,
+            brightness: self.brightness,
+            alpha: self.alpha,
+            max_count: self.max_count,
+            count_mult: self.count_mult,
+            avg_lifetime: self.avg_lifetime,
+            speed_mult: self.speed_mult,
+            lifetime_mult: self.lifetime_mult,
+            size_mult: self.size_mult,
+            alpha_mult: self.alpha_mult,
+            rate_mult: self.rate_mult,
+            tex_aspect: self.tex_aspect,
+            perspective: self.perspective,
+            camera_z: self.camera_z,
+            color_override: self.color_override,
+            user_color_blend: self.user_color_blend,
+            seq_multiplier: self.seq_multiplier,
+            random_frame: self.random_frame,
+            emitters: self.emitters.clone(),
+            initializers: self.initializers.clone(),
+            operators: self.operators.clone(),
+            renderer_kind: self.renderer_kind,
+            sprite_uv_frames: self.sprite_uv_frames.clone(),
+            default_uv_rect: self.default_uv_rect,
+            channel_mode: self.channel_mode,
+            state: RefCell::new(ParticleSimState {
+                particles: Vec::with_capacity(self.max_count.min(64)),
+                emit_accum: vec![0.0; self.emitters.len()],
+                did_burst: false,
+                sim_time: 0.0,
+                last_render_time: Some(spawn_time),
+                rng: FastRng::new(seed),
+                scratch_instances: Vec::with_capacity(self.max_count.min(64)),
+            }),
+            bgl: Arc::clone(&self.bgl),
+            pipeline: Arc::clone(&self.pipeline),
+            uniform_buffer,
+            bind_group,
+            instance_buffer,
+            texture: Arc::clone(&self.texture),
+        };
+        inst.step_once(0.0);
+        inst
     }
 
     /// Advances the particle simulation to `time_sec` and uploads active instances to the GPU.

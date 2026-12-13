@@ -103,6 +103,40 @@ impl Default for ScriptLayerInfo {
     }
 }
 
+/// Dynamic layer lifecycle operations emitted by SceneScript (`thisScene.createLayer` /
+/// `destroyLayer` / `sortLayer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptLayerOp {
+    /// Spawn a new dynamic layer from a pre-registered asset path (`models/*.json` or `particles/*.json`).
+    Create {
+        /// Unique synthetic layer name (e.g. `"__dyn_1"`).
+        name: String,
+        /// Relative asset path passed to `thisScene.createLayer(...)`.
+        asset: String,
+    },
+    /// Destroy a previously spawned dynamic layer by name.
+    Destroy {
+        /// Synthetic layer name to remove.
+        name: String,
+    },
+    /// Reposition a dynamic layer at a specific scene z-order index.
+    Sort {
+        /// Synthetic layer name to sort.
+        name: String,
+        /// Target scene layer index (from `thisScene.getLayerIndex`).
+        index: usize,
+    },
+}
+
+/// Queued runtime scene mutations (dynamic layer ops + one-shot sound `.play()` triggers).
+#[derive(Debug, Clone, Default)]
+pub struct SceneScriptOps {
+    /// Ordered dynamic layer create/destroy/sort commands.
+    pub layer_ops: Vec<ScriptLayerOp>,
+    /// Sound layer names triggered via `layer.play()`.
+    pub sound_triggers: Vec<String>,
+}
+
 /// Opaque handle to a compiled SceneScript property instance inside [`SceneScriptEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScriptHandle(usize);
@@ -309,6 +343,73 @@ impl SceneScriptEngine {
             );
         }
         out
+    }
+
+    /// Drains any dynamic layer ops (`createLayer`/`destroyLayer`/`sortLayer`) and sound
+    /// `.play()` triggers queued during `init`, `cursorDown`, or `update` (zero allocations
+    /// when no dynamic ops occurred).
+    pub fn take_scene_ops(&mut self) -> SceneScriptOps {
+        let json_opt = self
+            .with_timeout(|ctx| {
+                let take: Function = ctx
+                    .globals()
+                    .get("__weTakeSceneOps")
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+                let res: JsValue = take
+                    .call::<_, JsValue>(())
+                    .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+                Ok(res.as_string().and_then(|s| s.to_string().ok()))
+            })
+            .ok()
+            .flatten();
+
+        let Some(raw) = json_opt else {
+            return SceneScriptOps::default();
+        };
+        let Ok(val) = serde_json::from_str::<JsonValue>(&raw) else {
+            return SceneScriptOps::default();
+        };
+        let mut ops = SceneScriptOps::default();
+        if let Some(arr) = val.get("layerOps").and_then(JsonValue::as_array) {
+            for item in arr {
+                let kind = item.get("op").and_then(JsonValue::as_str).unwrap_or("");
+                let name = item
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                match kind {
+                    "create" => {
+                        let asset = item
+                            .get("asset")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        ops.layer_ops.push(ScriptLayerOp::Create { name, asset });
+                    }
+                    "destroy" => ops.layer_ops.push(ScriptLayerOp::Destroy { name }),
+                    "sort" => {
+                        let index =
+                            item.get("index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+                        ops.layer_ops.push(ScriptLayerOp::Sort { name, index });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(arr) = val.get("soundTriggers").and_then(JsonValue::as_array) {
+            for s in arr {
+                if let Some(name) = s.as_str()
+                    && !name.is_empty()
+                {
+                    ops.sound_triggers.push(name.to_string());
+                }
+            }
+        }
+        ops
     }
 
     /// Dispatches live Windows SMTC media metadata and playback state to all scripts

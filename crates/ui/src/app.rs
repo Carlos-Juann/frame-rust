@@ -245,7 +245,9 @@ impl UiApp {
             .config_path
             .clone()
             .unwrap_or_else(AppSettings::default_path);
-        let settings = AppSettings::load_or_default(&config_path)?;
+        let mut settings = AppSettings::load_or_default(&config_path)?;
+        // Sync displayed auto-start toggle with live HKCU Run registry state (read-only).
+        settings.start_with_windows = crate::autostart::is_autostart_enabled();
         let previews = PreviewRegistry::default();
         let supervisor = WallpaperSupervisor::new();
         let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(TRAY_LOGO_PNG)).ok();
@@ -748,6 +750,7 @@ impl UiApp {
                 pause_on_battery_saver,
                 high_perf_gpu,
                 close_to_tray,
+                start_with_windows,
                 playlist_interval_minutes,
                 playlist_favorites_only,
                 playlist_shuffle,
@@ -766,6 +769,15 @@ impl UiApp {
                 self.settings.high_perf_gpu = high_perf_gpu;
                 if let Some(ct) = close_to_tray {
                     self.settings.close_to_tray = ct;
+                }
+                let mut autostart_err: Option<String> = None;
+                if let Some(sw) = start_with_windows
+                    && sw != self.settings.start_with_windows
+                {
+                    match crate::autostart::set_autostart_enabled(sw) {
+                        Ok(()) => self.settings.start_with_windows = sw,
+                        Err(err) => autostart_err = Some(err),
+                    }
                 }
                 if let Some(mins) = playlist_interval_minutes {
                     self.settings.playlist_interval_minutes = mins.min(1440);
@@ -796,12 +808,12 @@ impl UiApp {
                 let reload_res = self.supervisor.reload(&self.settings);
                 self.sync_tray_tooltip();
 
-                let toast = match (save_res, reload_res) {
-                    (Err(e), _) | (_, Err(e)) => Some(UiToast {
+                let toast = match (autostart_err, save_res, reload_res) {
+                    (Some(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Some(UiToast {
                         kind: "error".into(),
                         message: e,
                     }),
-                    (Ok(()), Ok(())) => Some(UiToast {
+                    (None, Ok(()), Ok(())) => Some(UiToast {
                         kind: "ok".into(),
                         message: "Settings saved and applied".into(),
                     }),

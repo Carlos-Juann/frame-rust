@@ -452,6 +452,10 @@ pub fn resolve_worker_executable() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        let nested = dir.join("bin").join("frame-tools.exe");
+        if nested.is_file() {
+            return nested;
+        }
         let sibling = dir.join("frame-tools.exe");
         if sibling.is_file() {
             return sibling;

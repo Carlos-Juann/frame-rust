@@ -57,6 +57,8 @@ pub struct AppSettings {
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
     pub close_to_tray: bool,
+    /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
+    pub start_with_windows: bool,
     /// Automatic playlist wallpaper rotation interval in minutes (`0` = disabled).
     pub playlist_interval_minutes: u32,
     /// Rotate only through Favorite wallpapers when playlist auto-cycle is enabled.
@@ -99,6 +101,7 @@ impl Default for AppSettings {
             pause_on_battery_saver: true,
             high_perf_gpu: false,
             close_to_tray: true,
+            start_with_windows: false,
             playlist_interval_minutes: 0,
             playlist_favorites_only: false,
             playlist_shuffle: true,
