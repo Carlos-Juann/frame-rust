@@ -276,6 +276,7 @@ pub struct ParticleLayer {
     rate_mult: f32,
     tex_aspect: f32,
     perspective: bool,
+    camera_z: f32,
     color_override: Option<[f32; 3]>,
     seq_multiplier: f32,
     random_frame: bool,
@@ -313,6 +314,7 @@ impl ParticleLayer {
         alpha: f32,
         instance_override: Option<&Value>,
         user_props: &BTreeMap<String, Value>,
+        ortho_height: f32,
         target_format: wgpu::TextureFormat,
         fallback_white: &Arc<GpuTexture>,
         seed: u64,
@@ -362,6 +364,8 @@ impl ParticleLayer {
             (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
         });
         let perspective = (def.flags.unwrap_or(0) & 4) != 0;
+        // Standard WE perspective camera distance for default 50-degree vertical FOV: `h / (2 * tan(25°))`.
+        let camera_z = (ortho_height.max(64.0) / (2.0 * (25.0f32.to_radians()).tan())).max(500.0);
 
         let default_uv_rect = [0.0, 0.0, texture.uv_scale[0], texture.uv_scale[1]];
 
@@ -526,6 +530,7 @@ impl ParticleLayer {
             rate_mult: ov.rate,
             tex_aspect,
             perspective,
+            camera_z,
             color_override: ov.color_override,
             seq_multiplier: def.sequencemultiplier.unwrap_or(1.0).max(0.01),
             random_frame: def
@@ -629,29 +634,34 @@ impl ParticleLayer {
             if p.alpha <= 0.001 || p.size <= 0.05 {
                 continue;
             }
+            // In Wallpaper Engine, `sizerandom` specifies a half-scale particle size (`size * 0.5`)
+            // in local emitter space; scaling by `0.5` aligns fog, light shafts, leaves, fireflies,
+            // and raindrops with real WE proportions.
+            let half_size = p.size * 0.5;
             let (dir_x, dir_y, mut width, mut height) = match self.renderer_kind {
                 RendererKind::Sprite => {
                     let (s, c) = p.rot_z.sin_cos();
-                    (s, c, p.size, p.size * self.tex_aspect)
+                    (s, c, half_size, half_size * self.tex_aspect)
                 }
                 RendererKind::SpriteTrail { length, max_length } => {
-                    let speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
-                    let (dx, dy) = if speed > 1e-3 {
-                        (p.vel[0] / speed, p.vel[1] / speed)
+                    let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
+                    let (dx, dy) = if raw_speed > 1e-3 {
+                        (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
                     } else {
                         (0.0, 1.0)
                     };
-                    // Matches WE `common_particles.h`: `up = dir * clamp(speed * length, 1.0, max_length)`
-                    // multiplied by `p.size * textureRatio` in `ComputeParticlePosition`.
-                    let up_scale = (speed * length).clamp(1.0, max_length.max(1.0));
-                    (dx, dy, p.size, p.size * up_scale * self.tex_aspect)
+                    // Effective screen-space speed accounts for `instanceoverride.speed`, and trail
+                    // length multiplies `half_size * clamp(eff_speed * length, 1.0, max_length)`.
+                    let eff_speed = raw_speed * self.speed_mult.max(0.05);
+                    let up_scale = (eff_speed * length).clamp(1.0, max_length.max(1.0));
+                    (dx, dy, half_size, half_size * up_scale * self.tex_aspect)
                 }
             };
 
             let (px, py, pz) = if self.perspective {
-                // Depth perspective scaling for `flags & 4` emitters (e.g. `rainperspective`).
-                let z = p.pos[2].clamp(-1200.0, 950.0);
-                let persp = (1400.0 / (1400.0 - z)).clamp(0.4, 2.2);
+                // Perspective projection matching WE's 50-degree vertical FOV (`camera_z = ortho_h / (2 * tan(25°))`).
+                let z_clamped = p.pos[2].clamp(-self.camera_z * 0.75, self.camera_z * 0.45);
+                let persp = (self.camera_z / (self.camera_z - z_clamped)).clamp(0.45, 1.65);
                 width *= persp;
                 height *= persp;
                 (p.pos[0] * persp, p.pos[1] * persp, 0.0)

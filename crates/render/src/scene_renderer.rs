@@ -573,6 +573,7 @@ impl SceneRenderer {
                     alpha,
                     obj.instanceoverride.as_ref(),
                     &user_props,
+                    ortho_h as f32,
                     scene_draw_format,
                     &fallback_white,
                     seed,
