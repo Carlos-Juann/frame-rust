@@ -1,11 +1,18 @@
 //! Data model for `project.json`, `scene.json`, materials, effects,
 //! particle systems, puppet rigs, and Steam library resolution.
 
+pub mod config;
+pub mod library;
 pub mod material;
 pub mod particle;
 pub mod project;
 pub mod scene;
 pub mod steam;
+
+pub use config::{AppSettings, MonitorWallpaperAssignment, SETTINGS_SCHEMA_VERSION};
+pub use library::{
+    LibraryScanResult, WallpaperLibraryEntry, WallpaperSource, scan_wallpaper_library,
+};
 
 pub use material::{
     EffectDefinition, EffectFboSpec, EffectPassBind, EffectPassSpec, MaterialDefinition,

@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Phase 4f (Windows SMTC Media Integration + `rodio` Scene Sound Layers + Scripted Effect Uniforms & `thisScene.getLayer` + Dynamic Lights & 3D Perspective Camera + Direct Swapchain Final Pass)** — Complete & Verified via CI (`73/73` tests, `0` warnings), headless PNG visual inspection, and live 30 FPS RAM/GPU benchmarks across `2447397404` (`skipped=0`, `sounds=1`, `36.6 MB` WS / `233.1 MB` Private), `3085606089` (`9/9` effects, `15/15` passes, `7` scripts, `uses_audio=true`, `uses_media=true`, `44.0 MB` WS / `217.7 MB` Private, `14.65%` 3D GPU), `1959836574` (`12/12` layers, `skipped=0`, `18.1 MB` WS / `139.0 MB` Private, `5.4%` 3D GPU), and `3477054430` (`lights=4`, perspective camera). Awaiting owner's live desktop verification before starting Phase 5.
+- **Milestone: Phase 5 (Application Wallpapers + Native Windows System Tray + Steam Library Scanner + Persistent `settings.json` + Unified `run-wallpaper` Launcher + Phase 4f Visual Parity Polish)** — Complete & Verified via CI (`77/77` tests, `0` warnings), real Steam library scan (`33` wallpapers discovered), live `run-wallpaper 3085606089` (`60/60` frames), and live `run-app charmap.exe` (`SetParent` embed + `0` leftover processes after Job Object teardown). Ready for owner review and **Phase 6 (`frame-ui`)** kickoff!
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -42,14 +42,16 @@
   - **Scripted Effect Uniforms & `thisScene.getLayer(name)`**: Pre-registered all named scene objects in `__weLayers` before script `init()` and compiled inline `constantshadervalues.*.script` overrides (unlocking `Simple_Audio_Bars` opacity script on `3085606089` -> `7` active scripts).
   - **Dynamic Lights (`kind=Light`) & 3D Perspective Camera**: Wired `g_LightsPosition[4]`, `g_LightsColorPremultiplied[3]` (with light 3 packed in `.w`), `g_LightAmbientColor`, `g_LightSkylightColor`, `g_EyePosition`, `std140` `g_NormalModelMatrix`, and `orthogonalprojection == null` right-handed perspective camera (`Mat4::look_at_rh` + `Mat4::perspective_wgpu_rh`).
   - **Direct Swapchain Final Pass (`PassTarget::FinalSwapchain`)**: Trailing unconditional fullscreen compose passes render directly into `target_view` with `LoadOp::DontCare`, eliminating the extra `scene_blit` pass.
+  - **Owner Visual Parity Fixes (`e38885b`, `421982f`)**: Fixed WE `300 DPI` (`300/72`) `Text` sizing + dynamic `maxwidth`/`maxrows`/ellipsis + DirectWrite gamma (`cov^0.72`), added NaN-safe `_we_smoothstep` & clean transparent local compose RT clearing for `Simple_Audio_Bars`, upgraded FFT to `2048`-pt, wired `g_Color`/`g_Alpha` for `flat` (`Solid` audio-bar baseline), and added lightweight quarter-res `general.bloom` (`bloomthreshold`, `bloomstrength`, `bloomtint`).
+- **Phase 5 (Application Wallpapers, System Tray, Library Discovery & Persistent Settings — `ADR-017`)**:
+  - **Application Wallpapers (`crates/desktop-host/src/app_embed.rs`)**: Win32 RAII Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `EnumWindows` main window discovery + chrome/taskbar stripping + `SetParent` embedding behind desktop icons (`run-app`, verified with `charmap.exe` -> `0` leftover processes on exit).
+  - **Native Windows System Tray (`crates/desktop-host/src/tray.rs`)**: Pure-Win32 RAII `Shell_NotifyIconW` tray icon with right-click popup menu (`Pause/Resume`, `Mute/Unmute`, `Reload Wallpaper`, `Exit frame-rust`) integrated into `run-scene`, `run-app`, and `run-wallpaper`.
+  - **Library Discovery & Persistent Config (`crates/scene/src/{library,config}.rs`)**: Auto-scans Steam Workshop (`431960`), local WE `defaultprojects`, and custom folders (`list-library` discovered 33 wallpapers); atomic `%APPDATA%\frame-rust\settings.json` persistence (`show-config`, `run-wallpaper --save`) + `SceneAssetSource::with_user_property_overrides`.
 
 ## Next Up
-1. Owner live desktop verification of Phase 4f (`2447397404` live Lofi ambient soundtrack + auto-pause + `--volume`/`--mute`; `3085606089` live Spotify/YouTube SMTC Artist/Title display + audio-reactive bars).
-2. **Phase 5 — Application Wallpapers, System Tray & Persistent Configuration**:
-   - Application wallpaper embedding (`type: "application"`, spawning & reparenting Win32 app windows cleanly behind desktop icons with crash/exit recovery).
-   - System tray icon + quick pause/mute/reload/exit menu, Steam Workshop library discovery & persistent user settings (`settings.json` per-monitor wallpaper assignments, per-wallpaper user property overrides, FPS/volume/pause rules).
-3. **Phase 6 — Desktop GUI (`frame-ui`, `PD-006`)**:
-   - Flawless, native-feeling library & per-wallpaper property editor modeled closely on Wallpaper Engine's UI (non-AI-looking layout, thumbnails, search/filter, monitor picker, live property sliders/color pickers).
+1. Owner live desktop verification of Phase 5 (`list-library`, `run-wallpaper 3085606089 --save`, system tray Pause/Mute/Reload/Exit, updated `Solid` baseline + golden `bloom` glow on `3085606089`, and `run-app`).
+2. **Phase 6 — Desktop GUI (`frame-ui`, `PD-006`)**:
+   - Flawless, native-feeling Wallpaper Engine–inspired desktop library & per-wallpaper property editor (clean, non-AI-looking design: thumbnail grid with search/type filters, monitor picker, live property sliders/color pickers/combos, tray integration, settings panel).
 
 ## Known Bugs & Open Risks
 - **Still deferred (explicitly reported, never silent)**:

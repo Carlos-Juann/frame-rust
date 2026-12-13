@@ -18,6 +18,7 @@ pub struct SceneAssetSource {
     pkg: Option<PkgArchive>,
     scene_dir: Option<PathBuf>,
     we_assets_dir: Option<PathBuf>,
+    property_overrides: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl SceneAssetSource {
@@ -54,6 +55,7 @@ impl SceneAssetSource {
             pkg,
             scene_dir,
             we_assets_dir,
+            property_overrides: std::collections::BTreeMap::new(),
         })
     }
 
@@ -68,7 +70,18 @@ impl SceneAssetSource {
             pkg,
             scene_dir,
             we_assets_dir,
+            property_overrides: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Applies persistent or UI-edited `project.json` user property overrides on top of defaults.
+    #[must_use]
+    pub fn with_user_property_overrides(
+        mut self,
+        overrides: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        self.property_overrides = overrides;
+        self
     }
 
     /// Returns the resolved user Wallpaper Engine `assets/` directory, if found.
@@ -77,7 +90,7 @@ impl SceneAssetSource {
         self.we_assets_dir.as_deref()
     }
 
-    /// Loads default user property values from `project.json` (if present in the scene folder).
+    /// Loads default user property values from `project.json` merged with any runtime overrides.
     #[must_use]
     pub fn load_user_property_defaults(
         &self,
@@ -91,6 +104,9 @@ impl SceneAssetSource {
                     props.insert(k.clone(), prop.value.clone());
                 }
             }
+        }
+        for (k, v) in &self.property_overrides {
+            props.insert(k.clone(), v.clone());
         }
         props
     }

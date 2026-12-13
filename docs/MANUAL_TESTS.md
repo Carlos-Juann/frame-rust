@@ -228,3 +228,32 @@ cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\st
 - [ ] **Lofi Cabin (`2447397404`) ambient sound & auto-pause**: The embedded Lofi MP3 track plays smoothly at default volume, respects `--volume 35` and `--mute`, pauses automatically when you maximize any window (and resumes cleanly when you unmaximize), and stops immediately on `Ctrl-C`.
 - [ ] **Stray Feline (`3085606089`) Windows SMTC media metadata**: When playing a track in Spotify / Chrome / Edge / Media Player, the scene's `Artist Name` and `Media Title` text layers update automatically with the live song info and hide/fade cleanly when paused or stopped; `Simple_Audio_Bars` opacity script reacts smoothly to live audio.
 - [ ] **No stutter / low GPU & RAM**: Confirm `frame-tools.exe` stays well below real Wallpaper Engine in both RAM and GPU on iGPU, and dragging windows across the desktop never causes stutter or false pausing.
+
+---
+
+## Phase 5 — Application Wallpapers, System Tray, Library Discovery, Persistent Config & Visual Polish
+
+Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell:
+
+```powershell
+# 1. List all discovered Steam Workshop & local WE wallpapers in your library:
+cargo run --release -p frame-tools -- list-library
+
+# 2. Launch Stray Feline by Workshop ID (now with white Solid baseline under audio bars + warm golden bloom + System Tray icon!) and save as default:
+cargo run --release -p frame-tools -- run-wallpaper 3085606089 --fps 30 --save
+
+# 3. Relaunch with ZERO arguments (automatically resumes your saved wallpaper from %APPDATA%\frame-rust\settings.json!):
+cargo run --release -p frame-tools -- run-wallpaper
+
+# 4. Inspect your saved configuration:
+cargo run --release -p frame-tools -- show-config
+
+# 5. Test Application wallpaper embedding behind desktop icons (e.g. Windows Character Map or any standalone .exe):
+cargo run --release -p frame-tools -- run-app C:\Windows\System32\charmap.exe
+```
+
+### Checklist
+- [ ] **Stray Feline (`3085606089`) baseline & glow**: Confirm the crisp white horizontal baseline (`Solid`) now sits right underneath the 16 top-right audio bars, and the Artist/Title text + audio bars + cat whiskers have the warm golden `general.bloom` glow.
+- [ ] **System Tray icon**: Look in the Windows taskbar notification area (bottom-right) while `run-wallpaper` is running; right-click the tray icon and verify **Pause/Resume Wallpaper**, **Mute/Unmute Audio**, **Reload Wallpaper**, and **Exit frame-rust** all work cleanly and remove the tray icon on exit.
+- [ ] **Persistent config (`--save`)**: Running `run-wallpaper` with no arguments relaunches your saved wallpaper with saved FPS/volume/mute settings.
+- [ ] **Application wallpaper (`run-app`)**: The application window embeds framelessly behind your clickable desktop icons, disappears from Alt-Tab / taskbar, and exits completely with zero leftover processes when you click tray **Exit** or press `Ctrl-C`.

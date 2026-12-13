@@ -14,7 +14,7 @@ use frame_audio::{
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
-    enable_per_monitor_dpi_awareness, trim_process_working_set,
+    SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, trim_process_working_set,
 };
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
@@ -323,7 +323,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let synthetic = has_flag(args, "--synthetic");
     let high_perf = has_flag(args, "--high-perf");
     let no_pause = has_flag(args, "--no-pause") || synthetic;
-    let muted = has_flag(args, "--mute") || synthetic;
+    let no_tray = has_flag(args, "--no-tray") || synthetic;
+    let mut muted = has_flag(args, "--mute") || synthetic;
     let volume_pct = parse_u64_flag(args, "--volume", 100).min(100);
     let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
 
@@ -410,14 +411,25 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         .then(WasapiLoopbackCapture::start);
     let mut smtc_monitor = bundle.renderer.uses_media().then(SmtcMediaMonitor::start);
     let mut media_rev = 0u64;
+    let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
     let sound_specs = bundle.renderer.take_sound_specs();
-    let mut sound_player = (!muted && volume_pct > 0 && !sound_specs.is_empty()).then(|| {
-        SceneSoundPlayer::start(
-            sound_specs,
-            (volume_pct as f32 / 100.0).clamp(0.0, 1.0),
-            false,
-        )
-    });
+    let mut sound_player = (!synthetic && !sound_specs.is_empty())
+        .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
+    let scene_label = scene_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Scene")
+        .to_string();
+    let mut tray = if !no_tray {
+        let mut t = SystemTrayIcon::new(&format!("frame-rust — {scene_label}")).ok();
+        if let Some(ref mut icon) = t {
+            icon.update_status(false, muted, &format!("frame-rust — {scene_label}"));
+        }
+        t
+    } else {
+        None
+    };
+    let mut manual_paused = false;
     let start = Instant::now();
     let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
     let pause_poll_interval = Duration::from_millis(500);
@@ -445,6 +457,64 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 break 'run_loop;
             }
 
+            if let Some(ref mut t) = tray {
+                for cmd in t.poll_commands() {
+                    match cmd {
+                        TrayCommand::TogglePause => {
+                            manual_paused = !manual_paused;
+                            t.update_status(
+                                manual_paused,
+                                muted,
+                                &format!(
+                                    "frame-rust — {scene_label}{}",
+                                    if manual_paused { " (Paused)" } else { "" }
+                                ),
+                            );
+                        }
+                        TrayCommand::ToggleMute => {
+                            muted = !muted;
+                            if let Some(ref mut sp) = sound_player {
+                                sp.set_master_volume(if muted { 0.0 } else { master_vol });
+                            }
+                            t.update_status(
+                                manual_paused,
+                                muted,
+                                &format!(
+                                    "frame-rust — {scene_label}{}",
+                                    if muted { " (Muted)" } else { "" }
+                                ),
+                            );
+                        }
+                        TrayCommand::Reload => {
+                            println!("Reloading scene wallpaper...");
+                            if let Some(ref mut sp) = sound_player {
+                                sp.stop();
+                            }
+                            drop(bundle);
+                            bundle = SceneRenderBundle::build(
+                                &host,
+                                gpu_cfg,
+                                &scene_path,
+                                we_assets.as_deref(),
+                            )?;
+                            let specs = bundle.renderer.take_sound_specs();
+                            sound_player = (!specs.is_empty()).then(|| {
+                                SceneSoundPlayer::start(
+                                    specs,
+                                    if muted { 0.0 } else { master_vol },
+                                    manual_paused,
+                                )
+                            });
+                            media_rev = 0;
+                        }
+                        TrayCommand::Exit => {
+                            stop_flag.store(true, Ordering::Release);
+                            break 'run_loop;
+                        }
+                    }
+                }
+            }
+
             let now = Instant::now();
             let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
             if check_pause {
@@ -466,7 +536,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
                 let _ = bundle.renderer.take_sound_specs();
             }
-            if ev.all_monitors_paused() {
+            if manual_paused || ev.all_monitors_paused() {
                 if let Some(ref mut sp) = sound_player {
                     sp.set_paused(true);
                 }
@@ -488,7 +558,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         };
 
         if let Some(ref mut sp) = sound_player {
-            sp.set_paused(false);
+            sp.set_paused(muted);
         }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();
@@ -539,7 +609,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     if let Some(ref mut audio) = audio_capture {
         audio.stop();
     }
-    // Explicit teardown ordering: drop wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
+    // Explicit teardown ordering: drop tray & wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
+    drop(tray);
     drop(bundle);
     drop(host);
 

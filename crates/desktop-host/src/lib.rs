@@ -1,6 +1,7 @@
 //! Windows desktop wallpaper window hosting (Progman/WorkerW embedding,
 //! multi-monitor lifecycle, DPI handling, fullscreen/battery pause, and input forwarding).
 
+pub mod app_embed;
 pub mod embed;
 pub mod error;
 pub mod host;
@@ -8,8 +9,10 @@ pub mod input;
 pub mod monitor;
 pub mod pause;
 pub mod raii;
+pub mod tray;
 pub mod window;
 
+pub use app_embed::{AppWallpaperConfig, EmbeddedAppWallpaper, reparent_window_into_host};
 pub use embed::{
     DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, SurfaceCompositionHint,
     attach_window_to_desktop, inspect_desktop_hierarchy, list_top_level_shell_windows,
@@ -28,6 +31,7 @@ pub use pause::{
     FullscreenPauseScope, PausePolicy, PauseReason, PauseSignals, evaluate_pause_states,
     query_battery_saver_active, sample_live_pause_signals,
 };
+pub use tray::{SystemTrayIcon, TrayCommand};
 pub use window::{EmbeddedWindowInspection, Synthetic24h2Host, WallpaperWindow};
 
 /// Hints Windows to trim unused load-time heap pages from this process's working set

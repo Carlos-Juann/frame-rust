@@ -4,6 +4,7 @@
 mod phase3;
 mod phase4a;
 mod phase4b;
+mod phase5;
 
 use std::collections::HashMap;
 use std::env;
@@ -51,6 +52,10 @@ fn main() -> ExitCode {
         "run-web" => phase3::cmd_run_web(&args[1..]),
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         "probe-audio" => cmd_probe_audio(&args[1..]),
+        "list-library" => phase5::cmd_list_library(&args[1..]),
+        "show-config" => phase5::cmd_show_config(&args[1..]),
+        "run-app" => phase5::cmd_run_app(&args[1..]),
+        "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -1016,7 +1021,18 @@ fn print_help() {
              --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
              --seconds N               Auto-exit after N seconds\n    \
              --synthetic               Use synthetic 24H2 host window\n  \
-           test-web-shim [--seconds N] Live WebView2 + WE JS API round-trip smoke test"
+           test-web-shim [--seconds N] Live WebView2 + WE JS API round-trip smoke test\n  \
+           list-library [options]      Discover Steam Workshop, WE default presets & custom wallpapers\n    \
+             --extra-dir <path>        Scan an additional local wallpaper folder\n    \
+             --type <kind>             Filter by scene|video|web|application\n  \
+           show-config [--config <p>]  Print persistent %APPDATA%\\frame-rust\\settings.json\n  \
+           run-app <path> [options]    Embed an Application wallpaper (.exe or WE folder) behind icons\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --no-tray                 Disable system tray icon\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           run-wallpaper [query] [opt] Unified launcher by Workshop ID, title, path, or saved config\n    \
+             --save                    Save wallpaper, FPS, volume, and mute to settings.json\n    \
+             --fps N / --volume 0..100 / --mute / --no-tray"
     );
 }
 

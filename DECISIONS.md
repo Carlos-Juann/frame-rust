@@ -168,5 +168,19 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   5. **Direct Swapchain Final Pass (`PassTarget::FinalSwapchain`)**: When a scene ends in an unconditional fullscreen compose layer, compile its final pass directly for `target_format` targeting `target_view` with `LoadOp::DontCare`, eliminating the extra `scene_blit` fullscreen pass cleanly.
 - **Alternatives Considered**: Using `libmpv` for scene ambient audio (overkill and requires external DLL even for pure-scene users); polling SMTC on the main render thread (risks WinRT STA/MTA stalls on frame pacing).
 
+## ADR-017: Phase 5 — Application Wallpapers (Win32 Job Objects), Native System Tray (`Shell_NotifyIconW`), Library Discovery & Persistent Config
+- **Date**: 2026-12-13
+- **Status**: Accepted & Verified via CI (`77/77` tests, `0` warnings) + Live CLI/App-Embed Tests
+- **Decision**:
+  1. **Application Wallpapers (`crates/desktop-host/src/app_embed.rs`)**: Spawn external `type: "application"` `.exe` wallpapers inside an anonymous Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) via `windows v0.101.0` (`Win32_System_JobObjects` + `Win32_Security`, zero new external crates), discover the child's primary visible top-level window via `EnumWindows`, strip caption/border/taskbar styles (`WS_EX_APPWINDOW` -> `WS_CHILD | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), and reparent via `SetParent` into `WallpaperWindow`. On drop, send `WM_CLOSE`, wait up to 500 ms, then terminate and close the Job Object (guaranteeing zero orphaned background `.exe` processes even on crash). Intentionally avoid `NtSuspendProcess` on pause (use `SW_HIDE`/`SW_SHOWNOACTIVATE`) to prevent deadlocking desktop-wide Win32 `SendMessage` broadcasts.
+  2. **Native Windows System Tray (`crates/desktop-host/src/tray.rs`)**: Implement a pure-Win32 RAII `SystemTrayIcon` (`Shell_NotifyIconW` + `HWND_MESSAGE` + `CreatePopupMenu`/`TrackPopupMenu` with `SetForegroundWindow` + `WM_NULL` dismissal per Microsoft Learn Q135788, zero extra crates), exposing non-blocking `TrayCommand::{TogglePause, ToggleMute, Reload, Exit}` integrated into `run-scene`, `run-app`, and `run-wallpaper`.
+  3. **Library Discovery & Persistent Config (`crates/scene/src/{library,config}.rs`)**:
+     - `scan_wallpaper_library` discovers Steam Workshop (`431960`), user-local WE `defaultprojects` (runtime read only, never bundled), and custom folders, indexing previews, types, audio/media capability flags, and `project.json` properties.
+     - `AppSettings` persists FPS, volume, mute, pause policy, GPU profile, extra library dirs, and per-monitor wallpaper + property overrides atomically (`write .tmp` -> `rename`) to `%APPDATA%\frame-rust\settings.json`.
+     - Added `SceneAssetSource::with_user_property_overrides` so saved/UI-edited properties flow directly into `SceneRenderer`.
+  4. **Parity Polish (`421982f`, `e38885b`)**:
+     - Matched WE's `300 DPI` (`300/72`) `Text` layer `pointsize` scaling, dynamic `maxwidth`/`maxrows`/`limituseellipsis` wrapping, `horizontalalign`/`verticalalign` anchoring, and DirectWrite coverage gamma (`cov^0.72`).
+     - Added NaN-safe `_we_smoothstep` in `we_shader.rs` (eliminating DX12/WGSL `smoothstep(e, e, x)` UB on `Simple_Audio_Bars`), comma-separated vector uniform parsing, transparent local compose RT clearing, `g_Color`/`g_Alpha` for `flat`/`Solid` layers, `2048`-pt FFT for sharper bass separation, and lightweight quarter-res `general.bloom` post-process (active only when `general.bloom == true`).
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
-- **PD-006 (Phase 6)**: UI framework (`egui` vs Tauri — owner delegated selection to the engineer; to be decided and executed in Phase 6 after Phase 5 completes).
+- **PD-006 (Phase 6 — Next)**: UI framework (`egui` vs Tauri — owner delegated choice to the engineer; will evaluate and recommend the best fit for a flawless, non-AI-looking Wallpaper Engine–grade desktop GUI at the start of Phase 6).
