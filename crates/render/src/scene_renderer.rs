@@ -43,6 +43,63 @@ const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Maximum offscreen render target dimension (preserves aspect ratio while capping VRAM).
 const MAX_RT_DIM: u32 = 2048;
 
+/// Depth buffer format allocated on-demand ONLY for scenes with 3D `.mdl` meshes.
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Built-in clean-room 3D lit fallback WE shader used when a 3D `.mdl` material's shader
+/// is unavailable on disk (e.g. synthetic unit tests without a Steam WE installation).
+const FALLBACK_MODEL3D_VERT_WE: &str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform mat4 g_ModelMatrix;
+uniform mat3 g_NormalModelMatrix;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+#endif
+attribute vec3 a_Position;
+attribute vec3 a_Normal;
+attribute vec2 a_TexCoord;
+#if SKINNING
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+varying vec2 v_TexCoord;
+varying vec3 v_WorldNormal;
+varying vec3 v_WorldPos;
+
+void main() {
+    vec3 localPos = a_Position;
+#if SKINNING
+    localPos = mul(vec4(localPos, 1.0),
+        g_Bones[a_BlendIndices.x] * a_BlendWeights.x +
+        g_Bones[a_BlendIndices.y] * a_BlendWeights.y +
+        g_Bones[a_BlendIndices.z] * a_BlendWeights.z +
+        g_Bones[a_BlendIndices.w] * a_BlendWeights.w);
+#endif
+    vec4 wp = mul(vec4(localPos, 1.0), g_ModelMatrix);
+    v_WorldPos = wp.xyz;
+    v_WorldNormal = normalize(mul(a_Normal, g_NormalModelMatrix));
+    gl_Position = mul(vec4(localPos, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+
+const FALLBACK_MODEL3D_FRAG_WE: &str = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+uniform vec3 g_LightAmbientColor;
+varying vec2 v_TexCoord;
+varying vec3 v_WorldNormal;
+varying vec3 v_WorldPos;
+
+void main() {
+    vec4 tex = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+    vec3 n = normalize(v_WorldNormal);
+    float ndl = max(dot(n, normalize(vec3(0.4, 0.8, 0.5))), 0.0);
+    vec3 lit = tex.rgb * (max(g_LightAmbientColor, vec3(0.35)) + vec3(0.65) * ndl);
+    gl_FragColor = vec4(lit, tex.a);
+}
+"#;
+
 /// Built-in fallback clean-room WE sprite shader used when a scene references a shader
 /// unavailable on disk (e.g., synthetic tests without a local Steam WE installation).
 const FALLBACK_SPRITE_VERT_WE: &str = r#"
@@ -184,6 +241,7 @@ struct SceneVertex {
     color: [f32; 4],
     blend_indices: [u32; 4],
     blend_weights: [f32; 4],
+    tangent: [f32; 4],
 }
 
 impl SceneVertex {
@@ -196,6 +254,7 @@ impl SceneVertex {
                 "a_Normal" => (wgpu::VertexFormat::Float32x3, 20),
                 "a_BlendIndices" => (wgpu::VertexFormat::Uint32x4, 48),
                 "a_BlendWeights" => (wgpu::VertexFormat::Float32x4, 64),
+                "a_Tangent4" => (wgpu::VertexFormat::Float32x4, 80),
                 _ => (wgpu::VertexFormat::Float32x4, 32),
             };
             attrs.push(wgpu::VertexAttribute {
@@ -469,6 +528,8 @@ pub struct SceneLoadReport {
     pub particles_loaded: usize,
     /// Number of `.mdl` puppet mesh layers loaded (Stage S5).
     pub puppets_loaded: usize,
+    /// Number of 3D `.mdl` mesh objects (`objects[].model`) loaded with depth testing.
+    pub models_3d_loaded: usize,
     /// Number of `Text` layers loaded and rasterized via `fontdue`.
     pub texts_loaded: usize,
     /// Number of SceneScript property scripts compiled and active.
@@ -665,13 +726,43 @@ struct SceneBloomPass {
     blur_v_add_bg: wgpu::BindGroup,
 }
 
+struct PreparedModelSubmesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    pass: CompiledPass,
+}
+
+struct PreparedModel3D {
+    #[allow(dead_code)]
+    name: String,
+    origin: [f32; 3],
+    scale: [f32; 3],
+    angles: [f32; 3],
+    parent_transform: Mat4,
+    parallax_depth: [f32; 2],
+    color: [f32; 3],
+    brightness: f32,
+    alpha: f32,
+    puppet_rig: Option<PuppetRig>,
+    scripts: LayerScripts,
+    submeshes: Vec<PreparedModelSubmesh>,
+}
+
+struct DepthTarget {
+    size: (u32, u32),
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 enum SceneNode {
     Image(Box<PreparedLayer>),
+    Model3D(Box<PreparedModel3D>),
     Particle(Box<ParticleLayer>),
     Text(Box<PreparedTextLayer>),
 }
 
-/// Multi-layer, multi-pass, particle, puppet, text, light, sound, and SceneScript Wallpaper Engine scene renderer.
+/// Multi-layer, multi-pass, 3D mesh, particle, puppet, text, light, sound, and SceneScript Wallpaper Engine scene renderer.
 pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
@@ -681,11 +772,15 @@ pub struct SceneRenderer {
     clear_enabled: bool,
     ambient_color: [f32; 3],
     skylight_color: [f32; 3],
+    fog_distance_color: [f32; 3],
+    fog_distance_params: [f32; 4],
     lights: Vec<SceneLight>,
     parallax_enabled: bool,
     parallax_amount: f32,
     parallax_mouse_influence: f32,
     target_format: wgpu::TextureFormat,
+    has_depth: bool,
+    depth_target: RefCell<Option<DepthTarget>>,
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
     scene_blit: Option<SceneBlitPass>,
@@ -793,6 +888,27 @@ impl SceneRenderer {
             .as_ref()
             .and_then(|d| dynamic_to_vec3(d, &user_props))
             .unwrap_or([0.5, 0.5, 0.5]);
+        let fog_distance_enabled = doc.general.fogdistance.unwrap_or(false);
+        let fog_distance_color = doc
+            .general
+            .fogdistancecolor
+            .as_ref()
+            .and_then(|d| dynamic_to_vec3(d, &user_props))
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let fog_start = doc.general.fogdistancestart.unwrap_or(0.0);
+        let fog_end = doc.general.fogdistanceend.unwrap_or(500.0);
+        let fog_start_density = doc.general.fogdistancestartdensity.unwrap_or(0.0);
+        let fog_end_density = doc.general.fogdistanceenddensity.unwrap_or(1.0);
+        let fog_distance_params = [
+            fog_start,
+            (fog_end - fog_start).max(1e-3),
+            fog_start_density,
+            fog_end_density - fog_start_density,
+        ];
+        let has_depth = doc
+            .objects
+            .iter()
+            .any(|o| o.kind() == SceneObjectKind::Model3D);
         let clear_rgb = doc
             .general
             .clearcolor
@@ -910,6 +1026,7 @@ impl SceneRenderer {
             }
             match obj.kind() {
                 SceneObjectKind::ImageOrModel
+                | SceneObjectKind::Model3D
                 | SceneObjectKind::Particle
                 | SceneObjectKind::Text => Some(i),
                 SceneObjectKind::Sound | SceneObjectKind::Light | SceneObjectKind::Other => None,
@@ -945,8 +1062,242 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|d| dynamic_to_bool(d, &user_props))
                 .unwrap_or(true);
-            if !visible {
+            if !visible || !is_ancestor_visible(obj.parent, &obj_by_id, &user_props) {
                 skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
+                continue;
+            }
+            if obj.kind() == SceneObjectKind::Model3D {
+                let Some(mdl_path) = obj.model.as_deref() else {
+                    skipped_layers.push(format!("[{idx}] {:?} (missing model path)", obj.name));
+                    continue;
+                };
+                let Some(bytes) = assets.read_bytes(mdl_path) else {
+                    skipped_layers.push(format!(
+                        "[{idx}] {:?} (3D model `{mdl_path}` not found)",
+                        obj.name
+                    ));
+                    continue;
+                };
+                let mdl = match MdlFile::from_bytes(&bytes) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        skipped_layers.push(format!(
+                            "[{idx}] {:?} (3D model `{mdl_path}` parse error: {err})",
+                            obj.name
+                        ));
+                        continue;
+                    }
+                };
+
+                let origin = obj
+                    .origin
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let scale = obj
+                    .scale
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let angles = obj
+                    .angles
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let parent_transform =
+                    compute_parent_transform(obj.parent, &obj_by_id, &user_props);
+                let parallax_depth = obj
+                    .parallax_depth_camel
+                    .as_deref()
+                    .or(obj.parallax_depth.as_deref())
+                    .and_then(parse_vec2_str)
+                    .unwrap_or([0.0, 0.0]);
+                let color = obj
+                    .color
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let brightness = obj
+                    .brightness
+                    .as_ref()
+                    .and_then(|d| dynamic_to_f32(d, &user_props))
+                    .unwrap_or(1.0);
+                let alpha = obj
+                    .alpha
+                    .as_ref()
+                    .and_then(|d| dynamic_to_f32(d, &user_props))
+                    .unwrap_or(1.0);
+
+                let any_skinned = mdl
+                    .submeshes
+                    .iter()
+                    .any(|s| s.submesh_kind == 0 && s.is_skinned());
+                let rig = if any_skinned {
+                    PuppetRig::from_mdl(&mdl, &obj.animationlayers, &user_props)
+                } else {
+                    None
+                };
+
+                let model_layer_info = ScriptLayerInfo {
+                    name: obj.name.clone(),
+                    origin,
+                    scale,
+                    angles: [
+                        angles[0].to_degrees(),
+                        angles[1].to_degrees(),
+                        angles[2].to_degrees(),
+                    ],
+                    alpha,
+                    visible: true,
+                    color,
+                    text: String::new(),
+                };
+
+                let mut submeshes = Vec::new();
+                for (sub_idx, sub) in mdl.submeshes.iter().enumerate() {
+                    if sub.submesh_kind != 0 || sub.vertices.is_empty() || sub.indices.is_empty() {
+                        continue;
+                    }
+                    let mat_pass = assets
+                        .read_text(&sub.material_path)
+                        .and_then(|txt| MaterialDefinition::parse_str(&txt).ok())
+                        .and_then(|mat| mat.passes.into_iter().next())
+                        .unwrap_or_default();
+
+                    let mut sub_textures: Vec<Arc<GpuTexture>> = Vec::new();
+                    for tex_slot in &mat_pass.textures {
+                        if let Some(tex_ref) = tex_slot {
+                            sub_textures.push(load_or_cache_texture(
+                                gpu,
+                                assets,
+                                tex_ref,
+                                &mut tex_cache,
+                                &fallback_white,
+                                max_uncompressed_tex_dim,
+                                &mut stats,
+                            ));
+                        } else {
+                            sub_textures.push(Arc::clone(&fallback_white));
+                        }
+                    }
+                    if sub_textures.is_empty() {
+                        sub_textures.push(Arc::clone(&fallback_white));
+                    }
+
+                    let uv_scale = sub_textures[0].uv_scale;
+                    let verts: Vec<SceneVertex> = sub
+                        .vertices
+                        .iter()
+                        .map(|v| SceneVertex {
+                            pos: v.position,
+                            uv: [v.tex_coord[0] * uv_scale[0], v.tex_coord[1] * uv_scale[1]],
+                            normal: v.normal,
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            blend_indices: v.blend_indices,
+                            blend_weights: v.blend_weights,
+                            tangent: v.tangent,
+                        })
+                        .collect();
+
+                    let vb = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(&format!("mdl3d-vb-{}-{sub_idx}", obj.name)),
+                        size: (verts.len() * size_of::<SceneVertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    gpu.queue()
+                        .write_buffer(&vb, 0, SceneVertex::slice_as_bytes(&verts));
+
+                    let mut padded_indices = sub.indices.clone();
+                    if padded_indices.len() % 2 != 0 {
+                        padded_indices.push(0);
+                    }
+                    let ib_bytes: Vec<u8> = padded_indices
+                        .iter()
+                        .flat_map(|i| i.to_le_bytes())
+                        .collect();
+                    let ib = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(&format!("mdl3d-ib-{}-{sub_idx}", obj.name)),
+                        size: ib_bytes.len() as u64,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    gpu.queue().write_buffer(&ib, 0, &ib_bytes);
+
+                    match compile_model3d_submesh_pass(
+                        gpu,
+                        assets,
+                        &format!("mdl3d-{}-{sub_idx}", obj.name),
+                        &mat_pass,
+                        sub_textures,
+                        &user_props,
+                        &doc.objects,
+                        (ortho_w, ortho_h),
+                        &model_layer_info,
+                        &mut script_engine,
+                        scene_draw_format,
+                        has_depth,
+                        fog_distance_enabled,
+                        if sub.is_skinned() { rig.as_ref() } else { None },
+                        &fallback_white,
+                        &mut stats,
+                    ) {
+                        Ok(pass) => submeshes.push(PreparedModelSubmesh {
+                            vertex_buffer: vb,
+                            index_buffer: ib,
+                            index_count: sub.indices.len() as u32,
+                            pass,
+                        }),
+                        Err(err) => {
+                            tracing::warn!(
+                                layer = %obj.name,
+                                submesh = sub_idx,
+                                material = %sub.material_path,
+                                error = %err,
+                                "failed to compile 3D model submesh pass"
+                            );
+                        }
+                    }
+                }
+
+                if submeshes.is_empty() {
+                    skipped_layers.push(format!(
+                        "[{idx}] {:?} (3D model `{mdl_path}` had 0 renderable submeshes)",
+                        obj.name
+                    ));
+                    continue;
+                }
+
+                let scripts = compile_layer_scripts(
+                    &mut script_engine,
+                    (ortho_w, ortho_h),
+                    &user_props,
+                    &doc.objects,
+                    obj,
+                    origin,
+                    scale,
+                    angles,
+                    color,
+                    alpha,
+                    "",
+                    rig.as_ref(),
+                    &mut stats,
+                );
+                stats.models_3d_loaded += 1;
+                nodes.push(SceneNode::Model3D(Box::new(PreparedModel3D {
+                    name: obj.name.clone(),
+                    origin,
+                    scale,
+                    angles,
+                    parent_transform,
+                    parallax_depth,
+                    color,
+                    brightness,
+                    alpha,
+                    puppet_rig: rig,
+                    scripts,
+                    submeshes,
+                })));
                 continue;
             }
             if obj.kind() == SceneObjectKind::Particle {
@@ -1017,6 +1368,7 @@ impl SceneRenderer {
                     ortho_h as f32,
                     perspective_fov_deg,
                     scene_draw_format,
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
                     &fallback_white,
                     seed,
                 ) {
@@ -1109,6 +1461,7 @@ impl SceneRenderer {
                 match TextQuadRenderer::new(
                     gpu,
                     scene_draw_format,
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
                     assets,
                     obj,
                     effective_text,
@@ -1231,7 +1584,23 @@ impl SceneRenderer {
                 })
                 .collect();
 
-            if is_compose && visible_effects.is_empty() {
+            // True compose/fullscreen/project layers with zero visible effects must be skipped
+            // (never draw a blank fallback quad over the scene). Non-compose custom background
+            // models (e.g. `models/cloudsbg.json`) that merely list `_rt_FullFrameBuffer` in slot 0
+            // still run their own custom base shader.
+            if (is_compose_object(obj)
+                || is_compose
+                    && mat_pass.shader.as_deref().is_none_or(|s| {
+                        s.is_empty()
+                            || s.eq_ignore_ascii_case("genericimage")
+                            || s.eq_ignore_ascii_case("genericimage2")
+                            || s.eq_ignore_ascii_case("genericimage3")
+                            || s.eq_ignore_ascii_case("genericimage4")
+                            || s.eq_ignore_ascii_case("passthrough")
+                            || s.eq_ignore_ascii_case("solidlayer")
+                    }))
+                && visible_effects.is_empty()
+            {
                 skipped_layers.push(format!(
                     "[{idx}] {:?} (empty composition layer with no active effects)",
                     obj.name
@@ -1420,6 +1789,11 @@ impl SceneRenderer {
                 } else {
                     (PassTarget::SceneOutput, scene_draw_format)
                 };
+                let eff_scene_depth = if is_fullscreen_compose {
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::Always)
+                } else {
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual)
+                };
 
                 // Compile all valid effects into passes targeting shared ping-pong RTs.
                 // - Non-compose layers with identity tint & unpadded UVs sample `primary_tex` directly
@@ -1444,6 +1818,7 @@ impl SceneRenderer {
                     (rt_w, rt_h),
                     eff_final_target,
                     eff_final_format,
+                    eff_scene_depth,
                     mat_pass.blending.as_deref(),
                     is_fullscreen_compose,
                     has_puppet,
@@ -1485,6 +1860,7 @@ impl SceneRenderer {
                             &user_props,
                             OFFSCREEN_FORMAT,
                             wgpu::BlendState::REPLACE,
+                            None,
                             PassTarget::Offscreen(Arc::clone(&ping_a)),
                             None,
                             &mut tex_cache,
@@ -1529,6 +1905,7 @@ impl SceneRenderer {
                         color: [1.0, 1.0, 1.0, 1.0],
                         blend_indices: v.blend_indices,
                         blend_weights: v.blend_weights,
+                        tangent: v.tangent,
                     })
                     .collect();
 
@@ -1588,6 +1965,7 @@ impl SceneRenderer {
                     &user_props,
                     scene_draw_format,
                     blend,
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
                     PassTarget::SceneOutput,
                     Some(PassGeometry::PuppetMesh),
                     &mut tex_cache,
@@ -1603,6 +1981,15 @@ impl SceneRenderer {
             } else if prepared_passes.is_empty() {
                 // Non-puppet layer with 0 compiled effect passes: draw base quad straight to SceneOutput.
                 let blend = blend_state_from_we(mat_pass.blending.as_deref());
+                let layer_depth = if obj.fullscreen == Some(true)
+                    || model_def.as_ref().and_then(|m| m.fullscreen) == Some(true)
+                    || is_fullscreen_compose
+                    || mat_pass.depthtest.as_deref() == Some("disabled")
+                {
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::Always)
+                } else {
+                    make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual)
+                };
                 let base_pass = compile_material_pass(
                     gpu,
                     assets,
@@ -1612,6 +1999,7 @@ impl SceneRenderer {
                     &user_props,
                     scene_draw_format,
                     blend,
+                    layer_depth,
                     PassTarget::SceneOutput,
                     None,
                     &mut tex_cache,
@@ -1621,7 +2009,12 @@ impl SceneRenderer {
                 prepared_passes.push(base_pass);
             }
 
-            let fullscreen = obj.fullscreen.unwrap_or(false) || is_fullscreen_compose;
+            let fullscreen = obj.fullscreen.unwrap_or(false)
+                || model_def
+                    .as_ref()
+                    .and_then(|m| m.fullscreen)
+                    .unwrap_or(false)
+                || is_fullscreen_compose;
             let layer_uses_audio = prepared_passes.iter().any(|p| {
                 p.vs_uniforms
                     .uniforms
@@ -1707,6 +2100,7 @@ impl SceneRenderer {
             effect_passes_compiled: stats.effect_passes_compiled,
             particles_loaded: stats.particles_loaded,
             puppets_loaded: stats.puppets_loaded,
+            models_3d_loaded: stats.models_3d_loaded,
             texts_loaded: stats.texts_loaded,
             scripts_loaded: stats.scripts_loaded,
             sounds_loaded: stats.sounds_loaded,
@@ -1720,6 +2114,14 @@ impl SceneRenderer {
                     .uniforms
                     .iter()
                     .chain(p.fs_uniforms.uniforms.iter())
+                    .any(|u| u.name.starts_with("g_AudioSpectrum"))
+            }),
+            SceneNode::Model3D(m3d) => m3d.submeshes.iter().any(|s| {
+                s.pass
+                    .vs_uniforms
+                    .uniforms
+                    .iter()
+                    .chain(s.pass.fs_uniforms.uniforms.iter())
                     .any(|u| u.name.starts_with("g_AudioSpectrum"))
             }),
             SceneNode::Particle(_) | SceneNode::Text(_) => false,
@@ -1741,11 +2143,15 @@ impl SceneRenderer {
             clear_enabled,
             ambient_color,
             skylight_color,
+            fog_distance_color,
+            fog_distance_params,
             lights,
             parallax_enabled,
             parallax_amount,
             parallax_mouse_influence,
             target_format,
+            has_depth,
+            depth_target: RefCell::new(None),
             ndc_quad_vb,
             scene_rt,
             scene_blit,
@@ -1896,17 +2302,63 @@ impl SceneRenderer {
             None => 1.0 / 60.0,
         };
         if let Some(se_cell) = &self.script_engine {
-            let cursor_world = [
-                mouse_x * self.ortho_width,
-                (1.0 - mouse_y) * self.ortho_height,
-                0.0,
-            ];
+            let cursor_world = match self.camera_mode {
+                SceneCameraMode::Ortho => [
+                    mouse_x * self.ortho_width,
+                    (1.0 - mouse_y) * self.ortho_height,
+                    0.0,
+                ],
+                SceneCameraMode::Perspective { center, .. } => [
+                    center[0] + (mouse_x - 0.5) * 400.0,
+                    center[1] + (0.5 - mouse_y) * 225.0,
+                    center[2],
+                ],
+            };
             se_cell
                 .borrow_mut()
                 .begin_frame(frametime, time_sec, &audio_snap, cursor_world);
         }
 
-        // Batch consecutive `SceneOutput` draws (direct layers, particles, text) into ONE `RenderPass`
+        // Ensure on-demand `Depth32Float` attachment matches `(scene_w, scene_h)` for 3D scenes only.
+        if self.has_depth {
+            let mut dt = self.depth_target.borrow_mut();
+            let needs_alloc = dt
+                .as_ref()
+                .is_none_or(|d| d.size != (scene_w.max(1), scene_h.max(1)));
+            if needs_alloc {
+                let w = scene_w.max(1);
+                let h = scene_h.max(1);
+                let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("scene-depth-buffer"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                *dt = Some(DepthTarget {
+                    size: (w, h),
+                    _texture: texture,
+                    view,
+                });
+            }
+        }
+        let depth_ref = self.depth_target.borrow();
+        let depth_view_opt = if self.has_depth {
+            depth_ref.as_ref().map(|d| &d.view)
+        } else {
+            None
+        };
+
+        // Batch consecutive `SceneOutput` draws (direct layers, 3D meshes, particles, text) into ONE `RenderPass`
         // to eliminate redundant color-target load/store flushes on the iGPU.
         enum SceneOutputDraw<'a> {
             Particle {
@@ -1916,6 +2368,9 @@ impl SceneRenderer {
             Text {
                 layer: &'a PreparedTextLayer,
             },
+            ModelSubmesh {
+                submesh: &'a PreparedModelSubmesh,
+            },
             ImagePass {
                 layer: &'a PreparedLayer,
                 pass: &'a CompiledPass,
@@ -1924,12 +2379,14 @@ impl SceneRenderer {
 
         let mut pending_draws: Vec<SceneOutputDraw<'_>> = Vec::with_capacity(self.nodes.len());
         let mut scene_cleared = !self.clear_enabled;
+        let mut depth_cleared = false;
         let mut ubo_buf = self.ubo_scratch.borrow_mut();
         let mut pass_scripted_consts: Vec<(&str, f32)> = Vec::new();
 
         let flush_scene_draws = |draws: &mut Vec<SceneOutputDraw<'_>>,
                                  enc: &mut wgpu::CommandEncoder,
                                  cleared: &mut bool,
+                                 d_cleared: &mut bool,
                                  clear_color: wgpu::Color| {
             if draws.is_empty() && *cleared {
                 return;
@@ -1940,6 +2397,22 @@ impl SceneRenderer {
             } else {
                 wgpu::LoadOp::Load
             };
+            let depth_attachment = depth_view_opt.map(|dview| {
+                let d_load = if !*d_cleared {
+                    *d_cleared = true;
+                    wgpu::LoadOp::Clear(1.0)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                wgpu::RenderPassDepthStencilAttachment {
+                    view: dview,
+                    depth_ops: Some(wgpu::Operations {
+                        load: d_load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }
+            });
             let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-batched-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1951,7 +2424,7 @@ impl SceneRenderer {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: depth_attachment,
                 occlusion_query_set: None,
                 timestamp_writes: None,
                 multiview_mask: None,
@@ -1963,6 +2436,17 @@ impl SceneRenderer {
                     }
                     SceneOutputDraw::Text { layer } => {
                         layer.renderer.record_draw(&mut rpass);
+                    }
+                    SceneOutputDraw::ModelSubmesh { submesh } => {
+                        rpass.set_pipeline(&submesh.pass.pipeline);
+                        rpass.set_bind_group(0, &submesh.pass.vs_bind_group, &[]);
+                        rpass.set_bind_group(1, &submesh.pass.fs_bind_group, &[]);
+                        rpass.set_vertex_buffer(0, submesh.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            submesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint16,
+                        );
+                        rpass.draw_indexed(0..submesh.index_count, 0, 0..1);
                     }
                     SceneOutputDraw::ImagePass { layer, pass } => {
                         rpass.set_pipeline(&pass.pipeline);
@@ -2055,7 +2539,7 @@ impl SceneRenderer {
                         if let Some(s) = &tl.scripts.angles {
                             let v = se.update_vec3(s.handle, s.current.get());
                             s.current.set(v);
-                            angles = v;
+                            angles = [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()];
                         }
                         if let Some(s) = &tl.scripts.text {
                             let cur = s.current.borrow().clone();
@@ -2092,6 +2576,146 @@ impl SceneRenderer {
                     tl.renderer
                         .upload_uniforms(gpu, world_mvp.0, color, tl.brightness, alpha);
                     pending_draws.push(SceneOutputDraw::Text { layer: tl });
+                    continue;
+                }
+                SceneNode::Model3D(m3d) => {
+                    let mut visible = true;
+                    let mut alpha = m3d.alpha;
+                    let mut color = m3d.color;
+                    let mut origin = m3d.origin;
+                    let mut scale = m3d.scale;
+                    let mut angles = m3d.angles;
+                    let mut rig_blends: Vec<Option<f32>> = Vec::new();
+
+                    if let Some(se_cell) = &self.script_engine {
+                        let mut se = se_cell.borrow_mut();
+                        if let Some(s) = &m3d.scripts.visible {
+                            let v = se.update_bool(s.handle, s.current.get());
+                            s.current.set(v);
+                            visible = v;
+                        }
+                        if let Some(s) = &m3d.scripts.alpha {
+                            let v = se.update_f32(s.handle, s.current.get());
+                            s.current.set(v);
+                            alpha = v;
+                        }
+                        if let Some(s) = &m3d.scripts.color {
+                            let v = se.update_vec3(s.handle, s.current.get());
+                            s.current.set(v);
+                            color = v;
+                        }
+                        if let Some(s) = &m3d.scripts.origin {
+                            let v = se.update_vec3(s.handle, s.current.get());
+                            s.current.set(v);
+                            origin = v;
+                        }
+                        if let Some(s) = &m3d.scripts.scale {
+                            let v = se.update_vec3(s.handle, s.current.get());
+                            s.current.set(v);
+                            scale = v;
+                        }
+                        if let Some(s) = &m3d.scripts.angles {
+                            let v = se.update_vec3(s.handle, s.current.get());
+                            s.current.set(v);
+                            angles = [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()];
+                        }
+                        if !m3d.scripts.puppet_blends.is_empty()
+                            && let Some(rig) = &m3d.puppet_rig
+                        {
+                            rig_blends.resize(rig.layer_source_indices().len(), None);
+                            for (rig_idx, s) in &m3d.scripts.puppet_blends {
+                                let v = se.update_f32(s.handle, s.current.get());
+                                s.current.set(v);
+                                if let Some(slot) = rig_blends.get_mut(*rig_idx) {
+                                    *slot = Some(v);
+                                }
+                            }
+                        }
+                    }
+
+                    if !visible || alpha <= 1e-4 {
+                        continue;
+                    }
+
+                    let px = origin[0] + parallax_dx * m3d.parallax_depth[0];
+                    let py = origin[1] + parallax_dy * m3d.parallax_depth[1];
+                    let local = Mat4::mul(
+                        Mat4::translate(px, py, origin[2]),
+                        Mat4::mul(
+                            Mat4::rotate_euler_xyz(angles[0], angles[1], angles[2]),
+                            Mat4::scale(scale[0], scale[1], scale[2]),
+                        ),
+                    );
+                    let model = Mat4::mul(m3d.parent_transform, local);
+                    let world_mvp = Mat4::mul(vp, model);
+                    let normal_mat3 = model.normal_mat3_std140();
+
+                    let mut upload_submeshes = |bones_slice: Option<&[u8]>| {
+                        for sub in &m3d.submeshes {
+                            pass_scripted_consts.clear();
+                            if !sub.pass.scripted_constants.is_empty()
+                                && let Some(se_cell) = &self.script_engine
+                            {
+                                let mut se = se_cell.borrow_mut();
+                                for (key, handle, cell) in &sub.pass.scripted_constants {
+                                    let v = se.update_f32(*handle, cell.get());
+                                    cell.set(v);
+                                    pass_scripted_consts.push((key.as_str(), v));
+                                }
+                            }
+                            let ctx = UniformEvalContext {
+                                mvp: world_mvp,
+                                effect_mvp: world_mvp,
+                                model,
+                                normal_mat3,
+                                vp,
+                                eye_position,
+                                color,
+                                brightness: m3d.brightness,
+                                alpha,
+                                time_sec,
+                                viewport: [vw, vh],
+                                pointer: [mouse_x, 1.0 - mouse_y],
+                                textures: &sub.pass.textures,
+                                constants: &sub.pass.constants,
+                                scripted_constants: &pass_scripted_consts,
+                                ambient_color: self.ambient_color,
+                                skylight_color: self.skylight_color,
+                                fog_distance_color: self.fog_distance_color,
+                                fog_distance_params: self.fog_distance_params,
+                                lights: &self.lights,
+                                bones_std140: bones_slice,
+                                audio: &audio_snap,
+                            };
+                            if let Some(ubo) = &sub.pass.vs_ubo {
+                                pack_uniform_buffer_into(
+                                    &sub.pass.vs_uniforms.uniforms,
+                                    sub.pass.vs_uniforms.buffer_size,
+                                    &ctx,
+                                    &mut ubo_buf,
+                                );
+                                gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                            }
+                            if let Some(ubo) = &sub.pass.fs_ubo {
+                                pack_uniform_buffer_into(
+                                    &sub.pass.fs_uniforms.uniforms,
+                                    sub.pass.fs_uniforms.buffer_size,
+                                    &ctx,
+                                    &mut ubo_buf,
+                                );
+                                gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                            }
+                            pending_draws.push(SceneOutputDraw::ModelSubmesh { submesh: sub });
+                        }
+                    };
+
+                    if let Some(rig) = &m3d.puppet_rig {
+                        rig.evaluate_bones_std140_into(time_sec, &rig_blends, |bones| {
+                            upload_submeshes(Some(bones));
+                        });
+                    } else {
+                        upload_submeshes(None);
+                    }
                     continue;
                 }
                 SceneNode::Image(layer) => layer,
@@ -2150,7 +2774,7 @@ impl SceneRenderer {
                 if let Some(s) = &layer.scripts.angles {
                     let v = se.update_vec3(s.handle, s.current.get());
                     s.current.set(v);
-                    layer_angles = v;
+                    layer_angles = [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()];
                 }
                 if !layer.scripts.puppet_blends.is_empty()
                     && let Some(rig) = &layer.puppet_rig
@@ -2194,6 +2818,7 @@ impl SceneRenderer {
                     &mut pending_draws,
                     &mut encoder,
                     &mut scene_cleared,
+                    &mut depth_cleared,
                     self.clear_color,
                 );
                 encoder.copy_texture_to_texture(
@@ -2223,6 +2848,7 @@ impl SceneRenderer {
                     &mut pending_draws,
                     &mut encoder,
                     &mut scene_cleared,
+                    &mut depth_cleared,
                     self.clear_color,
                 );
                 let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2256,6 +2882,7 @@ impl SceneRenderer {
                             &mut pending_draws,
                             &mut encoder,
                             &mut scene_cleared,
+                            &mut depth_cleared,
                             self.clear_color,
                         );
                         encoder.copy_texture_to_texture(
@@ -2306,7 +2933,16 @@ impl SceneRenderer {
                         (
                             PassTarget::SceneOutput,
                             PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
-                        ) => (world_mvp, [vw, vh]),
+                        ) => (
+                            if layer.fullscreen
+                                && matches!(self.camera_mode, SceneCameraMode::Perspective { .. })
+                            {
+                                layer.local_ortho
+                            } else {
+                                world_mvp
+                            },
+                            [vw, vh],
+                        ),
                         (PassTarget::SceneOutput, PassGeometry::NdcQuad) => {
                             (Mat4::identity(), [vw, vh])
                         }
@@ -2337,6 +2973,8 @@ impl SceneRenderer {
                         scripted_constants: &pass_scripted_consts,
                         ambient_color: self.ambient_color,
                         skylight_color: self.skylight_color,
+                        fog_distance_color: self.fog_distance_color,
+                        fog_distance_params: self.fog_distance_params,
                         lights: &self.lights,
                         bones_std140: bones_slice,
                         audio: &audio_snap,
@@ -2370,6 +3008,7 @@ impl SceneRenderer {
                                 &mut pending_draws,
                                 &mut encoder,
                                 &mut scene_cleared,
+                                &mut depth_cleared,
                                 self.clear_color,
                             );
                             // SAFETY: `PassTarget::FinalSwapchain` is only assigned to a trailing
@@ -2425,6 +3064,7 @@ impl SceneRenderer {
                                 &mut pending_draws,
                                 &mut encoder,
                                 &mut scene_cleared,
+                                &mut depth_cleared,
                                 self.clear_color,
                             );
                             let offscreen_load = if cpass.geometry == PassGeometry::NdcQuad {
@@ -2496,6 +3136,7 @@ impl SceneRenderer {
             &mut pending_draws,
             &mut encoder,
             &mut scene_cleared,
+            &mut depth_cleared,
             self.clear_color,
         );
 
@@ -2811,6 +3452,7 @@ struct LoadStats {
     effect_passes_compiled: usize,
     particles_loaded: usize,
     puppets_loaded: usize,
+    models_3d_loaded: usize,
     texts_loaded: usize,
     scripts_loaded: usize,
     sounds_loaded: usize,
@@ -2912,11 +3554,16 @@ fn compile_layer_scripts(
     stats: &mut LoadStats,
 ) -> LayerScripts {
     let mut out = LayerScripts::default();
+    let angles_deg = [
+        angles[0].to_degrees(),
+        angles[1].to_degrees(),
+        angles[2].to_degrees(),
+    ];
     let layer_info = ScriptLayerInfo {
         name: obj.name.clone(),
         origin,
         scale,
-        angles,
+        angles: angles_deg,
         alpha,
         visible: true,
         color,
@@ -3058,13 +3705,13 @@ fn compile_layer_scripts(
             src,
             sp,
             user_props,
-            &ScriptValue::Vec3(angles),
+            &ScriptValue::Vec3(angles_deg),
             &layer_info,
         ) {
             Ok((handle, init_val)) => {
                 let init_v = match init_val {
                     ScriptValue::Vec3(v) => v,
-                    _ => angles,
+                    _ => angles_deg,
                 };
                 out.angles = Some(ScriptedVec3 {
                     handle,
@@ -3169,6 +3816,7 @@ fn build_layer_effect_passes(
     layer_rt_size: (u32, u32),
     final_output_target: PassTarget,
     final_output_format: wgpu::TextureFormat,
+    scene_depth_stencil: Option<wgpu::DepthStencilState>,
     layer_blending: Option<&str>,
     is_compose: bool,
     final_to_offscreen: bool,
@@ -3554,6 +4202,11 @@ fn build_layer_effect_passes(
                 PassGeometry::LayerQuad
             };
 
+            let pass_depth = if matches!(pass_target, PassTarget::SceneOutput) {
+                scene_depth_stencil.clone()
+            } else {
+                None
+            };
             let compiled = match build_compiled_pass(
                 gpu.device(),
                 &format!("eff-{layer_name}-{shader_name}"),
@@ -3564,6 +4217,7 @@ fn build_layer_effect_passes(
                 scripted_constants,
                 pass_format,
                 pass_blend,
+                pass_depth,
                 mat_pass.cullmode.as_deref(),
                 geometry,
                 pass_target,
@@ -3622,6 +4276,11 @@ fn build_layer_effect_passes(
             } else {
                 blend_state_from_we(layer_blending)
             };
+            let final_depth = if matches!(final_output_target, PassTarget::SceneOutput) {
+                scene_depth_stencil.clone()
+            } else {
+                None
+            };
             if let Ok(passthrough) = build_compiled_pass(
                 gpu.device(),
                 &format!("eff-final-{layer_name}"),
@@ -3632,6 +4291,7 @@ fn build_layer_effect_passes(
                 Vec::new(),
                 final_output_format,
                 blend,
+                final_depth,
                 None,
                 PassGeometry::LayerQuad,
                 final_output_target,
@@ -3646,6 +4306,245 @@ fn build_layer_effect_passes(
     (all_passes, prev_rt, used_direct_input)
 }
 
+fn make_depth_stencil(
+    enabled: bool,
+    write: bool,
+    compare: wgpu::CompareFunction,
+) -> Option<wgpu::DepthStencilState> {
+    if !enabled {
+        return None;
+    }
+    Some(wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_model3d_submesh_pass(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    label: &str,
+    mat_pass: &MaterialPass,
+    sub_textures: Vec<Arc<GpuTexture>>,
+    user_props: &BTreeMap<String, Value>,
+    all_objects: &[SceneObject],
+    canvas_size: (u32, u32),
+    layer_info: &ScriptLayerInfo,
+    script_engine: &mut Option<SceneScriptEngine>,
+    target_format: wgpu::TextureFormat,
+    has_depth: bool,
+    fog_distance_enabled: bool,
+    rig: Option<&PuppetRig>,
+    fallback_white: &Arc<GpuTexture>,
+    stats: &mut LoadStats,
+) -> Result<CompiledPass> {
+    let mut combos: BTreeMap<String, i64> = BTreeMap::new();
+    for (k, v) in &mat_pass.combos {
+        combos.insert(k.clone(), json_to_combo_i64(v, user_props));
+    }
+    // Enable direct PBR lighting on 3D meshes unless explicitly disabled by the material.
+    combos.entry("LIGHTING".to_string()).or_insert(1);
+    combos.insert("REFLECTION".to_string(), 0);
+    combos.insert("SCENESSAO".to_string(), 0);
+    combos.insert("SOFTBLENDING".to_string(), 0);
+    combos.insert("LIGHTS_SHADOW_MAPPING".to_string(), 0);
+    combos.insert("LIGHTS_SHADOW_MAPPING_QUALITY".to_string(), 0);
+    combos.insert("LIGHTS_COOKIE".to_string(), 0);
+    combos.insert("MORPHING".to_string(), 0);
+    combos.insert("BLENDMODE".to_string(), 0);
+
+    // Activate normal mapping & PBR component masks when the corresponding texture slots are bound.
+    if mat_pass
+        .textures
+        .get(1)
+        .and_then(|t| t.as_deref())
+        .is_some()
+    {
+        combos.entry("NORMALMAP".to_string()).or_insert(1);
+    }
+    if mat_pass
+        .textures
+        .get(2)
+        .and_then(|t| t.as_deref())
+        .is_some()
+    {
+        combos.entry("PBRMASKS".to_string()).or_insert(1);
+        if mat_pass.constantshadervalues.contains_key("emissivecolor")
+            || mat_pass
+                .constantshadervalues
+                .contains_key("emissivebrightness")
+        {
+            combos.entry("EMISSIVE_MAP".to_string()).or_insert(1);
+        }
+    }
+    for (slot, tex) in sub_textures.iter().enumerate() {
+        combos
+            .entry(format!("TEX{slot}FORMAT"))
+            .or_insert(i64::from(tex.we_format_id));
+    }
+    if fog_distance_enabled && combos.get("FOG").copied().unwrap_or(1) != 0 {
+        combos.entry("FOG_DIST".to_string()).or_insert(1);
+    }
+    if let Some(r) = rig {
+        combos.insert("SKINNING".to_string(), 1);
+        combos.insert("BONECOUNT".to_string(), r.bone_count() as i64);
+    }
+
+    let mut constants = BTreeMap::new();
+    for (mat_key, prop_key) in &mat_pass.usershadervalues {
+        if let Some(val) = user_props.get(prop_key) {
+            constants.insert(mat_key.clone(), val.clone());
+        }
+    }
+    let mut scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)> = Vec::new();
+    let shader_label = mat_pass.shader.as_deref().unwrap_or("generic4");
+    for (k, v) in &mat_pass.constantshadervalues {
+        let resolved = resolve_maybe_dynamic(v, user_props);
+        if let Some(src) = v.get("script").and_then(Value::as_str)
+            && let Some(se) =
+                ensure_script_engine(script_engine, canvas_size, user_props, all_objects)
+        {
+            let base_f = match &resolved {
+                Value::Number(n) => n.as_f64().unwrap_or(1.0) as f32,
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Value::String(s) => s.trim().parse::<f32>().unwrap_or(1.0),
+                _ => 1.0,
+            };
+            match se.compile_property(
+                &format!("{label}.{shader_label}.{k}"),
+                src,
+                v.get("scriptproperties"),
+                user_props,
+                &ScriptValue::Float(base_f),
+                layer_info,
+            ) {
+                Ok((handle, init_val)) => {
+                    let init_f = match init_val {
+                        ScriptValue::Float(f) => f,
+                        _ => base_f,
+                    };
+                    scripted_constants.push((k.clone(), handle, Cell::new(init_f)));
+                    stats.scripts_loaded += 1;
+                }
+                Err(err) => tracing::warn!("{err}"),
+            }
+        }
+        constants.insert(k.clone(), resolved);
+    }
+
+    let (vs_meta, fs_meta, used_we) = if let Some(shader_name) = mat_pass.shader.as_deref()
+        && let Some((vert_src, frag_src)) = assets.read_shader_pair(shader_name)
+    {
+        match translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
+            assets.read_shader_include(inc)
+        }) {
+            Ok((vs, fs))
+                if fs
+                    .varying_locations
+                    .keys()
+                    .all(|k| vs.varying_locations.contains_key(k)) =>
+            {
+                (vs, fs, true)
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    shader = %shader_name,
+                    "3D WE shader pair had unmatched FS varyings; using lit 3D fallback"
+                );
+                let (vs, fs) = translate_we_shader_pair(
+                    FALLBACK_MODEL3D_VERT_WE,
+                    FALLBACK_MODEL3D_FRAG_WE,
+                    &combos,
+                    |_| None,
+                )
+                .map_err(|e| RenderError::ShaderCompile(format!("3D fallback failed: {e}")))?;
+                (vs, fs, false)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    shader = %shader_name,
+                    error = %err,
+                    "3D WE shader translation failed; using lit 3D fallback"
+                );
+                let (vs, fs) = translate_we_shader_pair(
+                    FALLBACK_MODEL3D_VERT_WE,
+                    FALLBACK_MODEL3D_FRAG_WE,
+                    &combos,
+                    |_| None,
+                )
+                .map_err(|e| RenderError::ShaderCompile(format!("3D fallback failed: {e}")))?;
+                (vs, fs, false)
+            }
+        }
+    } else {
+        let (vs, fs) = translate_we_shader_pair(
+            FALLBACK_MODEL3D_VERT_WE,
+            FALLBACK_MODEL3D_FRAG_WE,
+            &combos,
+            |_| None,
+        )
+        .map_err(|e| RenderError::ShaderCompile(format!("3D fallback failed: {e}")))?;
+        (vs, fs, false)
+    };
+    if used_we {
+        stats.we_shaders_compiled += 1;
+    } else {
+        stats.fallback_shaders_used += 1;
+    }
+
+    let blending_lc = mat_pass
+        .blending
+        .as_deref()
+        .unwrap_or("normal")
+        .to_ascii_lowercase();
+    let blend = match blending_lc.as_str() {
+        "opaque" | "none" => wgpu::BlendState::REPLACE,
+        other => blend_state_from_we(Some(other)),
+    };
+    let depth_compare = match mat_pass.depthtest.as_deref() {
+        Some("disabled") => wgpu::CompareFunction::Always,
+        _ => wgpu::CompareFunction::LessEqual,
+    };
+    let depth_write = if matches!(blending_lc.as_str(), "translucent" | "additive") {
+        false
+    } else {
+        match mat_pass.depthwrite.as_deref() {
+            Some("disabled") => false,
+            Some("enabled") => true,
+            _ => matches!(blending_lc.as_str(), "normal" | "opaque" | "none"),
+        }
+    };
+    let cull_str = mat_pass.cullmode.as_deref().or(Some("normal"));
+
+    build_compiled_pass(
+        gpu.device(),
+        label,
+        vs_meta,
+        fs_meta,
+        sub_textures,
+        constants,
+        scripted_constants,
+        target_format,
+        blend,
+        make_depth_stencil(has_depth, depth_write, depth_compare),
+        cull_str,
+        PassGeometry::PuppetMesh,
+        PassTarget::SceneOutput,
+        None,
+        fallback_white,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_material_pass(
     gpu: &GpuContext,
@@ -3656,6 +4555,7 @@ fn compile_material_pass(
     user_props: &BTreeMap<String, Value>,
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
+    depth_stencil: Option<wgpu::DepthStencilState>,
     pass_target: PassTarget,
     geometry_override: Option<PassGeometry>,
     _tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
@@ -3671,6 +4571,11 @@ fn compile_material_pass(
     }
 
     let mut constants = BTreeMap::new();
+    for (mat_key, prop_key) in &mat_pass.usershadervalues {
+        if let Some(val) = user_props.get(prop_key) {
+            constants.insert(mat_key.clone(), val.clone());
+        }
+    }
     for (k, v) in &mat_pass.constantshadervalues {
         constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
     }
@@ -3691,6 +4596,7 @@ fn compile_material_pass(
         Vec::new(),
         target_format,
         blend,
+        depth_stencil,
         mat_pass.cullmode.as_deref(),
         geometry,
         pass_target,
@@ -3710,6 +4616,7 @@ fn build_compiled_pass(
     scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)>,
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
+    depth_stencil: Option<wgpu::DepthStencilState>,
     cullmode: Option<&str>,
     geometry: PassGeometry,
     target: PassTarget,
@@ -3787,7 +4694,7 @@ fn build_compiled_pass(
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
         },
-        depth_stencil: None,
+        depth_stencil,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -4244,6 +5151,8 @@ struct UniformEvalContext<'a> {
     scripted_constants: &'a [(&'a str, f32)],
     ambient_color: [f32; 3],
     skylight_color: [f32; 3],
+    fog_distance_color: [f32; 3],
+    fog_distance_params: [f32; 4],
     lights: &'a [SceneLight],
     bones_std140: Option<&'a [u8]>,
     audio: &'a AudioSpectrumSnapshot,
@@ -4277,6 +5186,8 @@ fn pack_uniform_buffer_into(
             "g_EyePosition" => write_f32s(buf, off, &ctx.eye_position),
             "g_LightAmbientColor" => write_f32s(buf, off, &ctx.ambient_color),
             "g_LightSkylightColor" => write_f32s(buf, off, &ctx.skylight_color),
+            "g_FogDistanceColor" => write_f32s(buf, off, &ctx.fog_distance_color),
+            "g_FogDistanceParams" => write_f32s(buf, off, &ctx.fog_distance_params),
             "g_LightsPosition" => {
                 // `vec3 g_LightsPosition[4]` in std140 uses a 16-byte stride per element.
                 let slots = (u.size as usize / 16).min(4);
@@ -4750,6 +5661,7 @@ fn build_quad_from_bounds(
     let color = [1.0, 1.0, 1.0, 1.0];
     let blend_indices = [0u32; 4];
     let blend_weights = [1.0, 0.0, 0.0, 0.0];
+    let tangent = [1.0, 0.0, 0.0, 1.0];
     let tl = SceneVertex {
         pos: [x0, y1, 0.0],
         uv: [0.0, 0.0],
@@ -4757,6 +5669,7 @@ fn build_quad_from_bounds(
         color,
         blend_indices,
         blend_weights,
+        tangent,
     };
     let tr = SceneVertex {
         pos: [x1, y1, 0.0],
@@ -4765,6 +5678,7 @@ fn build_quad_from_bounds(
         color,
         blend_indices,
         blend_weights,
+        tangent,
     };
     let br = SceneVertex {
         pos: [x1, y0, 0.0],
@@ -4773,6 +5687,7 @@ fn build_quad_from_bounds(
         color,
         blend_indices,
         blend_weights,
+        tangent,
     };
     let bl = SceneVertex {
         pos: [x0, y0, 0.0],
@@ -4781,6 +5696,7 @@ fn build_quad_from_bounds(
         color,
         blend_indices,
         blend_weights,
+        tangent,
     };
     [tl, bl, br, tl, br, tr]
 }
@@ -4825,6 +5741,33 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
         },
         _ => wgpu::BlendState::ALPHA_BLENDING,
     }
+}
+
+fn is_ancestor_visible(
+    mut parent_id: Option<u64>,
+    obj_by_id: &HashMap<u64, &SceneObject>,
+    user_props: &BTreeMap<String, Value>,
+) -> bool {
+    let mut depth = 0usize;
+    while let Some(pid) = parent_id {
+        if depth >= 16 {
+            break;
+        }
+        let Some(&p) = obj_by_id.get(&pid) else {
+            break;
+        };
+        let vis = p
+            .visible
+            .as_ref()
+            .and_then(|d| dynamic_to_bool(d, user_props))
+            .unwrap_or(true);
+        if !vis {
+            return false;
+        }
+        parent_id = p.parent;
+        depth += 1;
+    }
+    true
 }
 
 fn compute_parent_transform(
@@ -5763,5 +6706,120 @@ void main() {
         assert!((rgba[center] as i32 - 235).abs() <= 3);
         assert!((rgba[center + 1] as i32 - 215).abs() <= 3);
         assert!((rgba[center + 2] as i32 - 55).abs() <= 3);
+    }
+
+    #[test]
+    fn renders_3d_mdl_meshes_with_depth32float_occlusion() {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
+
+        let build_quad_mdl = |mat_path: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            let flags: u32 = 0x0F; // pos + normal + tangent + uv
+            b.extend_from_slice(b"MDLV0023\0");
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(mat_path.as_bytes());
+            b.push(0);
+            b.extend_from_slice(&0u32.to_le_bytes());
+            for f in [-5.0f32, -5.0, 0.0, 5.0, 5.0, 0.0] {
+                b.extend_from_slice(&f.to_le_bytes());
+            }
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&(4u32 * 48).to_le_bytes());
+            // CCW front-facing quad facing +Z toward the camera
+            let corners = [
+                (-5.0f32, -5.0f32, 0.0f32, 0.0f32, 1.0f32),
+                (5.0, -5.0, 0.0, 1.0, 1.0),
+                (5.0, 5.0, 0.0, 1.0, 0.0),
+                (-5.0, 5.0, 0.0, 0.0, 0.0),
+            ];
+            for (x, y, z, u, v) in corners {
+                for f in [x, y, z, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, u, v] {
+                    b.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            b.extend_from_slice(&12u32.to_le_bytes());
+            for idx in [0u16, 1, 2, 0, 2, 3] {
+                b.extend_from_slice(&idx.to_le_bytes());
+            }
+            b.extend_from_slice(&[0u8; 6]);
+            b.push(0);
+            b
+        };
+
+        let red_tex =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[240, 20, 20, 255].repeat(16));
+        let blue_tex =
+            build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[20, 40, 240, 255].repeat(16));
+        let near_mdl = build_quad_mdl("materials/near.json");
+        let far_mdl = build_quad_mdl("materials/far.json");
+
+        // Deliberately list the NEAR red mesh BEFORE the FAR blue mesh:
+        // without Depth32Float depth testing, the later blue mesh would overwrite red!
+        let scene_json = br#"{
+            "camera": { "eye": "0 0 10", "center": "0 0 0", "up": "0 1 0" },
+            "general": {
+                "orthogonalprojection": null,
+                "fov": 60.0,
+                "nearz": 0.1,
+                "farz": 200.0,
+                "clearcolor": "0 0 0",
+                "ambientcolor": "0.8 0.8 0.8"
+            },
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "NearRed",
+                    "model": "models/near.mdl",
+                    "origin": "0 0 0",
+                    "scale": "0.5 0.5 1"
+                },
+                {
+                    "id": 2,
+                    "name": "FarBlue",
+                    "model": "models/far.mdl",
+                    "origin": "0 0 -5",
+                    "scale": "3 3 3"
+                }
+            ]
+        }"#;
+        let near_mat = br#"{"passes":[{"shader":"fallback_3d","textures":["near"]}]}"#;
+        let far_mat = br#"{"passes":[{"shader":"fallback_3d","textures":["far"]}]}"#;
+
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json),
+                ("models/near.mdl", &near_mdl),
+                ("models/far.mdl", &far_mdl),
+                ("materials/near.json", near_mat),
+                ("materials/far.json", far_mat),
+                ("materials/near.tex", &red_tex),
+                ("materials/far.tex", &blue_tex),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+        let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load 3d scene");
+        assert!(renderer.has_depth, "3D scene must enable Depth32Float");
+        assert_eq!(renderer.report().models_3d_loaded, 2);
+
+        let rgba = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None).unwrap();
+        let center = (32 * 64 + 32) * 4;
+        assert!(
+            rgba[center] > 150 && rgba[center + 2] < 60,
+            "expected nearer red 3D mesh to occlude later-drawn farther blue mesh, got rgba={:?}",
+            &rgba[center..center + 4]
+        );
+        // Outer corner sees only the larger farther blue mesh
+        let corner = (4 * 64 + 4) * 4;
+        assert!(
+            rgba[corner + 2] > 150 && rgba[corner] < 60,
+            "expected farther blue 3D mesh visible around edges, got rgba={:?}",
+            &rgba[corner..corner + 4]
+        );
     }
 }

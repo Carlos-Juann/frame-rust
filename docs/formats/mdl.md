@@ -1,6 +1,6 @@
 # Wallpaper Engine `.mdl` Model & Puppet Binary Format Specification
 
-> **Clean-room specification**: Authored from empirical binary inspection of user-installed Wallpaper Engine assets (`MDLV0017`, `MDLV0019`, `MDLV0023`, `MDLS0002`, `MDLA0005`) and public shader declarations (`genericimage4.vert`, `puppettexturechannels.vert`). No code from GPL-licensed projects was copied or translated.
+> **Clean-room specification**: Authored from empirical binary inspection of user-installed Wallpaper Engine assets (`MDLV0004`, `MDLV0014`, `MDLV0017`, `MDLV0019`, `MDLV0023`, `MDLV0026`, `MDLS0002`, `MDLA0005`) and public shader declarations (`generic4.vert`, `genericimage4.vert`, `puppettexturechannels.vert`). No code from GPL-licensed projects was copied or translated.
 
 ## 1. Overview
 
@@ -20,35 +20,39 @@ Files terminate with a trailing `0x00` byte after the final section's end offset
 
 ## 2. `MDLV####` — Mesh & Submesh Section
 
-Observed versions: `MDLV0017` (stock editor meshes), `MDLV0019` (2D puppets with skinning and channelmap submeshes), `MDLV0023` (3D meshes).
+Observed versions: `MDLV0004` / `MDLV0014` (legacy 3D meshes), `MDLV0017` (stock editor meshes), `MDLV0019` (2D puppets with skinning and channelmap submeshes), `MDLV0023` / `MDLV0026` (modern multi-submesh 3D meshes).
 
 ### 2.1 File Header
 All multi-byte integers and floats are little-endian (`u32`, `i32`, `u16`, `f32`):
 
 | Offset | Type | Field | Notes |
 |---|---|---|---|
-| `0` | `[u8; 9]` | `magic` | `"MDLV0017\0"`, `"MDLV0019\0"`, `"MDLV0023\0"`, etc. |
-| `9` | `u32` | `model_flags` | Feature/attribute bitmask summary for the model (e.g. `0x0180_0009` for skinned puppet, `0x0000_000f` for static 3D mesh) |
-| `13` | `u32` | `unknown_header_u32` | Observed as `1` |
+| `0` | `[u8; 9]` | `magic` | `"MDLV0004\0"`, `"MDLV0014\0"`, `"MDLV0017\0"`, `"MDLV0019\0"`, `"MDLV0023\0"`, `"MDLV0026\0"` |
+| `9` | `u32` | `model_flags` | Feature/attribute bitmask summary for the model (e.g. `0x0180_0009` for skinned puppet, `0x0000_000f` / `0x0000_000b` / `0x0000_0009` / `0x0000_0027` for static 3D meshes). Also serves as the submesh `vertex_flags` on `MDLV < 17`. |
+| `13` | `u32` | `material_count` | Number of null-terminated material paths stored per submesh (typically `1`; observed as `2` on alternate-skin meshes such as `audiophile/grid.mdl`) |
 | `17` | `u32` | `submesh_count` | Number of submeshes stored consecutively |
 
 ### 2.2 Submesh Records (`submesh_count` times)
 
 Each submesh record consists of:
 
-1. `material_path`: Null-terminated UTF-8 path (e.g. `"materials/Cat 5.json"` or `"materials/Cat 5_channelmap.json"`).
+1. `material_paths`: `max(material_count, 1)` null-terminated UTF-8 paths (index `0` is the primary material, e.g. `"materials/models/little head/kitty head 10 bit.json"`).
 2. `submesh_kind: u32`:
    - `0`: Standard renderable mesh submesh (no extra header word).
    - `2`: Channelmap / blend-overlay auxiliary submesh (observed in `MDLV0019` with `puppettexturechannels` shader); followed immediately by one extra `u32` (`blend_channel_count`, observed as `1`).
-3. `aabb_min: [f32; 3]`, `aabb_max: [f32; 3]` (24 bytes; all zeroes on 2D puppets).
-4. `vertex_flags: u32`: Bitmask describing the interleaved per-vertex attributes.
-5. `vertex_bytes_len: u32`: Total byte size of the interleaved vertex buffer (`vertex_count * stride`).
-6. `vertex_data: [u8; vertex_bytes_len]`: Interleaved vertex records.
-7. `index_bytes_len: u32`: Total byte size of the triangle index buffer (`index_count * 2`, little-endian `u16` triangle list).
-8. `index_data: [u8; index_bytes_len]`: Little-endian `u16` indices (`index_bytes_len / 2` entries, grouped in triplets).
-9. **Version-dependent submesh trailer**:
-   - In `MDLV0023`, each submesh is followed by a 6-byte trailer (`00 00 00 00 00 00`) before the next submesh or EOF.
-   - In `MDLV0017` and `MDLV0019`, no per-submesh trailer is present (submesh `i + 1` or `MDLS####` begins immediately after `index_data`).
+3. **Version-dependent bounds & vertex format**:
+   - In `MDLV >= 17` (`MDLV0017`, `MDLV0019`, `MDLV0023`, `MDLV0026`):
+     - `aabb_min: [f32; 3]`, `aabb_max: [f32; 3]` (24 bytes; all zeroes on 2D puppets, world/local bounds on 3D meshes).
+     - `vertex_flags: u32`: Per-submesh interleaved vertex attribute bitmask.
+   - In `MDLV < 17` (`MDLV0004`, `MDLV0014`):
+     - No `aabb_min`/`aabb_max` and no per-submesh `vertex_flags`; `vertex_flags` inherits `model_flags` from the file header.
+4. `vertex_bytes_len: u32`: Total byte size of the interleaved vertex buffer (`vertex_count * stride`).
+5. `vertex_data: [u8; vertex_bytes_len]`: Interleaved vertex records.
+6. `index_bytes_len: u32`: Total byte size of the triangle index buffer (`index_count * 2`, little-endian `u16` triangle list).
+7. `index_data: [u8; index_bytes_len]`: Little-endian `u16` indices (`index_bytes_len / 2` entries, grouped in triplets).
+8. **Version-dependent submesh trailer**:
+   - In `MDLV >= 23` (`MDLV0023`, `MDLV0026`), each submesh is followed by a 6-byte trailer (`00 00 00 00 00 00`) before the next submesh or trailing EOF/metadata bytes.
+   - In `MDLV < 23` (`MDLV0004`, `MDLV0014`, `MDLV0017`, `MDLV0019`), no per-submesh trailer is present (submesh `i + 1` or `MDLS####` begins immediately after `index_data`).
 
 ### 2.3 Vertex Attribute Bitmask & Interleaved Layout (`vertex_flags`)
 

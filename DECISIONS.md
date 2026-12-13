@@ -199,5 +199,21 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   - `egui`/`eframe`: adds an OpenGL/wgpu UI context and manual GIF decoding, and is harder to polish into native Windows dense desktop typography.
   - Full Tauri v2: adds hundreds of crates and bundler scaffolding we do not need since `wry` + our own Win32 RAII host already provides full control.
 
+## ADR-019: Final WE Parity Milestone — 3D `.mdl` Mesh & On-Demand `Depth32Float` Pipeline, Multi-Monitor Independent Workers, Filter Results Drawer & Playlist Auto-Cycle
+- **Date**: 2026-12-13
+- **Status**: Accepted & Verified via CI (`88/88` tests, `0` warnings) + Visual Verification on Real 3D WE Scenes (`3477054430`, `neon_sunset`, `demon_core`) and 2D Regression (`3085606089`)
+- **Decision**:
+  1. **Clean-Room 3D `.mdl` & On-Demand `Depth32Float` Rendering (`crates/pkg/src/mdl.rs`, `crates/render/src/{scene_renderer,we_shader,texture}.rs`)**:
+     - Extended `MdlFile::from_bytes` strictly from `docs/formats/mdl.md` to support both legacy `MDLV0004` / `MDLV0014` (multi-skin `material_count`, header `model_flags` vertex layout) and modern multi-submesh `MDLV0023` / `MDLV0026` 3D models (`a_Position`, `a_Normal`, `a_Tangent4`, `a_TexCoord`).
+     - Added `SceneObjectKind::Model3D` (`objects[].model`), `MaterialPass.usershadervalues`, `ModelDefinition.fullscreen`, `SceneGeneral` distance fog fields (`g_FogDistanceColor`, `g_FogDistanceParams`), ancestor visibility propagation, and WE degree<->radian conversion on SceneScript `angles`.
+     - Expanded `#require LightingV1` cleanly in `we_shader.rs` into a self-contained direct Cook-Torrance PBR helper (`PerformLighting_V1`) reading `g_LightsPosition[4]` and `g_LightsColorPremultiplied[4]`, and wired `NORMALMAP`, `PBRMASKS`, `EMISSIVE_MAP`, `FOG_DIST`, and `TEX{slot}FORMAT` combos so real WE `generic4` / `generic` / `neonsun` / `neongrid` shaders translate via `naga` with zero fallbacks.
+     - Allocated `wgpu::TextureFormat::Depth32Float` **strictly on-demand** (`has_depth == true` only when a scene contains `Model3D` nodes) so 2D scenes pay **0 bytes extra VRAM and 0 extra depth-pass bandwidth**.
+  2. **Per-Monitor Independent Wallpaper Workers (`crates/desktop-host/src/host.rs`, `crates/tools`, `crates/ui/src/supervisor.rs`)**:
+     - Added `DesktopHostConfig.target_monitor: Option<String>` and `--monitor <device>` CLI flag so `WallpaperSupervisor` can run independent isolated `frame-tools.exe` workers per monitor (`BTreeMap<String, WorkerSlot>`) inside one shared Win32 Job Object while summing live Working Set RAM across all workers.
+  3. **Authentic Wallpaper Engine UI Craft (`crates/ui/assets/{index.html,styles.css,app.js}`, `crates/ui/src/workshop.rs`)**:
+     - Removed duplicate in-page logo row in favor of a single-row `46px` WE folder-tab deck (`Installed / Discover / Favorites` | live pill + transport | `Import / Displays / Settings`).
+     - Added WE's collapsible `236px` **"Filter Results"** left drawer (`Reset Filters`, `Show only: Approved / Audio Responsive / Customizable`, collapsible `Type`, `Age Rating`, `Resolution`, `Genre` checkboxes with `All / None`) powering both local Installed filtering and live `requiredtags[]` Steam Workshop `WinHttp` queries.
+     - Added persistent **Playlist Auto-Cycle** rotation (`playlist_interval_minutes`, `playlist_favorites_only`, `playlist_shuffle`) in `AppSettings` and `frame-ui`.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - None currently open (`PD-001` through `PD-006` are all resolved).

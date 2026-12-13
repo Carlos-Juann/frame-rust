@@ -171,6 +171,7 @@ impl TextQuadRenderer {
     pub fn new(
         gpu: &GpuContext,
         target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
         assets: &SceneAssetSource,
         obj: &SceneObject,
         initial_text: String,
@@ -481,7 +482,7 @@ impl TextQuadRenderer {
                     cull_mode: None,
                     ..Default::default()
                 },
-                depth_stencil: None,
+                depth_stencil,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,

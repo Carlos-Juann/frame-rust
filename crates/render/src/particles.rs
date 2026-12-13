@@ -321,6 +321,7 @@ impl ParticleLayer {
         ortho_height: f32,
         perspective_fov_deg: f32,
         target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
         fallback_white: &Arc<GpuTexture>,
         seed: u64,
     ) -> Option<(Self, bool)> {
@@ -498,7 +499,7 @@ impl ParticleLayer {
                     cull_mode: None,
                     ..Default::default()
                 },
-                depth_stencil: None,
+                depth_stencil,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
@@ -638,7 +639,7 @@ impl ParticleLayer {
 
         let frame_count = self.sprite_uv_frames.len();
         for p in particles.iter() {
-            if p.alpha <= 0.001 || p.size <= 0.05 {
+            if p.alpha <= 0.001 || p.size <= 1e-5 {
                 continue;
             }
             // In Wallpaper Engine, `sizerandom` specifies a half-scale particle size (`size * 0.5`)
@@ -961,7 +962,7 @@ impl ParticleLayer {
                 "sizerandom" => {
                     let lo = init.get_f32("min").unwrap_or(20.0);
                     let hi = init.get_f32("max").unwrap_or(lo);
-                    size = rng.range(lo, hi).max(1.0);
+                    size = rng.range(lo, hi).max(1e-4);
                 }
                 "alpharandom" => {
                     let lo = init.get_f32("min").unwrap_or(0.0);

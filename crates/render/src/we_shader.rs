@@ -515,12 +515,21 @@ fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> 
             defines.remove(name);
         }
 
-        // Drop legacy `#version`, `precision`, `#region`/`#endregion`, and WE `#require` directives.
+        // Expand clean-room `#require LightingV1` when lighting is active so WE 3D PBR shaders
+        // (`generic4`, `generic3`) evaluate direct dynamic scene lights cleanly via `naga`.
+        if let Some(req) = trimmed.strip_prefix("#require ") {
+            if req.trim() == "LightingV1" && defines.get("LIGHTING").copied().unwrap_or(0) != 0 {
+                out.push_str(CLEAN_ROOM_LIGHTING_V1_GLSL);
+                out.push('\n');
+            }
+            continue;
+        }
+
+        // Drop legacy `#version`, `precision`, and `#region`/`#endregion` directives.
         if trimmed.starts_with("#version ")
             || trimmed.starts_with("precision ")
             || trimmed.starts_with("#region")
             || trimmed.starts_with("#endregion")
-            || trimmed.starts_with("#require ")
         {
             continue;
         }
@@ -531,6 +540,48 @@ fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> 
 
     out
 }
+
+/// Clean-room direct PBR lighting helper injected when a WE shader declares `#require LightingV1`
+/// with `LIGHTING=1`. Evaluates up to 4 dynamic scene lights from `g_LightsPosition` and
+/// `g_LightsColorPremultiplied` (`.rgb = color * intensity * r^2`, `.w = radius`).
+const CLEAN_ROOM_LIGHTING_V1_GLSL: &str = r#"
+uniform vec3 g_LightsPosition[4];
+uniform vec4 g_LightsColorPremultiplied[4];
+
+vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir, vec3 specMask, vec3 f0, float roughness, float metallic) {
+    vec3 acc = vec3(0.0);
+    float r = clamp(roughness, 0.05, 1.0);
+    vec3 N = normalize(normal);
+    vec3 V = normalize(viewDir);
+    float NdotV = max(dot(N, V), 0.001);
+    for (int i = 0; i < 4; ++i) {
+        vec3 lightRgb = g_LightsColorPremultiplied[i].rgb;
+        float lightRadius = max(g_LightsColorPremultiplied[i].w, 0.001);
+        vec3 toLight = g_LightsPosition[i] - worldPos;
+        float distSq = max(dot(toLight, toLight), 0.0001);
+        float dist = sqrt(distSq);
+        vec3 L = toLight / dist;
+        float NdotL = max(dot(N, L), 0.0);
+        float atten = 1.0 / (1.0 + distSq * 0.25);
+        float smoothCut = clamp(1.0 - (dist / (lightRadius * 2.0)), 0.0, 1.0);
+        vec3 radiance = (lightRgb / (lightRadius * lightRadius)) * (atten * smoothCut * smoothCut);
+        vec3 H = normalize(V + L);
+        float NdotH = max(dot(N, H), 0.0);
+        float HdotV = max(dot(H, V), 0.0);
+        float alpha = r * r;
+        float alpha2 = alpha * alpha;
+        float denom = NdotH * NdotH * (alpha2 - 1.0) + 1.0;
+        float D = alpha2 / (3.14159265 * denom * denom + 0.0001);
+        vec3 F = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - HdotV, 0.0, 1.0), 5.0);
+        float k = ((r + 1.0) * (r + 1.0)) / 8.0;
+        float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
+        vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001) * specMask;
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        acc += (kD * albedo / 3.14159265 + spec) * radiance * NdotL;
+    }
+    return acc;
+}
+"#;
 
 /// Lightweight recursive-descent integer expression evaluator for `#if` / `#elif`.
 fn eval_pp_expr(expr: &str, defines: &HashMap<String, i64>) -> i64 {

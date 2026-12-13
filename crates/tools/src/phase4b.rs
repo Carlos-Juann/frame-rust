@@ -138,7 +138,10 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         r.effects_skipped.len()
     );
     println!("Particles  : loaded={}", r.particles_loaded);
-    println!("Puppets    : loaded={}", r.puppets_loaded);
+    println!(
+        "Puppets    : loaded={}, models3d={}",
+        r.puppets_loaded, r.models_3d_loaded
+    );
     println!(
         "Text/Script: texts={}, scripts={}, uses_audio={}, uses_media={}",
         r.texts_loaded,
@@ -392,7 +395,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         bundle.gpu.supports_bc_compression()
     );
     println!(
-        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, texts={}, scripts={}, sounds={}, lights={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, models3d={}, texts={}, scripts={}, sounds={}, lights={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
         rep.ortho_size.0,
         rep.ortho_size.1,
         rep.rendered_layers,
@@ -401,6 +404,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         rep.effect_passes_compiled,
         rep.particles_loaded,
         rep.puppets_loaded,
+        rep.models_3d_loaded,
         rep.texts_loaded,
         rep.scripts_loaded,
         rep.sounds_loaded,

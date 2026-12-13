@@ -200,7 +200,14 @@ impl MdlFile {
         let mdlv_magic = r.read_nul_string(MAX_MAGIC_LEN, "MDLV magic")?;
         let mdlv_version = parse_mdl_magic_version(&mdlv_magic, "MDLV")?;
         let model_flags = r.read_u32("MDLV model_flags")?;
-        let _unknown_hdr = r.read_u32("MDLV unknown_header_u32")?;
+        let material_count = r.read_u32("MDLV material_count")?.max(1);
+        if material_count > MAX_SUBMESHES {
+            return Err(PkgError::OutOfBounds {
+                context: format!(
+                    "MDLV material_count {material_count} exceeds cap {MAX_SUBMESHES}"
+                ),
+            });
+        }
         let submesh_count = r.read_u32("MDLV submesh_count")?;
         if submesh_count > MAX_SUBMESHES {
             return Err(PkgError::OutOfBounds {
@@ -211,22 +218,32 @@ impl MdlFile {
         let mut submeshes = Vec::with_capacity(submesh_count as usize);
         for _ in 0..submesh_count {
             let material_path = r.read_nul_string(MAX_PATH_LEN, "MDLV submesh material_path")?;
+            for _ in 1..material_count {
+                let _alt_material =
+                    r.read_nul_string(MAX_PATH_LEN, "MDLV submesh alt_material_path")?;
+            }
             let submesh_kind = r.read_u32("MDLV submesh_kind")?;
             if submesh_kind == 2 {
                 // Channelmap/blend overlay submesh carries one extra u32 (blend channel count).
                 let _blend_channel_count = r.read_u32("MDLV submesh blend_channel_count")?;
             }
-            let aabb_min = [
-                r.read_f32("MDLV aabb_min.x")?,
-                r.read_f32("MDLV aabb_min.y")?,
-                r.read_f32("MDLV aabb_min.z")?,
-            ];
-            let aabb_max = [
-                r.read_f32("MDLV aabb_max.x")?,
-                r.read_f32("MDLV aabb_max.y")?,
-                r.read_f32("MDLV aabb_max.z")?,
-            ];
-            let vertex_flags = r.read_u32("MDLV vertex_flags")?;
+            let (aabb_min, aabb_max, vertex_flags) = if mdlv_version >= 17 {
+                let aabb_min = [
+                    r.read_f32("MDLV aabb_min.x")?,
+                    r.read_f32("MDLV aabb_min.y")?,
+                    r.read_f32("MDLV aabb_min.z")?,
+                ];
+                let aabb_max = [
+                    r.read_f32("MDLV aabb_max.x")?,
+                    r.read_f32("MDLV aabb_max.y")?,
+                    r.read_f32("MDLV aabb_max.z")?,
+                ];
+                let vertex_flags = r.read_u32("MDLV vertex_flags")?;
+                (aabb_min, aabb_max, vertex_flags)
+            } else {
+                // Legacy MDLV0004 / MDLV0014 omits per-submesh AABB and vertex_flags.
+                ([0.0; 3], [0.0; 3], model_flags)
+            };
             let unknown_bits = vertex_flags & !KNOWN_VERTEX_FLAGS;
             if unknown_bits != 0 {
                 return Err(PkgError::UnsupportedMdlVertexFlags {
@@ -908,5 +925,83 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_legacy_mdlv0014_and_multi_submesh_mdlv0023_3d_models() {
+        // 1. Legacy MDLV0014 with material_count=2 and vflags=0x0F (pos + normal + tangent + uv = 48 B)
+        let mut v14 = Vec::new();
+        let flags_3d =
+            MDL_VFLAG_POSITION | MDL_VFLAG_NORMAL | MDL_VFLAG_TANGENT4 | MDL_VFLAG_TEXCOORD;
+        v14.extend_from_slice(b"MDLV0014\0");
+        v14.extend_from_slice(&flags_3d.to_le_bytes());
+        v14.extend_from_slice(&2u32.to_le_bytes()); // material_count = 2
+        v14.extend_from_slice(&1u32.to_le_bytes()); // submesh_count = 1
+        v14.extend_from_slice(b"materials/primary.json\0");
+        v14.extend_from_slice(b"materials/alt_skin.json\0");
+        v14.extend_from_slice(&0u32.to_le_bytes()); // submesh_kind = 0
+        v14.extend_from_slice(&(3u32 * 48).to_le_bytes());
+        for i in 0..3 {
+            let x = i as f32;
+            for f in [x, 1.0, -2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.25] {
+                v14.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        v14.extend_from_slice(&6u32.to_le_bytes());
+        for idx in [0u16, 1, 2] {
+            v14.extend_from_slice(&idx.to_le_bytes());
+        }
+        v14.push(0);
+
+        let parsed14 = MdlFile::from_bytes(&v14).expect("parse MDLV0014");
+        assert_eq!(parsed14.mdlv_version, 14);
+        assert_eq!(parsed14.submeshes.len(), 1);
+        assert_eq!(
+            parsed14.submeshes[0].material_path,
+            "materials/primary.json"
+        );
+        assert_eq!(parsed14.submeshes[0].vertices.len(), 3);
+        assert_eq!(parsed14.submeshes[0].vertices[2].position, [2.0, 1.0, -2.0]);
+        assert_eq!(parsed14.submeshes[0].vertices[2].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(parsed14.submeshes[0].indices, vec![0, 1, 2]);
+
+        // 2. Modern MDLV0023 with 2 submeshes + 6-byte inter-submesh trailers
+        let mut v23 = Vec::new();
+        v23.extend_from_slice(b"MDLV0023\0");
+        v23.extend_from_slice(&flags_3d.to_le_bytes());
+        v23.extend_from_slice(&1u32.to_le_bytes());
+        v23.extend_from_slice(&2u32.to_le_bytes());
+        for mat in ["materials/head.json", "materials/headphones.json"] {
+            v23.extend_from_slice(mat.as_bytes());
+            v23.push(0);
+            v23.extend_from_slice(&0u32.to_le_bytes());
+            for f in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+                v23.extend_from_slice(&f.to_le_bytes());
+            }
+            v23.extend_from_slice(&flags_3d.to_le_bytes());
+            v23.extend_from_slice(&(3u32 * 48).to_le_bytes());
+            for _ in 0..3 {
+                for f in [
+                    0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                ] {
+                    v23.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            v23.extend_from_slice(&6u32.to_le_bytes());
+            for idx in [0u16, 1, 2] {
+                v23.extend_from_slice(&idx.to_le_bytes());
+            }
+            v23.extend_from_slice(&[0u8; 6]); // MDLV0023 submesh trailer
+        }
+        v23.push(0);
+
+        let parsed23 = MdlFile::from_bytes(&v23).expect("parse multi-submesh MDLV0023");
+        assert_eq!(parsed23.mdlv_version, 23);
+        assert_eq!(parsed23.submeshes.len(), 2);
+        assert_eq!(parsed23.submeshes[0].material_path, "materials/head.json");
+        assert_eq!(
+            parsed23.submeshes[1].material_path,
+            "materials/headphones.json"
+        );
     }
 }

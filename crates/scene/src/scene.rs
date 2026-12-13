@@ -356,6 +356,24 @@ pub struct SceneGeneral {
     /// HDR rendering toggle.
     #[serde(default)]
     pub hdr: Option<bool>,
+    /// Enable distance fog in 3D scenes.
+    #[serde(default)]
+    pub fogdistance: Option<bool>,
+    /// Distance fog RGB color string.
+    #[serde(default)]
+    pub fogdistancecolor: Option<DynamicValue>,
+    /// Distance fog start distance from camera.
+    #[serde(default)]
+    pub fogdistancestart: Option<f32>,
+    /// Distance fog end distance from camera.
+    #[serde(default)]
+    pub fogdistanceend: Option<f32>,
+    /// Distance fog density at start distance (`0.0..1.0`).
+    #[serde(default)]
+    pub fogdistancestartdensity: Option<f32>,
+    /// Distance fog density at end distance (`0.0..1.0`).
+    #[serde(default)]
+    pub fogdistanceenddensity: Option<f32>,
     /// Any unmodeled `general` fields.
     #[serde(flatten)]
     pub unknown_fields: BTreeMap<String, Value>,
@@ -379,6 +397,8 @@ impl SceneGeneral {
 pub enum SceneObjectKind {
     /// Image / model / solid / compose layer.
     ImageOrModel,
+    /// Direct 3D `.mdl` mesh object (`objects[].model`).
+    Model3D,
     /// Particle emitter layer.
     Particle,
     /// Sound layer.
@@ -406,6 +426,12 @@ pub struct SceneObject {
     /// Model JSON path (`models/*.json`) for image/puppet layers.
     #[serde(default)]
     pub image: Option<String>,
+    /// Direct 3D `.mdl` mesh path (`models/.../*.mdl`) for 3D scene objects.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional camera object tag (e.g. `"default"` for camera path controllers).
+    #[serde(default)]
+    pub camera: Option<String>,
     /// Particle JSON path (`particles/*.json`).
     #[serde(default)]
     pub particle: Option<String>,
@@ -549,6 +575,8 @@ impl SceneObject {
             SceneObjectKind::Text
         } else if self.light.is_some() {
             SceneObjectKind::Light
+        } else if self.model.is_some() {
+            SceneObjectKind::Model3D
         } else if self.image.is_some() || self.solid == Some(true) {
             SceneObjectKind::ImageOrModel
         } else {

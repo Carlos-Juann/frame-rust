@@ -282,3 +282,24 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] **General Particle Perspective Fix (`3085606089`)**: Verify rain streaks now show natural 3D depth separation (fast close-up foreground streaks + distant fine drizzle) matching WE's `perspectiveoverridefov: 95°`.
 - [ ] **Displays & Settings Tabs**: Check **Displays** shows your real monitor resolution/DPI topology; check **Settings** saves FPS (`15/30/60/120`), Master Volume, GPU profile, and Pause rules atomically and applies them live.
 - [ ] **Close-to-Tray 0 MB UI RAM & Clean Exit**: Click the window's `X` close button -> the UI closes cleanly to the system tray while your wallpaper keeps running (check Task Manager: WebView2 UI memory disappears!). Double-click the tray icon (or right-click -> **Open frame-rust**) to reopen instantaneously; right-click tray -> **Exit frame-rust** to stop everything cleanly with zero leftover processes.
+
+---
+
+## Phase 7 — Single-Row WE Tab Deck, Filter Results Drawer, Per-Monitor Workers, Playlist Auto-Cycle & 3D `.mdl` Scenes
+
+> Note: Close any running `frame-ui.exe` (tray right-click -> **Exit frame-rust**) before rebuilding `--release`.
+
+```powershell
+# 1. Rebuild release binaries with all Phase 7 features:
+cargo build --release -p frame-tools -p frame-ui
+
+# 2. Launch frame-ui:
+.\target\release\frame-ui.exe
+```
+
+### Checklist
+- [ ] **Single-Row Header (No Duplicate Logo)**: Verify there is only the native Windows titlebar copper-`F` logo + `"frame-rust 0.1.0"`, directly followed by the single-row WE folder-tab deck (`Installed / Discover / Favorites` | live pill + transport | `Import / Displays / Settings`).
+- [ ] **Collapsible "Filter Results" Drawer**: Click **Filter Results** on both **Installed** and **Discover** tabs -> verify `Reset Filters`, `Show only` (`Approved / Audio Responsive / Customizable`), collapsible `Type`, `Age Rating`, `Resolution`, `Genre` checkboxes with `All / None`, and the `(Filtered)` badge work smoothly.
+- [ ] **3D `.mdl` Depth-Buffered Scene (`3477054430` — *Cat with headphones on the roof*)**: Double-click *Cat with headphones on the roof* in **Installed** -> verify the 3D cat with pink headphones, rooftop, glowing city windows, and starry sky render cleanly with proper depth occlusion, and moving the mouse across the desktop smoothly turns the cat's head to follow the cursor! Also try WE 3D presets (`Demon Core`, `Neon Sunset`).
+- [ ] **Per-Monitor Independent Wallpapers**: In **Displays**, select a specific monitor and apply a different wallpaper to each monitor (or test CLI `.\target\release\frame-tools.exe run-wallpaper 3477054430 --monitor \\.\DISPLAY1`).
+- [ ] **Playlist Auto-Cycle**: In **Settings**, set **Playlist Auto-Cycle** to `5 min` (optional `Favorites only` + `Shuffle`) and verify wallpapers rotate automatically.

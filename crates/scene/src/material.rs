@@ -23,6 +23,9 @@ pub struct ModelDefinition {
     /// Explicit model height.
     #[serde(default)]
     pub height: Option<f64>,
+    /// Fullscreen model quad flag (e.g. `models/cloudsbg.json`).
+    #[serde(default)]
+    pub fullscreen: Option<bool>,
     /// Optional cropping/padding flags.
     #[serde(default)]
     pub cropoffset: Option<String>,
@@ -100,6 +103,9 @@ pub struct MaterialPass {
     /// Uniform constant overrides.
     #[serde(default)]
     pub constantshadervalues: BTreeMap<String, Value>,
+    /// Mapping from shader material key -> `project.json` user property key.
+    #[serde(default)]
+    pub usershadervalues: BTreeMap<String, String>,
     /// Optional render target output name.
     #[serde(default)]
     pub target: Option<String>,

@@ -25,6 +25,8 @@ pub struct GpuTexture {
     pub is_bc_compressed: bool,
     /// Active `wgpu::TextureFormat`.
     pub format: wgpu::TextureFormat,
+    /// Wallpaper Engine `TEXI` format ID (`0=Rgba8888`, `4=Dxt5`, `6=Dxt3`, `7=Dxt1`, `8=Rg88`, `9=R8`).
+    pub we_format_id: u32,
 }
 
 impl GpuTexture {
@@ -76,6 +78,7 @@ impl GpuTexture {
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format: wgpu::TextureFormat::Rgba8Unorm,
+            we_format_id: 0,
         }
     }
 
@@ -132,6 +135,12 @@ impl GpuTexture {
             let bytes_per_row = blocks_x * block_bytes;
             let expected = (bytes_per_row as usize) * (blocks_y as usize);
             if mip.data.len() >= expected {
+                let we_fmt_id = match tex.header.format {
+                    TexFormat::Dxt1 => 7,
+                    TexFormat::Dxt3 => 6,
+                    TexFormat::Dxt5 => 4,
+                    _ => 0,
+                };
                 return Ok(upload_raw_2d(
                     gpu,
                     label,
@@ -143,16 +152,17 @@ impl GpuTexture {
                     blocks_y,
                     tex.header.flags_raw,
                     true,
+                    we_fmt_id,
                 ));
             }
         }
 
         // Direct uncompressed GPU formats (`Rgba8888`, `Rg88`, `R8`).
         if raw_gpu
-            && let Some((wgpu_fmt, bpp)) = match tex.header.format {
-                TexFormat::Rgba8888 => Some((wgpu::TextureFormat::Rgba8Unorm, 4u32)),
-                TexFormat::Rg88 => Some((wgpu::TextureFormat::Rg8Unorm, 2u32)),
-                TexFormat::R8 => Some((wgpu::TextureFormat::R8Unorm, 1u32)),
+            && let Some((wgpu_fmt, bpp, we_fmt_id)) = match tex.header.format {
+                TexFormat::Rgba8888 => Some((wgpu::TextureFormat::Rgba8Unorm, 4u32, 0u32)),
+                TexFormat::Rg88 => Some((wgpu::TextureFormat::Rg8Unorm, 2u32, 8u32)),
+                TexFormat::R8 => Some((wgpu::TextureFormat::R8Unorm, 1u32, 9u32)),
                 _ => None,
             }
         {
@@ -170,6 +180,7 @@ impl GpuTexture {
                     mip_h,
                     tex.header.flags_raw,
                     false,
+                    we_fmt_id,
                 ));
             }
         }
@@ -201,6 +212,7 @@ impl GpuTexture {
                 new_h,
                 tex.header.flags_raw,
                 false,
+                0,
             ));
         }
         Ok(upload_raw_2d(
@@ -214,6 +226,7 @@ impl GpuTexture {
             orig_h,
             tex.header.flags_raw,
             false,
+            0,
         ))
     }
 
@@ -258,6 +271,7 @@ impl GpuTexture {
             uv_scale: [1.0, 1.0],
             is_bc_compressed: false,
             format,
+            we_format_id: 0,
         }
     }
 
@@ -295,6 +309,7 @@ fn upload_raw_2d(
     rows_per_image: u32,
     tex_flags: u32,
     is_bc_compressed: bool,
+    we_format_id: u32,
 ) -> GpuTexture {
     let extent = wgpu::Extent3d {
         width: texture_size.0,
@@ -342,6 +357,7 @@ fn upload_raw_2d(
         uv_scale,
         is_bc_compressed,
         format,
+        we_format_id,
     }
 }
 
