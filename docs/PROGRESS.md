@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Full Wallpaper Engine Parity (`frame-ui` Authentic WE Tab Deck + Filter Results Drawer + Per-Monitor Independent Workers + Playlist Auto-Cycle + 3D `.mdl` Depth-Buffered Rendering)** — Complete (`88/88` CI tests, `0` warnings)! Ready for owner live desktop verification (`cargo build --release -p frame-tools -p frame-ui` after closing any currently running `frame-ui.exe`).
+- **Milestone: Release-Ready Parity, Per-Wallpaper Audio, Dark Tray Menu, Safe Perf Pass & GitHub Launch Prep** — Complete (`93/93` CI tests, `0` warnings)! Ready for owner final verification & GitHub push.
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -60,14 +60,19 @@
     - Extended `frame-pkg::MdlFile` (clean-room `docs/formats/mdl.md`) to parse legacy `MDLV0004` / `MDLV0014` (including multi-skin `material_count`) and modern multi-submesh `MDLV0023` / `MDLV0026` 3D meshes (`a_Position`, `a_Normal`, `a_Tangent4`, `a_TexCoord`).
     - Added `SceneObjectKind::Model3D`, `MaterialPass.usershadervalues`, `ModelDefinition.fullscreen`, distance fog (`g_FogDistanceColor`, `g_FogDistanceParams`), ancestor visibility inheritance, SceneScript `angles` degree<->radian conversion, clean-room `#require LightingV1` PBR direct lighting (`PerformLighting_V1`), `NORMALMAP` / `PBRMASKS` / `EMISSIVE_MAP` / `TEX{slot}FORMAT` combos, and zero-overhead on-demand `Depth32Float` depth buffering (0 extra VRAM for 2D scenes).
     - Visually verified on real 3D WE wallpapers (`3477054430` *Cat with headphones on the roof*: `models3d=4, we_translated=8, fallback=0`; `demon_core`: `models3d=2, we_translated=2, fallback=0`; `neon_sunset`: `models3d=2, we_translated=4, fallback=0`) and 2D regression (`3085606089`: `layers=14, effects=9/15 passes, we_translated=20, fallback=0`).
+- **Phase 8 (Parity Bug Sweep, Per-Wallpaper Audio, Dark Tray Menu, Safe Perf Pass & GitHub Launch — `ADR-020`)**:
+  - **6 Real Wallpaper Parity Fixes (`dd13019`)**: Fixed `3388716953` (multi-page `TEXS` video spritesheets), `neon_sunset` (star particle `size` floor `0.5 -> 1e-4`), `fantasticcar` (`project.json` custom scene JSON, JSONC `//` material comments, opaque `alpha = 1.0` blit/3D preserve), `shimmering_particles` (`USERCOLORBLEND` + viewport-aspect `scene_rt`), `demon_core` (`usershadervalues` key direction + particle `tint`), and `dino_run` (uppercase combo normalization + spritesheet UV animation) — all 6 visually verified via `render-scene` PNG inspection with `fallback=0`.
+  - **Per-Wallpaper Audio Controls (`0625471`)**: Added persistent `wallpaper_audio` mute & volume overrides directly in the right-hand **Properties** panel for Scene, Video, and Web wallpapers, skipping sound threads when muted and passing `--mute-audio` to WebView2.
+  - **Tray Icon & Matte-Dark Menu (`c73c695`)**: Cropped bold copper-`F`-only `tray.png` (`64×64`), wired `WM_LBUTTONUP` + `WM_RBUTTONUP` to open the menu, and implemented a DPI-aware matte-dark (`#15181d`) owner-drawn Win32 popup menu with RAII GDI guards.
+  - **Safe CPU/RAM Optimizations (`fb03f9d`)**: Added thin-LTO/stripped `[profile.release]`, byte-exact `CompiledPass` UBO dirty-skip (`upload_ubo_if_changed`), and post-close-to-tray working-set trimming (`trim_process_working_set`).
+  - **GitHub Launch Prep**: Audited `git ls-files` & `.gitignore` (zero WE assets/binaries tracked), added `LICENSE-MIT` and `LICENSE-APACHE`, and authored benchmark-driven `README.md`.
 
 ## Next Up
-1. Owner live desktop verification of the updated `frame-ui` (single-row header, collapsible Filter Results drawer, Playlist auto-cycle, per-monitor assignment) and 3D `.mdl` scenes (`3477054430`, `demon_core`, `neon_sunset`).
-2. Optional future polish based on owner feedback: Windows auto-start (`HKCU\...\Run`) toggle, `cloudsbg` sky parity check on `neon_sunset`, real-time shadow maps (`LIGHTS_SHADOW_MAPPING`), MSIX/Inno installer packaging.
+1. Owner live desktop verification of all 6 fixed wallpapers, per-wallpaper Properties audio mute/volume, cropped `F` tray icon + left-click matte-dark menu, and GitHub push.
+2. Optional future roadmap: Windows auto-start (`HKCU\...\Run`) toggle, real-time 3D shadow maps (`LIGHTS_SHADOW_MAPPING`), MSIX/Inno installer packaging.
 
 ## Known Bugs & Open Risks
 - **Still deferred (explicitly reported, never silent)**:
-  - **Real-time 3D shadow atlas (`LIGHTS_SHADOW_MAPPING`) & SSAO (`SCENESSAO`)**: 3D `.mdl` scenes now render with full `Depth32Float` occlusion, direct PBR 4-light shading (`PerformLighting_V1`), normal maps, emissive maps, and distance fog; shadow-map projection (`g_Texture6`) and screen-space AO remain disabled (`0`).
-  - **Custom `neon_sunset` background sky (`cloudsbg.frag`)**: `neonsun`, `neongrid`, `usershadervalues` colors/mountains, and `filmgrain` render cleanly; `cloudsbg` sky background currently renders white and needs a targeted shader-uniform/blend follow-up if prioritized.
+  - **Real-time 3D shadow atlas (`LIGHTS_SHADOW_MAPPING`) & SSAO (`SCENESSAO`)**: 3D `.mdl` scenes render with full `Depth32Float` occlusion, direct PBR 4-light shading (`PerformLighting_V1`), normal maps, emissive maps, and distance fog; shadow-map projection (`g_Texture6`) and screen-space AO remain disabled (`0`).
   - **Workshop `2342779250/effects/test_shader`** (moon aura effect on `3477054430`): skipped cleanly because its author wrote `for (int i = u_MinFreqRange; ...)` with a `float` uniform (`naga` strict type check); base moon layer remains valid.
   - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred (eye blinking on `3085606089` already animates via `Blink Puppet` skeletal rig).

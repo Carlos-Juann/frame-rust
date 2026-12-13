@@ -215,5 +215,25 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
      - Added WE's collapsible `236px` **"Filter Results"** left drawer (`Reset Filters`, `Show only: Approved / Audio Responsive / Customizable`, collapsible `Type`, `Age Rating`, `Resolution`, `Genre` checkboxes with `All / None`) powering both local Installed filtering and live `requiredtags[]` Steam Workshop `WinHttp` queries.
      - Added persistent **Playlist Auto-Cycle** rotation (`playlist_interval_minutes`, `playlist_favorites_only`, `playlist_shuffle`) in `AppSettings` and `frame-ui`.
 
+## ADR-020: Release Polish — 6 Scene Parity Fixes, Per-Wallpaper Audio Controls, Dark Owner-Drawn Tray Menu, Thin-LTO & UBO Dirty-Skip
+- **Date**: 2026-12-13
+- **Status**: Accepted & Verified via CI (`93/93` tests, `0` warnings) + Visual Verification across 6 Real WE Wallpapers
+- **Decision**:
+  1. **Scene Parity Fixes (`dd13019`)**:
+     - Added full single-page & multi-page `TEXS` animated image-layer spritesheet support (`g_Texture0Translation`, `g_Texture0Rotation`, per-page `BindGroup` switching, hardware BC upload) and normalized material combo keys to uppercase (fixing `3388716953` *sims cat vibing on train* and `dino_run`).
+     - Respected `project.json` `"file"` JSON scene filenames (e.g. `fantasticcar.json`), stripped JSONC `//` line comments in `MaterialDefinition::parse_str`, preserved opaque destination alpha (`alpha = 1.0`) in `SCENE_BLIT_WGSL` and opaque `Model3D` passes (fixing `fantasticcar` with `we_translated=9, fallback=0`).
+     - Lowered particle size floor from `0.5` to `1e-4` (fixing `neon_sunset`'s white sky caused by 1,024 tiny stars clamped to 0.5 world units).
+     - Fixed `usershadervalues` direction (`prop_key -> mat_key`), wired `USERCOLORBLEND` (`color1`/`color2`) and `tint` into `particles.rs`, and sized `scene_rt` to target viewport aspect rather than ultrawide multi-monitor canvas aspect (fixing `demon_core` and `shimmering_particles`).
+  2. **Per-Wallpaper Audio Mute & Volume (`0625471`)**:
+     - Added persistent `AppSettings::wallpaper_audio` (`WallpaperAudioOverride { muted, volume }`), exposed inline in the right-hand **Properties** inspector for Scene, Video, and Web wallpapers.
+     - Skipped spawning `SceneSoundPlayer` decoding threads completely when muted under `--no-tray`, and passed Chromium `--mute-audio` to WebView2 for muted Web wallpapers.
+  3. **Cropped Copper-`F` Tray Icon + Left-Click Menu + Matte-Dark Owner-Drawn Popup (`c73c695`)**:
+     - Extracted pure `F`-only `crates/ui/assets/tray.png` (`64x64`) for high legibility at `16x16` on the Windows taskbar.
+     - Activated the popup menu on both `WM_LBUTTONUP` and `WM_RBUTTONUP` (keeping `WM_LBUTTONDBLCLK` to reopen UI) and rendered it using documented Win32 `MF_OWNERDRAW` + `MENUINFO(MIM_BACKGROUND | MNS_NOCHECK)` with RAII GDI brush/pen/font guards (`#15181d` matte surface, DPI-scaled ClearType Segoe UI, copper active indicators).
+  4. **Safe CPU & RAM Optimizations (`fb03f9d`)**:
+     - Enabled `[profile.release]` `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`.
+     - Added byte-exact UBO dirty-skip (`upload_ubo_if_changed`) per `CompiledPass` to eliminate redundant DX12/Vulkan staging uploads on static layers/meshes without risk of stale state.
+     - Called `trim_process_working_set()` immediately after destroying `UiSession` on close-to-tray so freed UI pages return to Windows immediately.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - None currently open (`PD-001` through `PD-006` are all resolved).

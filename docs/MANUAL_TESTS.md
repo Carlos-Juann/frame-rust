@@ -303,3 +303,23 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] **3D `.mdl` Depth-Buffered Scene (`3477054430` — *Cat with headphones on the roof*)**: Double-click *Cat with headphones on the roof* in **Installed** -> verify the 3D cat with pink headphones, rooftop, glowing city windows, and starry sky render cleanly with proper depth occlusion, and moving the mouse across the desktop smoothly turns the cat's head to follow the cursor! Also try WE 3D presets (`Demon Core`, `Neon Sunset`).
 - [ ] **Per-Monitor Independent Wallpapers**: In **Displays**, select a specific monitor and apply a different wallpaper to each monitor (or test CLI `.\target\release\frame-tools.exe run-wallpaper 3477054430 --monitor \\.\DISPLAY1`).
 - [ ] **Playlist Auto-Cycle**: In **Settings**, set **Playlist Auto-Cycle** to `5 min` (optional `Favorites only` + `Shuffle`) and verify wallpapers rotate automatically.
+
+---
+
+## Phase 8 — 6 Wallpaper Parity Fixes, Per-Wallpaper Audio Controls, Cropped `F` Tray Icon & Dark Popup Menu
+
+```powershell
+# Launch the freshly built stripped thin-LTO release GUI:
+.\target\release\frame-ui.exe
+```
+
+### Checklist
+- [ ] **Per-Wallpaper Audio Mute & Volume in Properties**: Select a wallpaper with music (e.g. `3388716953` *sims cat vibing on train* or `2447397404` *Lofi Cabin*), toggle **Wallpaper Audio** OFF in the right-hand **Properties** panel -> music stops immediately while other wallpapers stay unaffected; adjust the **Volume** slider and confirm it persists across switches.
+- [ ] **Cropped Copper-`F` Tray Icon + Left-Click Dark Menu**: Look at the bottom-right Windows system tray -> verify the bold copper-`F` icon is sharp and unmistakable. **Left-click** (and right-click) the tray icon -> verify the matte-dark (`#15181d`) custom popup menu opens with bold `Open frame-rust`, copper active dots for `Pause`/`Mute`, and soft-crimson hover on `Exit frame-rust`.
+- [ ] **All 6 Fixed Wallpapers**:
+  - `3388716953` (*sims cat vibing on train*): stays fullscreen & animated (no tiling grid!).
+  - `Neon Sunset`: starry deep-blue sky with cyan horizon glow, pinpoint stars, striped sun, neon mountains (no white sky!).
+  - `Fantastic Car`: loads cleanly with zero worker error, solid glossy red Mustang + racing stripes + glass interior!
+  - `Shimmering Particles`: warm golden round bokeh orbs (not B&W, not vertically stretched!).
+  - `Demon Core`: fiery red/orange spiky 3D core & diamond nebula (not grayscale!).
+  - `Dino Run`: crisp animated pixel dinosaur running smoothly on grass with moon & mountains!

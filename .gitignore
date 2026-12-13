@@ -16,8 +16,10 @@ desktop.ini
 !/tests/fixtures/README.md
 /tests/output/
 /third_party/mpv/*.dll
+*.dll
 *.pkg
 *.tex
+*.mdl
 *.mp4
 *.webm
 *.mkv
