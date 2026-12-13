@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,10 @@ use crate::ipc::{
 };
 use crate::protocol::{PreviewRegistry, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request};
 use crate::supervisor::WallpaperSupervisor;
-use crate::window::UiWindow;
+use crate::window::{
+    UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
+    read_windows_accent_palette, wait_for_ui_messages,
+};
 
 /// Startup configuration for [`UiApp`].
 #[derive(Debug, Clone)]
@@ -81,8 +85,17 @@ impl Drop for ComApartmentGuard {
 /// cleanly before the parent Win32 HWND is destroyed. Dropping `UiSession` frees 100% of
 /// UI browser memory while the tray icon and live wallpaper worker remain running.
 struct UiSession {
-    webview: WebView,
+    webview: Rc<WebView>,
     window: UiWindow,
+    webview_visible: bool,
+    last_bounds: (u32, u32),
+}
+
+impl Drop for UiSession {
+    fn drop(&mut self) {
+        // Release the `Rc<WebView>` clone held by `window` before `self.webview` drops.
+        self.window.clear_live_resize_handler();
+    }
 }
 
 impl UiSession {
@@ -91,7 +104,7 @@ impl UiSession {
         ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
         devtools: bool,
     ) -> Result<Self, String> {
-        let window = UiWindow::new("frame-rust — Live Wallpaper Engine", 1320, 820)?;
+        let window = UiWindow::new("frame-rust", 1340, 840)?;
         let (w, h) = window.client_size();
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -100,7 +113,7 @@ impl UiSession {
 
         let webview = WebViewBuilder::new()
             .with_bounds(bounds)
-            .with_background_color((17, 20, 26, 255))
+            .with_background_color((32, 32, 32, 255))
             .with_devtools(devtools)
             .with_https_scheme(true)
             .with_custom_protocol(UI_PROTOCOL_SCHEME.to_string(), move |_id, req| {
@@ -122,15 +135,49 @@ impl UiSession {
             .build_as_child(&window)
             .map_err(|e| format!("failed to initialize WebView2 UI: {e}"))?;
 
-        Ok(Self { webview, window })
+        let webview = Rc::new(webview);
+        let wv_resize = Rc::clone(&webview);
+        window.set_live_resize_handler(Box::new(move |rw, rh| {
+            let b = Rect {
+                position: PhysicalPosition::new(0, 0).into(),
+                size: PhysicalSize::new(rw.max(1), rh.max(1)).into(),
+            };
+            let _ = wv_resize.set_bounds(b);
+        }));
+
+        Ok(Self {
+            webview,
+            window,
+            webview_visible: true,
+            last_bounds: (w, h),
+        })
     }
 
-    fn resize(&self, width: u32, height: u32) {
-        let bounds = Rect {
-            position: PhysicalPosition::new(0, 0).into(),
-            size: PhysicalSize::new(width.max(1), height.max(1)).into(),
-        };
-        let _ = self.webview.set_bounds(bounds);
+    fn reconcile_window_state(&mut self) {
+        match self.window.current_sync_state() {
+            WindowSyncEvent::Minimized => {
+                if self.webview_visible {
+                    let _ = self.webview.set_visible(false);
+                    self.webview_visible = false;
+                }
+            }
+            WindowSyncEvent::VisibleSized(width, height) => {
+                let became_visible = !self.webview_visible;
+                let size_changed = self.last_bounds != (width, height);
+                if became_visible {
+                    let _ = self.webview.set_visible(true);
+                    self.webview_visible = true;
+                }
+                if became_visible || size_changed {
+                    let bounds = Rect {
+                        position: PhysicalPosition::new(0, 0).into(),
+                        size: PhysicalSize::new(width.max(1), height.max(1)).into(),
+                    };
+                    let _ = self.webview.set_bounds(bounds);
+                    self.last_bounds = (width, height);
+                }
+            }
+        }
     }
 
     fn push_state(&self, snapshot: &UiStateSnapshot) {
@@ -138,6 +185,14 @@ impl UiSession {
             return;
         };
         let script = format!("window.__frameReceiveState && window.__frameReceiveState({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn push_status_only(&self, status: &crate::supervisor::SupervisorStatus) {
+        let Ok(json) = serde_json::to_string(status) else {
+            return;
+        };
+        let script = format!("window.__frameReceiveStatus && window.__frameReceiveStatus({json});");
         let _ = self.webview.evaluate_script(&script);
     }
 }
@@ -154,6 +209,7 @@ pub struct UiApp {
     tray: Option<SystemTrayIcon>,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
+    accent: WindowsAccentPalette,
     running: bool,
     // Dropped last so STA COM remains initialized until WebView2 and Win32 windows are torn down.
     _com: ComApartmentGuard,
@@ -172,8 +228,9 @@ impl UiApp {
         let settings = AppSettings::load_or_default(&config_path)?;
         let previews = PreviewRegistry::default();
         let supervisor = WallpaperSupervisor::new();
-        let tray = SystemTrayIcon::new_with_ui("frame-rust — Live Wallpaper Engine").ok();
+        let tray = SystemTrayIcon::new_with_ui("frame-rust").ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
+        let accent = read_windows_accent_palette();
 
         let mut app = Self {
             config,
@@ -186,6 +243,7 @@ impl UiApp {
             tray,
             session: None,
             ipc_inbox,
+            accent,
             running: true,
             _com: com,
         };
@@ -222,6 +280,7 @@ impl UiApp {
     /// (or `max_seconds` expires in smoke-test mode).
     pub fn run(mut self) -> Result<(), String> {
         let started = Instant::now();
+        let mut last_telemetry = Instant::now();
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -230,15 +289,12 @@ impl UiApp {
                 break;
             }
 
-            // 1. Pump UI window messages, resize, or close-to-tray.
-            if let Some(ref session) = self.session {
+            // 1. Pump UI window messages, reconcile minimize/restore/resize/Snap cleanly, or close-to-tray.
+            if let Some(ref mut session) = self.session {
                 session.window.pump_messages();
-                if let Some((w, h)) = session.window.take_resized() {
-                    session.resize(w, h);
-                }
+                session.reconcile_window_state();
                 if session.window.take_close_requested() {
-                    // Close to tray if tray icon is available; otherwise exit cleanly.
-                    if self.tray.is_some() {
+                    if self.settings.close_to_tray && self.tray.is_some() {
                         tracing::info!("closing UI window to system tray (0 MB UI RAM)");
                         self.session = None;
                     } else {
@@ -267,15 +323,24 @@ impl UiApp {
                 self.handle_tray(cmd);
             }
 
-            // 4. Poll background wallpaper worker liveness.
+            // 4. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(None);
+            } else if last_telemetry.elapsed() >= Duration::from_secs(2) {
+                last_telemetry = Instant::now();
+                if let Some(ref session) = self.session
+                    && session.webview_visible
+                    && !session.window.is_minimized()
+                {
+                    let status = self.supervisor.status(&self.settings);
+                    session.push_status_only(&status);
+                }
             }
 
-            // Low-CPU idle sleep: responsive 16ms when UI window is open, ultra-low 60ms when minimized to tray.
-            let sleep_ms = if self.session.is_some() { 12 } else { 60 };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            // Event-driven Win32 wait: 0 ms latency for input/resize/minimize, near-0% idle CPU.
+            let timeout_ms = if self.session.is_some() { 50 } else { 250 };
+            wait_for_ui_messages(timeout_ms);
         }
 
         // Strict teardown order: destroy WebView2 UI -> remove tray -> terminate worker Job Object.
@@ -354,6 +419,7 @@ impl UiApp {
             monitors: build_monitor_items(&monitors, &self.settings),
             settings: UiSettingsDto::from(&self.settings),
             status: self.supervisor.status(&self.settings),
+            accent: self.accent.clone(),
             config_path: self.config_path.to_string_lossy().into_owned(),
             toast,
         };
@@ -538,6 +604,7 @@ impl UiApp {
                 pause_on_maximized,
                 pause_on_battery_saver,
                 high_perf_gpu,
+                close_to_tray,
                 we_assets_override,
                 extra_library_dirs,
             } => {
@@ -551,6 +618,9 @@ impl UiApp {
                 self.settings.pause_on_maximized = pause_on_maximized;
                 self.settings.pause_on_battery_saver = pause_on_battery_saver;
                 self.settings.high_perf_gpu = high_perf_gpu;
+                if let Some(ct) = close_to_tray {
+                    self.settings.close_to_tray = ct;
+                }
                 self.settings.we_assets_override = we_assets_override
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -582,6 +652,46 @@ impl UiApp {
                     }),
                 };
                 self.push_state_to_ui(toast);
+            }
+            UiRequest::ToggleFavorite { path } => {
+                let wp_path = PathBuf::from(&path);
+                let now_fav = self.settings.toggle_favorite(&wp_path);
+                let _ = self.settings.save(&self.config_path);
+                let norm = normalize_wallpaper_key(&wp_path);
+                for item in &mut self.library {
+                    if item.norm_key == norm {
+                        item.is_favorite = now_fav;
+                    }
+                }
+                self.push_state_to_ui(Some(UiToast {
+                    kind: "info".into(),
+                    message: if now_fav {
+                        "Added to Favorites".into()
+                    } else {
+                        "Removed from Favorites".into()
+                    },
+                }));
+            }
+            UiRequest::BrowseFolder { target } => {
+                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                let title = if target == "weAssets" {
+                    "Select Wallpaper Engine assets folder"
+                } else {
+                    "Select Wallpaper Library folder"
+                };
+                if let Some(chosen) = pick_folder_dialog(owner, title) {
+                    if target == "weAssets" {
+                        self.settings.we_assets_override = Some(chosen.clone());
+                    } else if !self.settings.extra_library_dirs.contains(&chosen) {
+                        self.settings.extra_library_dirs.push(chosen.clone());
+                    }
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!("Selected {}", chosen.display()),
+                    }));
+                }
             }
             UiRequest::OpenFolder { path } => {
                 if let Some(dir) = resolve_existing_dir(&path) {

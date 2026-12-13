@@ -1,29 +1,42 @@
 //! Native Win32 RAII top-level window for the `frame-ui` desktop manager.
 //!
-//! Avoids heavyweight windowing dependencies (`winit`/`tao`) by owning a single
-//! dark-mode-styled Win32 HWND that implements [`HasWindowHandle`] directly for `wry`.
+//! Provides authentic Windows 11 framing (dark DWM titlebar, rounded corners, Mica backdrop hint,
+//! live system accent color detection, mixed-DPI `WM_DPICHANGED` handling, zero-latency
+//! `MsgWaitForMultipleObjectsEx` waking, flicker-free minimize/restore/maximize synchronization,
+//! and native `IFileOpenDialog` folder picker).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::num::NonZeroIsize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
+use serde::Serialize;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetColorizationColor,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW,
-    MINMAXINFO, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDI_APPLICATION, IsIconic, LoadCursorW, LoadIconW,
+    MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    QS_ALLINPUT, RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -31,10 +44,41 @@ static NEXT_UI_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
 const MIN_WINDOW_WIDTH: i32 = 960;
 const MIN_WINDOW_HEIGHT: i32 = 640;
+const DWMWCP_ROUND_VAL: u32 = 2;
+const DWMSBT_MAINWINDOW_VAL: u32 = 2;
+const WA_INACTIVE: usize = 0;
+
+/// Windows system accent color palette adapted for dark-mode WinUI 3 readability.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsAccentPalette {
+    /// Primary dark-mode accent hex (e.g. `#60cdff`).
+    pub base: String,
+    /// Hover / pressed accent hex.
+    pub hover: String,
+    /// Subtle translucent background tint (`rgba(...)`).
+    pub subtle: String,
+    /// High-contrast foreground text color on filled accent buttons (`#0b0b0b` or `#ffffff`).
+    pub text_on_accent: String,
+}
+
+/// Lifecycle sync event emitted by [`UiWindow`] for the hosted WebView2 controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSyncEvent {
+    /// Window was minimized to the taskbar (hide WebView2 surface cleanly).
+    Minimized,
+    /// Window is visible and sized to `(width, height)` (ensure WebView2 is visible and aligned).
+    VisibleSized(u32, u32),
+}
+
+type ResizeCallback = Box<dyn Fn(u32, u32)>;
 
 struct UiWindowState {
     close_requested: Cell<bool>,
-    resized: Cell<Option<(u32, u32)>>,
+    minimized: Cell<bool>,
+    needs_sync: Cell<bool>,
+    last_size: Cell<(u32, u32)>,
+    live_resize: RefCell<Option<ResizeCallback>>,
 }
 
 /// Top-level native Windows window hosting the `frame-ui` WebView2 interface.
@@ -46,7 +90,7 @@ pub struct UiWindow {
 }
 
 impl UiWindow {
-    /// Creates and shows a native dark-themed desktop window with initial size `width x height`.
+    /// Creates and shows a native Windows 11 dark-themed desktop window.
     pub fn new(title: &str, width: i32, height: i32) -> Result<Self, String> {
         // SAFETY: `GetModuleHandleW(None)` retrieves the calling module handle.
         let hmodule = unsafe { GetModuleHandleW(None) }
@@ -57,11 +101,11 @@ impl UiWindow {
         let class_name_wide = encode_wide(&format!("FrameRustUiWindow_{class_id}"));
         let title_wide = encode_wide(title);
 
-        // SAFETY: Loading standard Win32 cursor/icon and solid dark background brush (`#12151B`).
+        // SAFETY: Standard Win32 cursor, icon, and solid `#202020` Windows 11 dark brush.
         let (cursor, icon, bg_brush) = unsafe {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-            let bg = CreateSolidBrush(COLORREF(0x001B_1512));
+            let bg = CreateSolidBrush(COLORREF(0x0020_2020));
             (cursor, icon, bg)
         };
 
@@ -83,7 +127,13 @@ impl UiWindow {
 
         let state = Box::new(UiWindowState {
             close_requested: Cell::new(false),
-            resized: Cell::new(None),
+            minimized: Cell::new(false),
+            needs_sync: Cell::new(false),
+            last_size: Cell::new((
+                width.max(MIN_WINDOW_WIDTH) as u32,
+                height.max(MIN_WINDOW_HEIGHT) as u32,
+            )),
+            live_resize: RefCell::new(None),
         });
 
         // SAFETY: Creating an overlapped top-level desktop window using our registered class.
@@ -118,7 +168,7 @@ impl UiWindow {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
         }
 
-        apply_dark_titlebar(hwnd);
+        apply_windows11_frame_styling(hwnd);
 
         // SAFETY: Show and focus the newly created window.
         unsafe {
@@ -126,12 +176,31 @@ impl UiWindow {
             let _ = SetForegroundWindow(hwnd);
         }
 
-        Ok(Self {
+        let win = Self {
             hwnd,
             hinstance,
             class_name_wide,
             state,
-        })
+        };
+        let (cw, ch) = win.client_size();
+        win.state.last_size.set((cw, ch));
+        Ok(win)
+    }
+
+    /// Registers a synchronous `WM_SIZE` callback so WebView2 resizes smoothly during modal edge drags.
+    pub fn set_live_resize_handler(&self, cb: Box<dyn Fn(u32, u32)>) {
+        *self.state.live_resize.borrow_mut() = Some(cb);
+    }
+
+    /// Clears the live resize callback before tearing down child WebView2 resources.
+    pub fn clear_live_resize_handler(&self) {
+        *self.state.live_resize.borrow_mut() = None;
+    }
+
+    /// Returns the raw Win32 `HWND` for modal child dialogs (e.g. folder picker).
+    #[must_use]
+    pub fn raw_hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     /// Returns the physical client area `(width, height)` in pixels.
@@ -146,23 +215,36 @@ impl UiWindow {
                 (rect.bottom - rect.top).max(1) as u32,
             )
         } else {
-            (1280, 800)
+            self.state.last_size.get()
         }
     }
 
-    /// Restores and brings this window to the foreground.
+    /// Returns `true` if the window is currently minimized (`IsIconic`) to the taskbar.
+    #[must_use]
+    pub fn is_minimized(&self) -> bool {
+        // SAFETY: `IsIconic` queries the authoritative OS minimized state on our live `HWND`.
+        unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    /// Restores (only if minimized) and brings this window to the foreground without un-maximizing it.
     pub fn focus(&self) {
         // SAFETY: `self.hwnd` is a valid top-level window owned by `Self`.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(self.hwnd);
         }
+        self.state.minimized.set(false);
+        self.state.needs_sync.set(true);
     }
 
-    /// Pumps pending Win32 messages on the current thread (non-blocking).
+    /// Pumps all pending Win32 messages on the current thread (non-blocking).
     pub fn pump_messages(&self) {
         let mut msg = MSG::default();
-        // SAFETY: Standard thread-local non-blocking Win32 message loop for WebView2 + UI window.
+        // SAFETY: Standard thread-local non-blocking Win32 message pump for UI + WebView2.
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -177,10 +259,123 @@ impl UiWindow {
         self.state.close_requested.replace(false)
     }
 
-    /// Returns the latest client size if the window was resized since the last check.
+    /// Returns the authoritative current [`WindowSyncEvent`] (`Minimized` or `VisibleSized(w, h)`)
+    /// so the caller can reconcile WebView2 visibility and bounds level-triggered without ever
+    /// missing a minimize, restore, maximize, Aero Snap, or `Win+D` transition.
     #[must_use]
-    pub fn take_resized(&self) -> Option<(u32, u32)> {
-        self.state.resized.take()
+    pub fn current_sync_state(&self) -> WindowSyncEvent {
+        let _ = self.state.needs_sync.replace(false);
+        if self.is_minimized() {
+            WindowSyncEvent::Minimized
+        } else {
+            let mut rect = RECT::default();
+            // SAFETY: `self.hwnd` is a valid live window owned by `Self`.
+            let ok = unsafe { GetClientRect(self.hwnd, &mut rect) }.is_ok();
+            let w = if ok {
+                (rect.right - rect.left).max(0) as u32
+            } else {
+                0
+            };
+            let h = if ok {
+                (rect.bottom - rect.top).max(0) as u32
+            } else {
+                0
+            };
+            if w == 0 || h == 0 {
+                WindowSyncEvent::Minimized
+            } else {
+                self.state.last_size.set((w, h));
+                WindowSyncEvent::VisibleSized(w, h)
+            }
+        }
+    }
+}
+
+/// Sleeps efficiently until either a Win32 UI/tray message arrives or `timeout_ms` elapses.
+///
+/// Delivers 0 ms input/resize responsiveness with near-0% idle CPU usage.
+pub fn wait_for_ui_messages(timeout_ms: u32) {
+    // SAFETY: `MsgWaitForMultipleObjectsEx` with 0 kernel handles safely sleeps on the thread message queue.
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+/// Opens a native Windows 11 File Explorer folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+#[must_use]
+pub fn pick_folder_dialog(owner: Option<HWND>, title: &str) -> Option<PathBuf> {
+    // SAFETY: Caller runs on an STA COM-initialized UI thread; COM interfaces release on drop.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let title_wide = encode_wide(title);
+        let _ = dialog.SetTitle(PCWSTR::from_raw(title_wide.as_ptr()));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw_pwstr.to_string().ok();
+        CoTaskMemFree(Some(raw_pwstr.0.cast()));
+        path_str.map(PathBuf::from)
+    }
+}
+
+/// Reads the user's real Windows 10/11 system accent color from DWM and derives a high-contrast
+/// dark-mode WinUI 3 palette (falling back to Windows 11's signature `#60cdff` sky accent).
+#[must_use]
+pub fn read_windows_accent_palette() -> WindowsAccentPalette {
+    let mut color: u32 = 0;
+    let mut opaque = BOOL(0);
+    // SAFETY: `DwmGetColorizationColor` writes ARGB colorization into local stack variables.
+    let ok = unsafe { DwmGetColorizationColor(&mut color, &mut opaque) }.is_ok();
+    if ok {
+        let r = ((color >> 16) & 0xFF) as f32;
+        let g = ((color >> 8) & 0xFF) as f32;
+        let b = (color & 0xFF) as f32;
+        // Skip muddy near-gray or near-black accents so dark-mode UI remains crisp.
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if max_c - min_c >= 24.0 && max_c >= 48.0 {
+            return build_dark_mode_accent(r, g, b);
+        }
+    }
+    WindowsAccentPalette {
+        base: "#60cdff".to_string(),
+        hover: "#7ad6ff".to_string(),
+        subtle: "rgba(96, 205, 255, 0.14)".to_string(),
+        text_on_accent: "#081018".to_string(),
+    }
+}
+
+fn build_dark_mode_accent(r: f32, g: f32, b: f32) -> WindowsAccentPalette {
+    // Lift dark-mode accent luminance toward WinUI 3's `SystemAccentColorLight2` (~0.62–0.78).
+    let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+    let lift = if luma < 0.58 {
+        ((0.64 - luma) / (1.0 - luma).max(0.05)).clamp(0.0, 0.55)
+    } else {
+        0.0
+    };
+    let lr = (r + (255.0 - r) * lift).round().clamp(0.0, 255.0) as u8;
+    let lg = (g + (255.0 - g) * lift).round().clamp(0.0, 255.0) as u8;
+    let lb = (b + (255.0 - b) * lift).round().clamp(0.0, 255.0) as u8;
+
+    let hr = (lr as f32 + (255.0 - lr as f32) * 0.14).round().min(255.0) as u8;
+    let hg = (lg as f32 + (255.0 - lg as f32) * 0.14).round().min(255.0) as u8;
+    let hb = (lb as f32 + (255.0 - lb as f32) * 0.14).round().min(255.0) as u8;
+
+    let final_luma = (0.2126 * lr as f32 + 0.7152 * lg as f32 + 0.0722 * lb as f32) / 255.0;
+    let text_on_accent = if final_luma > 0.52 {
+        "#0b0d10".to_string()
+    } else {
+        "#ffffff".to_string()
+    };
+
+    WindowsAccentPalette {
+        base: format!("#{lr:02x}{lg:02x}{lb:02x}"),
+        hover: format!("#{hr:02x}{hg:02x}{hb:02x}"),
+        subtle: format!("rgba({lr}, {lg}, {lb}, 0.15)"),
+        text_on_accent,
     }
 }
 
@@ -209,18 +404,32 @@ impl Drop for UiWindow {
     }
 }
 
-fn apply_dark_titlebar(hwnd: HWND) {
+fn apply_windows11_frame_styling(hwnd: HWND) {
     let dark = BOOL(1);
-    // `#171B22` in Win32 COLORREF (0x00BBGGRR) matching the UI top chrome bar.
-    let caption_color: u32 = 0x0022_1B17;
-    let border_color: u32 = 0x0038_2C26;
-    // SAFETY: DWM attributes ignore unsupported attributes gracefully on older Windows 10 builds.
+    let corner = DWMWCP_ROUND_VAL;
+    let backdrop = DWMSBT_MAINWINDOW_VAL;
+    // `#202020` in Win32 COLORREF (0x00BBGGRR) matching authentic Windows 11 dark Mica chrome.
+    let caption_color: u32 = 0x0020_2020;
+    let border_color: u32 = 0x0038_3838;
+    // SAFETY: DWM ignores unsupported attributes cleanly on Windows 10 builds.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             std::ptr::from_ref(&dark).cast(),
             size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&backdrop).cast(),
+            size_of::<u32>() as u32,
         );
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -254,16 +463,59 @@ unsafe extern "system" fn ui_wnd_proc(
                 return LRESULT(0);
             }
             WM_SIZE => {
-                let w = (lparam.0 & 0xFFFF) as u32;
-                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if w > 0 && h > 0 {
-                    state.resized.set(Some((w, h)));
+                let kind = wparam.0 as u32;
+                if kind == SIZE_MINIMIZED {
+                    state.minimized.set(true);
+                    state.needs_sync.set(true);
+                } else if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
+                    state.minimized.set(false);
+                    let w = (lparam.0 & 0xFFFF) as u32;
+                    let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                    if w > 0 && h > 0 {
+                        state.last_size.set((w, h));
+                        if let Ok(cb) = state.live_resize.try_borrow()
+                            && let Some(ref f) = *cb
+                        {
+                            f(w, h);
+                        }
+                    }
+                    state.needs_sync.set(true);
                 }
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) != WA_INACTIVE && !state.minimized.get() {
+                    state.needs_sync.set(true);
+                }
+            }
+            WM_SETFOCUS | WM_EXITSIZEMOVE => {
+                if !state.minimized.get() {
+                    state.needs_sync.set(true);
+                }
+            }
+            WM_DPICHANGED => {
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    // SAFETY: Windows guarantees `lparam` points to the suggested scaled `RECT`.
+                    unsafe {
+                        let r = *suggested;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            r.left,
+                            r.top,
+                            (r.right - r.left).max(MIN_WINDOW_WIDTH),
+                            (r.bottom - r.top).max(MIN_WINDOW_HEIGHT),
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                state.needs_sync.set(true);
+                return LRESULT(0);
             }
             WM_GETMINMAXINFO => {
                 let info = lparam.0 as *mut MINMAXINFO;
                 if !info.is_null() {
-                    // SAFETY: Windows guarantees `lparam` points to a valid `MINMAXINFO` struct for `WM_GETMINMAXINFO`.
+                    // SAFETY: Windows guarantees `lparam` points to a valid `MINMAXINFO` struct.
                     unsafe {
                         (*info).ptMinTrackSize.x = MIN_WINDOW_WIDTH;
                         (*info).ptMinTrackSize.y = MIN_WINDOW_HEIGHT;
@@ -280,4 +532,19 @@ unsafe extern "system" fn ui_wnd_proc(
 
 fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_readable_dark_mode_accent_palette() {
+        let p = build_dark_mode_accent(0.0, 120.0, 212.0);
+        assert!(p.base.starts_with('#') && p.base.len() == 7);
+        assert!(p.hover.starts_with('#') && p.hover.len() == 7);
+        assert!(p.subtle.starts_with("rgba("));
+        let sys = read_windows_accent_palette();
+        assert!(sys.base.starts_with('#'));
+    }
 }

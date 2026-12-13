@@ -19,6 +19,7 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::core::PCWSTR;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -35,6 +36,8 @@ pub struct SupervisorStatus {
     pub active_title: Option<String>,
     /// Active worker process ID when running.
     pub pid: Option<u32>,
+    /// Live working-set RAM of the active wallpaper worker in MiB, if running.
+    pub memory_mb: Option<f32>,
     /// Whether playback is manually paused.
     pub paused: bool,
     /// Whether global audio is muted.
@@ -222,6 +225,27 @@ impl WallpaperSupervisor {
         }
     }
 
+    /// Queries the live Working Set memory of the active wallpaper worker in MiB.
+    #[must_use]
+    pub fn worker_memory_mb(&self) -> Option<f32> {
+        let child = self.child.as_ref()?;
+        let handle = HANDLE(child.as_raw_handle());
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `handle` is our live child process handle and `pmc.cb` matches the struct size.
+        let ok = unsafe {
+            GetProcessMemoryInfo(
+                handle,
+                &mut pmc,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        }
+        .is_ok();
+        ok.then(|| (pmc.WorkingSetSize as f32) / (1024.0 * 1024.0))
+    }
+
     /// Builds a serializable snapshot of the supervisor state for the UI.
     #[must_use]
     pub fn status(&self, settings: &AppSettings) -> SupervisorStatus {
@@ -242,6 +266,7 @@ impl WallpaperSupervisor {
                 .map(|p| p.to_string_lossy().into_owned()),
             active_title: self.active_title.clone(),
             pid: self.child.as_ref().map(Child::id),
+            memory_mb: self.worker_memory_mb(),
             paused: self.paused,
             muted: settings.muted,
             last_error: self.last_error.clone(),

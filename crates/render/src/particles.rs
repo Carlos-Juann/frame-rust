@@ -662,12 +662,13 @@ impl ParticleLayer {
                         (0.0, 1.0)
                     };
                     // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
-                    // quad width = `size`, trail length = `size * clamp(length(vel) * length, min_length, max_length) * tex_aspect`.
-                    let trail_w = p.size;
-                    let up_scale = (raw_speed * length)
+                    // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
+                    // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
+                    let eff_speed = raw_speed * self.speed_mult.max(0.01);
+                    let up_scale = (eff_speed * length)
                         .min(max_length)
                         .max(min_length.max(1.0));
-                    (dx, dy, trail_w, trail_w * up_scale * self.tex_aspect)
+                    (dx, dy, half_size, half_size * up_scale * self.tex_aspect)
                 }
             };
 

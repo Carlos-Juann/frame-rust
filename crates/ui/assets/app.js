@@ -2,7 +2,7 @@
   "use strict";
 
   const state = {
-    view: "installed",
+    view: "installed", // "installed" | "favorites" | "displays" | "settings"
     library: [],
     scannedRoots: [],
     monitors: [],
@@ -12,15 +12,18 @@
       activePath: null,
       activeTitle: null,
       pid: null,
+      memoryMb: null,
       paused: false,
       muted: false,
       lastError: null,
     },
     configPath: "",
     selectedKey: null,
+    ctxTargetKey: null,
     filterType: "all",
     filterAudio: false,
     sortBy: "title",
+    density: "medium",
     search: "",
     draftProps: {},
     extraDirsDraft: [],
@@ -36,6 +39,23 @@
   function normPath(p) {
     if (!p) return "";
     return p.trim().replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
+  }
+
+  function applyWindowsAccent(accent) {
+    if (!accent) return;
+    const root = document.documentElement.style;
+    if (accent.base) root.setProperty("--accent", accent.base);
+    if (accent.hover) root.setProperty("--accent-hover", accent.hover);
+    if (accent.subtle) root.setProperty("--accent-subtle", accent.subtle);
+    if (accent.textOnAccent) root.setProperty("--text-on-accent", accent.textOnAccent);
+  }
+
+  function updateSliderFill(inp) {
+    const min = Number(inp.min || 0);
+    const max = Number(inp.max || 100);
+    const val = Number(inp.value || 0);
+    const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+    inp.style.setProperty("--pct", `${Math.max(0, Math.min(100, pct))}%`);
   }
 
   function weColorToHex(raw) {
@@ -67,11 +87,11 @@
     if (state.toastTimer) clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
       el.hidden = true;
-    }, 3600);
+    }, 3400);
   }
 
-  // Receive authoritative state snapshot from Rust backend.
   window.__frameReceiveState = function (snapshot) {
+    if (snapshot.accent) applyWindowsAccent(snapshot.accent);
     state.library = snapshot.library || [];
     state.scannedRoots = snapshot.scannedRoots || [];
     state.monitors = snapshot.monitors || [];
@@ -83,7 +103,6 @@
       state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
     }
 
-    // Preserve selection if it still exists; otherwise select active wallpaper or first entry.
     const exists = state.library.some((w) => w.key === state.selectedKey);
     if (!exists) {
       const activeNorm = normPath(state.status.activePath);
@@ -93,16 +112,21 @@
       state.selectedKey = activeMatch
         ? activeMatch.key
         : (state.library[0] ? state.library[0].key : null);
-      resetDraftFromSelected();
-    } else {
-      resetDraftFromSelected();
     }
+    resetDraftFromSelected();
 
     if (snapshot.toast && snapshot.toast.message) {
       showToast(snapshot.toast.kind, snapshot.toast.message);
     }
 
     renderAll();
+  };
+
+  // Lightweight live telemetry push (RAM + worker state without re-rendering grid/inspector).
+  window.__frameReceiveStatus = function (status) {
+    state.status = status || state.status;
+    renderLiveRailCard();
+    renderStatusbar();
   };
 
   function selectedWallpaper() {
@@ -115,7 +139,8 @@
   }
 
   function renderAll() {
-    renderTopbar();
+    renderNavCounts();
+    renderLiveRailCard();
     renderGrid();
     renderInspector();
     renderDisplays();
@@ -123,10 +148,14 @@
     renderStatusbar();
   }
 
-  function renderTopbar() {
+  function renderNavCounts() {
     document.getElementById("nav-count").textContent = String(state.library.length);
+    const favCount = state.library.filter((w) => w.isFavorite).length;
+    document.getElementById("nav-fav-count").textContent = String(favCount);
     document.getElementById("nav-display-count").textContent = String(state.monitors.length);
+  }
 
+  function renderLiveRailCard() {
     const dot = document.getElementById("status-dot");
     const title = document.getElementById("live-title");
     const meta = document.getElementById("live-meta");
@@ -138,19 +167,23 @@
     dot.className = `status-dot is-${state.status.state || "stopped"}`;
     const hasActive = Boolean(state.status.activePath);
 
+    const ramText = state.status.memoryMb != null
+      ? `${state.status.memoryMb.toFixed(1)} MB`
+      : "0 MB";
+
     if (state.status.state === "running") {
       title.textContent = state.status.activeTitle || "Active Wallpaper";
       const fps = state.settings ? `${state.settings.targetFps} FPS` : "";
-      meta.textContent = fps;
+      meta.textContent = `${fps} · ${ramText}`;
     } else if (state.status.state === "paused") {
-      title.textContent = `${state.status.activeTitle || "Wallpaper"} (Paused)`;
-      meta.textContent = "0% GPU";
+      title.textContent = state.status.activeTitle || "Wallpaper";
+      meta.textContent = "Paused · 0% GPU";
     } else if (state.status.state === "error") {
-      title.textContent = state.status.lastError || "Worker error";
-      meta.textContent = "ERR";
+      title.textContent = "Worker error";
+      meta.textContent = state.status.lastError || "Check wallpaper";
     } else {
       title.textContent = "No active wallpaper";
-      meta.textContent = "";
+      meta.textContent = "Idle · 0 MB";
     }
 
     btnPause.disabled = !hasActive;
@@ -161,13 +194,15 @@
     if (state.status.paused) {
       iconPause.innerHTML = '<path d="M3.5 2L12 7L3.5 12V2Z"/>';
     } else {
-      iconPause.innerHTML = '<rect x="3" y="2" width="3" height="10"/><rect x="8" y="2" width="3" height="10"/>';
+      iconPause.innerHTML = '<rect x="3" y="2.2" width="2.8" height="9.6" rx="0.8"/><rect x="8.2" y="2.2" width="2.8" height="9.6" rx="0.8"/>';
     }
   }
 
   function getFilteredLibrary() {
     const q = state.search.trim().toLowerCase();
+    const favoritesOnly = state.view === "favorites";
     const list = state.library.filter((w) => {
+      if (favoritesOnly && !w.isFavorite) return false;
       if (state.filterType !== "all" && w.wallpaperType.toLowerCase() !== state.filterType) {
         return false;
       }
@@ -196,11 +231,23 @@
   function renderGrid() {
     const grid = document.getElementById("wallpaper-grid");
     const empty = document.getElementById("empty-state");
+    const emptyTitle = document.getElementById("empty-title");
+    const emptySub = document.getElementById("empty-sub");
     const items = getFilteredLibrary();
     const activeNorm = normPath(state.status.activePath);
 
+    grid.className = `wallpaper-grid is-${state.density}`;
     grid.innerHTML = "";
     empty.hidden = items.length > 0;
+    if (items.length === 0) {
+      if (state.view === "favorites") {
+        emptyTitle.textContent = "No favorite wallpapers yet";
+        emptySub.textContent = "Click the star icon on any wallpaper tile or right-click to pin favorites.";
+      } else {
+        emptyTitle.textContent = "No wallpapers match this filter";
+        emptySub.textContent = "Adjust your search filter or add a custom folder in Settings.";
+      }
+    }
 
     const frag = document.createDocumentFragment();
     for (const wp of items) {
@@ -227,17 +274,32 @@
 
       const top = document.createElement("div");
       top.className = "wp-card-top";
+
+      const badges = document.createElement("div");
+      badges.className = "wp-card-badges";
       const typePill = document.createElement("span");
-      typePill.className = `type-pill type-${wp.wallpaperType.toLowerCase()}`;
+      typePill.className = "type-pill";
       typePill.textContent = wp.wallpaperType;
-      top.appendChild(typePill);
+      badges.appendChild(typePill);
 
       if (activeNorm && wp.normKey === activeNorm && state.status.state !== "stopped") {
         const live = document.createElement("span");
         live.className = "active-pill";
         live.textContent = state.status.paused ? "PAUSED" : "ACTIVE";
-        top.appendChild(live);
+        badges.appendChild(live);
       }
+      top.appendChild(badges);
+
+      const favBtn = document.createElement("button");
+      favBtn.className = "card-fav-btn" + (wp.isFavorite ? " is-fav" : "");
+      favBtn.title = wp.isFavorite ? "Remove from Favorites" : "Add to Favorites";
+      favBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2L9.75 5.75L13.7 6.32L10.85 9.1L11.52 13.02L8 11.17L4.48 13.02L5.15 9.1L2.3 6.32L6.25 5.75L8 2.2Z" stroke-linejoin="round"/></svg>';
+      favBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        post({ cmd: "toggleFavorite", path: wp.path });
+      });
+      top.appendChild(favBtn);
+
       card.appendChild(top);
 
       const footer = document.createElement("div");
@@ -262,6 +324,17 @@
         applySelectedWallpaper(true);
       });
 
+      card.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        state.selectedKey = wp.key;
+        state.ctxTargetKey = wp.key;
+        resetDraftFromSelected();
+        renderGrid();
+        renderInspector();
+        openContextMenu(e.clientX, e.clientY, wp);
+      });
+
       card.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           state.selectedKey = wp.key;
@@ -272,6 +345,25 @@
       frag.appendChild(card);
     }
     grid.appendChild(frag);
+  }
+
+  function openContextMenu(x, y, wp) {
+    const menu = document.getElementById("ctx-menu");
+    document.getElementById("ctx-fav-label").textContent = wp.isFavorite
+      ? "Remove from Favorites"
+      : "Add to Favorites";
+    menu.hidden = false;
+    const mw = menu.offsetWidth || 200;
+    const mh = menu.offsetHeight || 168;
+    const left = Math.min(x, window.innerWidth - mw - 8);
+    const top = Math.min(y, window.innerHeight - mh - 8);
+    menu.style.left = `${Math.max(6, left)}px`;
+    menu.style.top = `${Math.max(6, top)}px`;
+  }
+
+  function closeContextMenu() {
+    document.getElementById("ctx-menu").hidden = true;
+    state.ctxTargetKey = null;
   }
 
   function renderInspector() {
@@ -301,6 +393,7 @@
     }
 
     document.getElementById("insp-type").textContent = wp.wallpaperType;
+    document.getElementById("btn-insp-fav").classList.toggle("is-fav", Boolean(wp.isFavorite));
     document.getElementById("insp-title").textContent = wp.title;
     document.getElementById("insp-source").textContent = wp.source;
     document.getElementById("insp-id").textContent = wp.id;
@@ -312,19 +405,19 @@
     monSel.innerHTML = "";
     const allOpt = document.createElement("option");
     allOpt.value = "default";
-    allOpt.textContent = "All Monitors (Default)";
+    allOpt.textContent = "All Displays (Default)";
     monSel.appendChild(allOpt);
     for (const m of state.monitors) {
       const opt = document.createElement("option");
       opt.value = m.deviceName;
-      opt.textContent = `${m.label}${m.isPrimary ? " ★" : ""} (${m.width}×${m.height})`;
+      opt.textContent = `${m.label}${m.isPrimary ? " (Primary)" : ""} · ${m.width}×${m.height}`;
       monSel.appendChild(opt);
     }
     monSel.value = [...monSel.options].some((o) => o.value === prevMon) ? prevMon : "default";
 
     const activeNorm = normPath(state.status.activePath);
     const isRunningThis = activeNorm && activeNorm === wp.normKey && state.status.state !== "stopped";
-    document.getElementById("btn-apply").textContent = isRunningThis ? "Re-Apply Wallpaper" : "Apply Wallpaper";
+    document.getElementById("btn-apply").textContent = isRunningThis ? "Re-apply Wallpaper" : "Apply Wallpaper";
     document.getElementById("btn-stop").disabled = state.status.state === "stopped";
 
     renderPropertiesEditor(wp);
@@ -337,12 +430,12 @@
     list.innerHTML = "";
 
     const editableProps = wp.properties.filter((p) => p.propType !== "text");
-    countEl.textContent = editableProps.length > 0 ? `${editableProps.length}` : "";
+    countEl.textContent = editableProps.length > 0 ? `${editableProps.length} items` : "";
 
     if (wp.properties.length === 0) {
       const msg = document.createElement("div");
       msg.className = "prop-empty";
-      msg.textContent = "This wallpaper does not expose configurable properties.";
+      msg.textContent = "No user-configurable properties for this wallpaper.";
       list.appendChild(msg);
       footer.hidden = true;
       return;
@@ -374,7 +467,7 @@
 
       if (prop.propType === "bool") {
         const sw = document.createElement("label");
-        sw.className = "switch";
+        sw.className = "win-toggle";
         const inp = document.createElement("input");
         inp.type = "checkbox";
         inp.checked = Boolean(currentVal);
@@ -382,7 +475,7 @@
           state.draftProps[prop.key] = inp.checked;
         });
         const sl = document.createElement("span");
-        sl.className = "slider";
+        sl.className = "win-toggle-track";
         sw.appendChild(inp);
         sw.appendChild(sl);
         row.appendChild(sw);
@@ -392,11 +485,13 @@
         wrap.className = "prop-slider-wrap";
         const inp = document.createElement("input");
         inp.type = "range";
+        inp.className = "win-slider";
         inp.min = prop.min != null ? String(prop.min) : "0";
         inp.max = prop.max != null ? String(prop.max) : "100";
         inp.step = prop.step != null ? String(prop.step) : "1";
         const num = Number(currentVal != null ? currentVal : (prop.min || 0));
         inp.value = String(Number.isNaN(num) ? 0 : num);
+        updateSliderFill(inp);
 
         const readout = document.createElement("span");
         readout.className = "mono-val";
@@ -406,6 +501,7 @@
           const v = Number(inp.value);
           state.draftProps[prop.key] = v;
           readout.textContent = formatNum(v);
+          updateSliderFill(inp);
         });
         wrap.appendChild(inp);
         wrap.appendChild(readout);
@@ -430,7 +526,7 @@
       } else if (prop.propType === "combo") {
         row.classList.add("is-stacked");
         const sel = document.createElement("select");
-        sel.className = "compact-select";
+        sel.className = "win-select";
         for (const opt of prop.options) {
           const el = document.createElement("option");
           el.value = JSON.stringify(opt.value);
@@ -452,7 +548,7 @@
         row.classList.add("is-stacked");
         const inp = document.createElement("input");
         inp.type = "text";
-        inp.className = "text-input";
+        inp.className = "win-input";
         inp.value = currentVal != null ? String(currentVal) : "";
         inp.addEventListener("input", () => {
           state.draftProps[prop.key] = inp.value;
@@ -500,8 +596,8 @@
       rect.className = "monitor-rect" + (m.isPrimary ? " is-primary" : "");
       rect.style.left = `${Math.round(offsetX + (m.x - minX) * scale)}px`;
       rect.style.top = `${Math.round(offsetY + (m.y - minY) * scale)}px`;
-      rect.style.width = `${Math.max(96, Math.round(m.width * scale))}px`;
-      rect.style.height = `${Math.max(64, Math.round(m.height * scale))}px`;
+      rect.style.width = `${Math.max(100, Math.round(m.width * scale))}px`;
+      rect.style.height = `${Math.max(66, Math.round(m.height * scale))}px`;
 
       if (wp && wp.previewUrl) {
         const img = document.createElement("img");
@@ -512,7 +608,7 @@
 
       const info = document.createElement("div");
       info.className = "monitor-rect-info";
-      info.innerHTML = `<div class="monitor-rect-label">${m.label}${m.isPrimary ? " (Primary)" : ""}</div>
+      info.innerHTML = `<div class="monitor-rect-label">${m.label}${m.isPrimary ? " · Primary" : ""}</div>
         <div class="monitor-rect-res">${m.width}×${m.height} · ${m.dpiPercent}%</div>`;
       rect.appendChild(info);
 
@@ -532,7 +628,7 @@
         </div>
         <div class="display-kv"><span>Resolution</span><code>${m.width} × ${m.height}</code></div>
         <div class="display-kv"><span>Origin</span><code>(${m.x}, ${m.y})</code></div>
-        <div class="display-kv"><span>DPI Scaling</span><code>${m.dpiPercent}%</code></div>
+        <div class="display-kv"><span>DPI Scale</span><code>${m.dpiPercent}%</code></div>
         <div class="display-kv"><span>Wallpaper</span><code>${wp ? wp.title : (m.assignedPath || "None")}</code></div>
       `;
       list.appendChild(card);
@@ -548,15 +644,18 @@
     document.getElementById("set-pause-fs").checked = Boolean(state.settings.pauseOnFullscreen);
     document.getElementById("set-pause-max").checked = Boolean(state.settings.pauseOnMaximized);
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
-    document.getElementById("set-volume").value = String(state.settings.masterVolume);
+    const volInp = document.getElementById("set-volume");
+    volInp.value = String(state.settings.masterVolume);
+    updateSliderFill(volInp);
     document.getElementById("set-volume-val").textContent = `${state.settings.masterVolume}%`;
     document.getElementById("set-muted").checked = Boolean(state.settings.muted);
+    document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
     document.getElementById("set-we-assets").value = state.settings.weAssetsOverride || "";
     renderExtraDirs();
   }
 
   function syncFpsPresetButtons(fps) {
-    document.querySelectorAll("#fps-presets .seg-btn").forEach((b) => {
+    document.querySelectorAll("#fps-presets .win-seg").forEach((b) => {
       b.classList.toggle("is-active", Number(b.dataset.fps) === Number(fps));
     });
   }
@@ -567,7 +666,7 @@
     if (state.extraDirsDraft.length === 0) {
       const li = document.createElement("li");
       li.className = "prop-empty";
-      li.textContent = "No extra library directories added.";
+      li.textContent = "No extra library folders added.";
       ul.appendChild(li);
       return;
     }
@@ -592,21 +691,29 @@
 
   function renderStatusbar() {
     const el = document.getElementById("footer-summary");
-    const pidPart = state.status.pid ? ` · Worker PID ${state.status.pid}` : "";
-    el.textContent = `${state.library.length} wallpapers · ${state.scannedRoots.length} library root(s) · ${state.monitors.length} display(s)${pidPart}`;
+    const ram = state.status.memoryMb != null ? ` · Worker ${state.status.memoryMb.toFixed(1)} MB` : "";
+    const pid = state.status.pid ? ` (PID ${state.status.pid})` : "";
+    el.textContent = `${state.library.length} wallpapers · ${state.monitors.length} display(s)${ram}${pid}`;
   }
 
   function switchView(viewName) {
     state.view = viewName;
-    document.querySelectorAll(".nav-tab").forEach((t) => {
+    document.querySelectorAll(".rail-item[data-view]").forEach((t) => {
       const active = t.dataset.view === viewName;
       t.classList.toggle("is-active", active);
       t.setAttribute("aria-selected", active ? "true" : "false");
     });
-    document.querySelectorAll(".view").forEach((v) => {
-      v.classList.toggle("is-active", v.id === `view-${viewName}`);
-    });
-    if (viewName === "displays") {
+
+    const isLib = viewName === "installed" || viewName === "favorites";
+    document.getElementById("view-library").classList.toggle("is-active", isLib);
+    document.getElementById("view-displays").classList.toggle("is-active", viewName === "displays");
+    document.getElementById("view-settings").classList.toggle("is-active", viewName === "settings");
+
+    if (isLib) {
+      document.getElementById("library-heading").textContent =
+        viewName === "favorites" ? "Favorites" : "Installed";
+      renderGrid();
+    } else if (viewName === "displays") {
       requestAnimationFrame(renderDisplays);
     }
   }
@@ -625,8 +732,64 @@
   }
 
   function wireEvents() {
-    document.querySelectorAll(".nav-tab").forEach((tab) => {
+    // Prevent generic web browser context menu on app chrome.
+    window.addEventListener("contextmenu", (e) => {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+      if (tag !== "input" && tag !== "textarea") {
+        e.preventDefault();
+      }
+      if (!e.target.closest(".wp-card")) {
+        closeContextMenu();
+      }
+    });
+
+    window.addEventListener("click", (e) => {
+      if (!e.target.closest("#ctx-menu")) {
+        closeContextMenu();
+      }
+    });
+
+    document.getElementById("ctx-menu").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-action]");
+      if (!btn) return;
+      const wp = state.library.find((w) => w.key === state.ctxTargetKey) || selectedWallpaper();
+      const action = btn.dataset.action;
+      closeContextMenu();
+      if (!wp) return;
+
+      if (action === "apply") {
+        state.selectedKey = wp.key;
+        applySelectedWallpaper(true);
+      } else if (action === "favorite") {
+        post({ cmd: "toggleFavorite", path: wp.path });
+      } else if (action === "openFolder") {
+        post({ cmd: "openFolder", path: wp.path });
+      } else if (action === "copyId") {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(wp.id).then(() => showToast("info", `Copied ID: ${wp.id}`));
+        }
+      } else if (action === "resetProps") {
+        state.draftProps = {};
+        post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
+      }
+    });
+
+    document.getElementById("btn-rail-toggle").addEventListener("click", () => {
+      document.getElementById("nav-rail").classList.toggle("is-collapsed");
+    });
+
+    document.querySelectorAll(".rail-item[data-view]").forEach((tab) => {
       tab.addEventListener("click", () => switchView(tab.dataset.view));
+    });
+
+    document.querySelectorAll("#density-group .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.density = btn.dataset.density;
+        document.querySelectorAll("#density-group .win-seg").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+        renderGrid();
+      });
     });
 
     const searchInp = document.getElementById("search-input");
@@ -643,10 +806,10 @@
       renderGrid();
     });
 
-    document.querySelectorAll("#type-filters .seg-btn").forEach((btn) => {
+    document.querySelectorAll("#type-filters .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.filterType = btn.dataset.type;
-        document.querySelectorAll("#type-filters .seg-btn").forEach((b) => {
+        document.querySelectorAll("#type-filters .win-seg").forEach((b) => {
           b.classList.toggle("is-active", b === btn);
         });
         renderGrid();
@@ -665,16 +828,16 @@
       renderGrid();
     });
 
-    document.getElementById("btn-refresh").addEventListener("click", () => {
-      post({ cmd: "refreshLibrary" });
-    });
-    document.getElementById("btn-refresh-displays").addEventListener("click", () => {
-      post({ cmd: "refreshLibrary" });
-    });
-
+    document.getElementById("btn-refresh").addEventListener("click", () => post({ cmd: "refreshLibrary" }));
+    document.getElementById("btn-refresh-displays").addEventListener("click", () => post({ cmd: "refreshLibrary" }));
     document.getElementById("btn-pause").addEventListener("click", () => post({ cmd: "togglePause" }));
     document.getElementById("btn-mute").addEventListener("click", () => post({ cmd: "toggleMute" }));
     document.getElementById("btn-reload").addEventListener("click", () => post({ cmd: "reloadWallpaper" }));
+
+    document.getElementById("btn-insp-fav").addEventListener("click", () => {
+      const wp = selectedWallpaper();
+      if (wp) post({ cmd: "toggleFavorite", path: wp.path });
+    });
 
     document.getElementById("btn-apply").addEventListener("click", () => applySelectedWallpaper(true));
     document.getElementById("btn-stop").addEventListener("click", () => post({ cmd: "stopWallpaper" }));
@@ -698,15 +861,11 @@
       const wp = selectedWallpaper();
       if (!wp) return;
       state.draftProps = {};
-      post({
-        cmd: "resetWallpaperProperties",
-        path: wp.path,
-        apply_now: true,
-      });
+      post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
     });
 
-    // Settings view controls
-    document.querySelectorAll("#fps-presets .seg-btn").forEach((btn) => {
+    // Settings controls
+    document.querySelectorAll("#fps-presets .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         const fps = Number(btn.dataset.fps);
         document.getElementById("set-fps").value = String(fps);
@@ -716,27 +875,25 @@
     document.getElementById("set-fps").addEventListener("input", (e) => {
       syncFpsPresetButtons(Number(e.target.value));
     });
-    document.getElementById("set-volume").addEventListener("input", (e) => {
-      document.getElementById("set-volume-val").textContent = `${e.target.value}%`;
+    const volInp = document.getElementById("set-volume");
+    volInp.addEventListener("input", () => {
+      document.getElementById("set-volume-val").textContent = `${volInp.value}%`;
+      updateSliderFill(volInp);
     });
 
-    document.getElementById("btn-add-dir").addEventListener("click", () => {
-      const inp = document.getElementById("new-dir-input");
-      const val = inp.value.trim();
-      if (val && !state.extraDirsDraft.includes(val)) {
-        state.extraDirsDraft.push(val);
-        inp.value = "";
-        renderExtraDirs();
-      }
+    document.getElementById("btn-browse-assets").addEventListener("click", () => {
+      post({ cmd: "browseFolder", target: "weAssets" });
     });
-
+    document.getElementById("btn-browse-dir").addEventListener("click", () => {
+      post({ cmd: "browseFolder", target: "extraDir" });
+    });
     document.getElementById("btn-open-config-dir").addEventListener("click", () => {
       if (state.configPath) post({ cmd: "openFolder", path: state.configPath });
     });
 
     document.getElementById("btn-save-settings").addEventListener("click", () => {
       const fps = Math.max(1, Math.min(240, Number(document.getElementById("set-fps").value) || 30));
-      const vol = Math.max(0, Math.min(100, Number(document.getElementById("set-volume").value) || 0));
+      const vol = Math.max(0, Math.min(100, Number(volInp.value) || 0));
       const weAssets = document.getElementById("set-we-assets").value.trim();
       post({
         cmd: "saveSettings",
@@ -747,26 +904,32 @@
         pause_on_maximized: document.getElementById("set-pause-max").checked,
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
+        close_to_tray: document.getElementById("set-close-tray").checked,
         we_assets_override: weAssets.length > 0 ? weAssets : null,
         extra_library_dirs: state.extraDirsDraft,
       });
     });
 
-    // Global keyboard ergonomics
+    // Global keyboard shortcuts
     window.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       const typing = tag === "input" || tag === "textarea" || tag === "select";
 
-      if (e.key === "/" && !typing) {
+      if (e.key === "Escape") {
+        closeContextMenu();
+        if (document.activeElement === searchInp) {
+          state.search = "";
+          searchInp.value = "";
+          searchClear.hidden = true;
+          searchInp.blur();
+          renderGrid();
+        }
+      } else if (e.key === "/" && !typing) {
         e.preventDefault();
-        switchView("installed");
+        if (state.view !== "installed" && state.view !== "favorites") {
+          switchView("installed");
+        }
         searchInp.focus();
-      } else if (e.key === "Escape" && document.activeElement === searchInp) {
-        state.search = "";
-        searchInp.value = "";
-        searchClear.hidden = true;
-        searchInp.blur();
-        renderGrid();
       } else if (e.key === " " && !typing && state.status.activePath) {
         e.preventDefault();
         post({ cmd: "togglePause" });
@@ -774,6 +937,7 @@
     });
 
     window.addEventListener("resize", () => {
+      closeContextMenu();
       if (state.view === "displays") renderDisplays();
     });
   }

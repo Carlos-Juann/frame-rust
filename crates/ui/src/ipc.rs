@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::supervisor::SupervisorStatus;
+use crate::window::WindowsAccentPalette;
 
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
 #[derive(Debug, Clone, Deserialize)]
@@ -73,10 +74,22 @@ pub enum UiRequest {
         pause_on_battery_saver: bool,
         /// Prefer discrete/high-performance GPU.
         high_perf_gpu: bool,
+        /// Close window to system tray instead of exiting (`default: true`).
+        close_to_tray: Option<bool>,
         /// Optional manual WE `assets/` path override.
         we_assets_override: Option<String>,
         /// Extra custom library directories.
         extra_library_dirs: Vec<String>,
+    },
+    /// Toggle a wallpaper's favorite flag (`★`).
+    ToggleFavorite {
+        /// Wallpaper folder path.
+        path: String,
+    },
+    /// Open native Windows Folder Picker dialog (`IFileOpenDialog`) for Settings paths.
+    BrowseFolder {
+        /// `"weAssets"` or `"extraDir"`.
+        target: String,
     },
     /// Open a folder in Windows Explorer (`explorer.exe`).
     OpenFolder {
@@ -99,6 +112,8 @@ pub struct UiStateSnapshot {
     pub settings: UiSettingsDto,
     /// Live wallpaper worker playback state.
     pub status: SupervisorStatus,
+    /// User's real Windows 10/11 system accent palette adapted for dark mode.
+    pub accent: WindowsAccentPalette,
     /// Path to `settings.json` on disk.
     pub config_path: String,
     /// Optional transient feedback banner message.
@@ -163,6 +178,8 @@ pub struct UiWallpaperItem {
     pub audio_reactive: bool,
     /// Whether this wallpaper supports media/SMTC integration.
     pub media_integration: bool,
+    /// Whether this wallpaper is pinned to Favorites.
+    pub is_favorite: bool,
     /// Content rating or description text if present.
     pub description: Option<String>,
     /// Ordered `project.json` user property definitions.
@@ -223,6 +240,8 @@ pub struct UiSettingsDto {
     pub pause_on_battery_saver: bool,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
+    /// Minimize UI window to system tray on close (`X`).
+    pub close_to_tray: bool,
     /// Optional WE `assets/` path override.
     pub we_assets_override: Option<String>,
     /// Custom library folder paths.
@@ -239,6 +258,7 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_maximized: s.pause_on_maximized,
             pause_on_battery_saver: s.pause_on_battery_saver,
             high_perf_gpu: s.high_perf_gpu,
+            close_to_tray: s.close_to_tray,
             we_assets_override: s
                 .we_assets_override
                 .as_ref()
@@ -307,6 +327,7 @@ fn wallpaper_entry_to_ui(
         preview_url,
         audio_reactive: entry.project.general.supportsaudioprocessing,
         media_integration: entry.project.general.supportsmultimedia,
+        is_favorite: settings.is_favorite(&entry.dir),
         description,
         properties,
         overrides,

@@ -44,6 +44,11 @@ pub struct AppSettings {
     pub pause_on_battery_saver: bool,
     /// Prefer high-performance discrete GPU instead of `LowPower` iGPU (default `false`).
     pub high_perf_gpu: bool,
+    /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
+    pub close_to_tray: bool,
+    /// Favorite wallpaper normalized keys (`normalize_wallpaper_key`).
+    #[serde(default)]
+    pub favorites: Vec<String>,
     /// Optional manual override for Wallpaper Engine's `assets/` directory.
     pub we_assets_override: Option<PathBuf>,
     /// Additional user wallpaper folders scanned alongside Steam Workshop.
@@ -68,6 +73,8 @@ impl Default for AppSettings {
             pause_on_maximized: true,
             pause_on_battery_saver: true,
             high_perf_gpu: false,
+            close_to_tray: true,
+            favorites: Vec::new(),
             we_assets_override: None,
             extra_library_dirs: Vec::new(),
             monitors: BTreeMap::new(),
@@ -199,6 +206,25 @@ impl AppSettings {
                 assignment.property_overrides = overrides.clone();
             }
         }
+    }
+
+    /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
+    pub fn toggle_favorite(&mut self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        if let Some(pos) = self.favorites.iter().position(|k| k == &key) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            self.favorites.push(key);
+            true
+        }
+    }
+
+    /// Returns `true` if `wallpaper_path` is marked as a favorite.
+    #[must_use]
+    pub fn is_favorite(&self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.favorites.iter().any(|k| k == &key)
     }
 
     fn sanitize(&mut self) {
