@@ -154,7 +154,6 @@ pub struct TextQuadRenderer {
     bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
     last_text: RefCell<Option<String>>,
-    pixel_scratch: RefCell<Vec<u8>>,
 }
 
 impl TextQuadRenderer {
@@ -445,7 +444,6 @@ impl TextQuadRenderer {
                 cache: None,
             });
 
-        let scratch_len = (tex_width as usize) * (tex_height as usize) * 4;
         let renderer = Self {
             font,
             config,
@@ -457,7 +455,6 @@ impl TextQuadRenderer {
             bind_group,
             pipeline,
             last_text: RefCell::new(None),
-            pixel_scratch: RefCell::new(vec![0u8; scratch_len]),
         };
 
         // Rasterize initial text once at load time.
@@ -481,7 +478,8 @@ impl TextQuadRenderer {
             return !is_empty;
         }
 
-        let mut buf = self.pixel_scratch.borrow_mut();
+        // Allocate transiently only when the string changes (zero permanent RAM when idle).
+        let mut buf = vec![0u8; (self.tex_width as usize) * (self.tex_height as usize) * 4];
         rasterize_text_rgba(
             &self.font,
             &self.config,
@@ -514,11 +512,10 @@ impl TextQuadRenderer {
         !is_empty
     }
 
-    /// Updates uniforms (`mvp`, `tint * brightness`, `alpha`) and records one draw call into `pass`.
-    pub fn draw<'a>(
-        &'a self,
+    /// Uploads text uniforms (`mvp`, `tint * brightness`, `alpha`) into the GPU UBO.
+    pub fn upload_uniforms(
+        &self,
         gpu: &GpuContext,
-        pass: &mut wgpu::RenderPass<'a>,
         mvp: [f32; 16],
         color_rgb: [f32; 3],
         brightness: f32,
@@ -535,10 +532,28 @@ impl TextQuadRenderer {
         };
         gpu.queue()
             .write_buffer(&self.uniform_buffer, 0, uniforms.as_bytes());
+    }
+
+    /// Records the text quad draw call into an active render pass (after [`Self::upload_uniforms`]).
+    pub fn record_draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..6, 0..1);
+    }
+
+    /// Updates uniforms (`mvp`, `tint * brightness`, `alpha`) and records one draw call into `pass`.
+    pub fn draw<'a>(
+        &'a self,
+        gpu: &GpuContext,
+        pass: &mut wgpu::RenderPass<'a>,
+        mvp: [f32; 16],
+        color_rgb: [f32; 3],
+        brightness: f32,
+        alpha: f32,
+    ) {
+        self.upload_uniforms(gpu, mvp, color_rgb, brightness, alpha);
+        self.record_draw(pass);
     }
 }
 

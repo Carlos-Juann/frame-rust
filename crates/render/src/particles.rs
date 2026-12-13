@@ -650,18 +650,20 @@ impl ParticleLayer {
                     } else {
                         (0.0, 1.0)
                     };
-                    // Effective screen-space speed accounts for `instanceoverride.speed`, and trail
-                    // length multiplies `half_size * clamp(eff_speed * length, 1.0, max_length)`.
-                    let eff_speed = raw_speed * self.speed_mult.max(0.05);
-                    let up_scale = (eff_speed * length).clamp(1.0, max_length.max(1.0));
-                    (dx, dy, half_size, half_size * up_scale * self.tex_aspect)
+                    // WE `spritetrail` scales streak length by raw particle speed (`length(velocity) * length`),
+                    // with slightly fuller ribbon width (`0.65 * size`) so perspective raindrops stay crisp.
+                    let trail_w = p.size * 0.65;
+                    let up_scale = (raw_speed * length).clamp(1.0, max_length.max(1.0));
+                    (dx, dy, trail_w, trail_w * up_scale * self.tex_aspect)
                 }
             };
 
             let (px, py, pz) = if self.perspective {
                 // Perspective projection matching WE's 50-degree vertical FOV (`camera_z = ortho_h / (2 * tan(25°))`).
-                let z_clamped = p.pos[2].clamp(-self.camera_z * 0.75, self.camera_z * 0.45);
-                let persp = (self.camera_z / (self.camera_z - z_clamped)).clamp(0.45, 1.65);
+                // Allow close-up foreground drops (`z` up to `~0.68 * camera_z`) to scale up to `~3.1x`
+                // in both size and apparent fall speed, matching WE `rainperspective`.
+                let z_clamped = p.pos[2].clamp(-self.camera_z * 0.75, self.camera_z * 0.68);
+                let persp = (self.camera_z / (self.camera_z - z_clamped)).clamp(0.45, 3.1);
                 width *= persp;
                 height *= persp;
                 (p.pos[0] * persp, p.pos[1] * persp, 0.0)

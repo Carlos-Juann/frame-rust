@@ -30,6 +30,21 @@ pub use pause::{
 };
 pub use window::{EmbeddedWindowInspection, Synthetic24h2Host, WallpaperWindow};
 
+/// Hints Windows to trim unused load-time heap pages from this process's working set
+/// (via `SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0)`).
+///
+/// Safe to call once after heavy one-time scene loading (`.pkg` parsing, image decoding,
+/// shader compilation) has dropped its temporary buffers.
+pub fn trim_process_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for the calling process,
+    // and passing `usize::MAX` for both min and max sizes is the documented Win32 signal
+    // asking the OS memory manager to trim unused load-time pages from the working set.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]
 pub const fn crate_name() -> &'static str {

@@ -5,6 +5,7 @@
 //! `animationlayers`, packing `mat4x3` skinning matrices in GLSL `std140` layout (`64` bytes/bone)
 //! for `uniform mat4x3 g_Bones[BONECOUNT]`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use frame_pkg::{MdlAnimation, MdlAnimationMode, MdlBoneKeyframe, MdlFile};
@@ -92,6 +93,15 @@ struct PuppetAnimLayer {
     blend: BlendCurve,
 }
 
+#[derive(Debug, Clone)]
+struct PuppetScratch {
+    cur_trs: Vec<BoneTrs>,
+    local_mats: Vec<[f32; 16]>,
+    world_pose: Vec<[f32; 16]>,
+    visit_state: Vec<u8>,
+    out_bytes: Vec<u8>,
+}
+
 /// Runtime skeletal rig evaluator for a skinned `.mdl` puppet layer.
 #[derive(Debug, Clone)]
 pub struct PuppetRig {
@@ -100,6 +110,7 @@ pub struct PuppetRig {
     default_local_trs: Vec<BoneTrs>,
     animations: HashMap<u32, MdlAnimation>,
     layers: Vec<PuppetAnimLayer>,
+    scratch: RefCell<PuppetScratch>,
 }
 
 impl PuppetRig {
@@ -183,6 +194,13 @@ impl PuppetRig {
             default_local_trs,
             animations,
             layers,
+            scratch: RefCell::new(PuppetScratch {
+                cur_trs: vec![BoneTrs::default(); bone_count],
+                local_mats: vec![identity_mat4(); bone_count],
+                world_pose: vec![identity_mat4(); bone_count],
+                visit_state: vec![0u8; bone_count],
+                out_bytes: vec![0u8; bone_count * 64],
+            }),
         })
     }
 
@@ -206,15 +224,17 @@ impl PuppetRig {
     }
 
     /// Evaluates all bone skinning matrices at `time_sec`, applying optional per-layer
-    /// SceneScript blend overrides (`blend_overrides[layer_idx]`).
-    #[must_use]
-    pub fn evaluate_bones_std140_with_overrides(
+    /// SceneScript blend overrides (`blend_overrides[layer_idx]`) into a reusable internal
+    /// buffer and passing the slice to `f` (zero per-frame heap allocations).
+    pub fn evaluate_bones_std140_into<F: FnOnce(&[u8])>(
         &self,
         time_sec: f32,
         blend_overrides: &[Option<f32>],
-    ) -> Vec<u8> {
+        f: F,
+    ) {
         let bone_count = self.parents.len();
-        let mut cur_trs = self.default_local_trs.clone();
+        let mut sc = self.scratch.borrow_mut();
+        sc.cur_trs.copy_from_slice(&self.default_local_trs);
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let Some(clip) = self.animations.get(&layer.animation_id) else {
@@ -247,7 +267,7 @@ impl PuppetRig {
                     continue;
                 };
                 let base = self.default_local_trs[bi];
-                let dst = &mut cur_trs[bi];
+                let dst = &mut sc.cur_trs[bi];
                 if layer.additive {
                     for k in 0..3 {
                         dst.pos[k] += (kf.position[k] - base.pos[k]) * weight;
@@ -264,33 +284,52 @@ impl PuppetRig {
             }
         }
 
-        let local_mats: Vec<[f32; 16]> = cur_trs.iter().map(compose_mat4_trs).collect();
-        let world_pose = compute_world_matrices(&self.parents, &local_mats);
+        for i in 0..bone_count {
+            sc.local_mats[i] = compose_mat4_trs(&sc.cur_trs[i]);
+        }
+        let PuppetScratch {
+            local_mats,
+            world_pose,
+            visit_state,
+            out_bytes,
+            ..
+        } = &mut *sc;
+        compute_world_matrices_into(&self.parents, local_mats, world_pose, visit_state);
 
         // Pack each bone's `skin = world_pose[i] * inv_bind_world[i]` into 64-byte std140 `mat4x3`.
-        let mut bytes = vec![0u8; bone_count * 64];
         for i in 0..bone_count {
             let skin = mul_mat4(&world_pose[i], &self.inv_bind_world[i]);
             let base = i * 64;
-            // Column 0 (vec3 + 4-byte pad)
-            write_vec3_pad(&mut bytes[base..base + 16], [skin[0], skin[1], skin[2]]);
-            // Column 1 (vec3 + 4-byte pad)
+            write_vec3_pad(&mut out_bytes[base..base + 16], [skin[0], skin[1], skin[2]]);
             write_vec3_pad(
-                &mut bytes[base + 16..base + 32],
+                &mut out_bytes[base + 16..base + 32],
                 [skin[4], skin[5], skin[6]],
             );
-            // Column 2 (vec3 + 4-byte pad)
             write_vec3_pad(
-                &mut bytes[base + 32..base + 48],
+                &mut out_bytes[base + 32..base + 48],
                 [skin[8], skin[9], skin[10]],
             );
-            // Column 3 / translation (vec3 + 4-byte pad)
             write_vec3_pad(
-                &mut bytes[base + 48..base + 64],
+                &mut out_bytes[base + 48..base + 64],
                 [skin[12], skin[13], skin[14]],
             );
         }
-        bytes
+        f(out_bytes);
+    }
+
+    /// Evaluates all bone skinning matrices at `time_sec`, applying optional per-layer
+    /// SceneScript blend overrides (`blend_overrides[layer_idx]`).
+    #[must_use]
+    pub fn evaluate_bones_std140_with_overrides(
+        &self,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.evaluate_bones_std140_into(time_sec, blend_overrides, |bytes| {
+            out.extend_from_slice(bytes);
+        });
+        out
     }
 }
 
@@ -528,7 +567,19 @@ pub fn decompose_mat4_trs(m: &[f32; 16]) -> BoneTrs {
 fn compute_world_matrices(parents: &[i32], locals: &[[f32; 16]]) -> Vec<[f32; 16]> {
     let n = locals.len();
     let mut world = vec![identity_mat4(); n];
-    let mut state = vec![0u8; n]; // 0=unvisited, 1=visiting, 2=done
+    let mut state = vec![0u8; n];
+    compute_world_matrices_into(parents, locals, &mut world, &mut state);
+    world
+}
+
+fn compute_world_matrices_into(
+    parents: &[i32],
+    locals: &[[f32; 16]],
+    world: &mut [[f32; 16]],
+    state: &mut [u8],
+) {
+    let n = locals.len();
+    state.fill(0);
 
     fn resolve(
         idx: usize,
@@ -558,9 +609,8 @@ fn compute_world_matrices(parents: &[i32], locals: &[[f32; 16]]) -> Vec<[f32; 16
     }
 
     for i in 0..n {
-        let _ = resolve(i, parents, locals, &mut world, &mut state);
+        let _ = resolve(i, parents, locals, world, state);
     }
-    world
 }
 
 const fn identity_mat4() -> [f32; 16] {

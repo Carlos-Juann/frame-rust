@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use frame_audio::WasapiLoopbackCapture;
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
-    enable_per_monitor_dpi_awareness,
+    enable_per_monitor_dpi_awareness, trim_process_working_set,
 };
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
@@ -207,24 +207,27 @@ impl SceneRenderBundle {
         let target_format = first_ms.format();
         surfaces.insert(first_dev.clone(), first_ms);
 
+        let mut max_w = first_win.monitor().bounds.width().max(1);
+        let mut max_h = first_win.monitor().bounds.height().max(1);
         for win in host.windows().iter().skip(1) {
             let dev = win.monitor().device_name.clone();
+            let mw = win.monitor().bounds.width().max(1);
+            let mh = win.monitor().bounds.height().max(1);
+            max_w = max_w.max(mw);
+            max_h = max_h.max(mh);
             // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
             let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
                 .map_err(|e| e.to_string())?;
-            let ms = SceneMonitorSurface::new(
-                &gpu,
-                surf,
-                win.monitor().bounds.width(),
-                win.monitor().bounds.height(),
-            )
-            .map_err(|e| e.to_string())?;
+            let ms = SceneMonitorSurface::new(&gpu, surf, mw, mh).map_err(|e| e.to_string())?;
             surfaces.insert(dev, ms);
         }
 
         let assets = SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
         let renderer =
-            SceneRenderer::load(&gpu, &assets, target_format).map_err(|e| e.to_string())?;
+            SceneRenderer::load_for_viewport(&gpu, &assets, target_format, Some((max_w, max_h)))
+                .map_err(|e| e.to_string())?;
+        drop(assets);
+        trim_process_working_set();
 
         Ok(Self {
             surfaces,
@@ -358,6 +361,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut last_pause_check = Instant::now();
     let mut rendered_frames = 0u64;
     let mut paused_ticks = 0u64;
+    let mut next_frame = Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) {
         if let Some(limit) = max_seconds
@@ -367,6 +371,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
 
         let frame_start = Instant::now();
+        next_frame = (next_frame + frame_interval).max(frame_start);
         let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
         if check_pause {
             last_pause_check = frame_start;
@@ -420,9 +425,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             rendered_frames += 1;
         }
 
-        let spent = frame_start.elapsed();
-        if let Some(remaining) = frame_interval.checked_sub(spent) {
-            let wait_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+        if let Some(remaining) = next_frame.checked_duration_since(Instant::now()) {
+            // Leave a tiny cushion for Windows' timer resolution so target FPS does not sag.
+            let wait_ms = remaining
+                .as_millis()
+                .saturating_sub(2)
+                .min(u128::from(u32::MAX)) as u32;
             if wait_ms > 0 {
                 host.wait_for_events(wait_ms);
             }

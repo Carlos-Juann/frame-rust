@@ -209,7 +209,9 @@ impl GpuContext {
             default_queue: wgpu::QueueDescriptor {
                 label: Some("frame-rust-queue"),
             },
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+            },
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         }))

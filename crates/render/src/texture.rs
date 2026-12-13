@@ -79,15 +79,21 @@ impl GpuTexture {
         }
     }
 
-    /// Uploads a parsed `.tex` file directly into GPU VRAM.
-    ///
-    /// - When `gpu.supports_bc_compression()` is true and the `.tex` holds raw DXT1/DXT3/DXT5
-    ///   blocks (`free_image_format < 0`), uploads BC1/BC2/BC3 blocks directly without CPU
-    ///   decompression (4×–8× lower VRAM and much faster scene startup).
-    /// - Uploads raw `Rgba8888`, `Rg88`, and `R8` directly.
-    /// - Decodes embedded PNG/JPEG/GIF/WebP payloads (or falls back when BC is unavailable)
-    ///   into tightly packed `Rgba8Unorm`.
+    /// Uploads a parsed `.tex` file directly into GPU VRAM without downscaling.
     pub fn from_tex_file(gpu: &GpuContext, tex: &TexFile, label: &str) -> Result<Self> {
+        Self::from_tex_file_capped(gpu, tex, label, None)
+    }
+
+    /// Uploads a parsed `.tex` file into GPU VRAM, optionally downscaling oversized
+    /// uncompressed non-spritesheet textures to `max_uncompressed_dim` (e.g., monitor
+    /// width/height) to slash VRAM and DX12 staging memory on 4K backgrounds displayed
+    /// on 1080p monitors. Hardware-compressed BC1/BC2/BC3 textures are uploaded zero-copy.
+    pub fn from_tex_file_capped(
+        gpu: &GpuContext,
+        tex: &TexFile,
+        label: &str,
+        max_uncompressed_dim: Option<u32>,
+    ) -> Result<Self> {
         if tex.is_video_mp4 {
             return Err(RenderError::TextureUpload(format!(
                 "`{label}` is an embedded MP4 video texture (not yet supported as a static GPU texture)"
@@ -172,17 +178,40 @@ impl GpuTexture {
         let decoded = tex
             .decode_image_to_rgba(0)
             .map_err(|e| RenderError::TextureUpload(format!("decode `{label}`: {e}")))?;
-        let w = decoded.width.max(1);
-        let h = decoded.height.max(1);
+        let orig_w = decoded.width.max(1);
+        let orig_h = decoded.height.max(1);
+        if let Some(max_dim) = max_uncompressed_dim
+            && tex.spritesheet.is_none()
+            && orig_w.max(orig_h) > max_dim
+            && let Some(img) = image::RgbaImage::from_raw(orig_w, orig_h, decoded.pixels.clone())
+        {
+            let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
+            let new_w = ((orig_w as f32 * scale).round() as u32).max(1);
+            let new_h = ((orig_h as f32 * scale).round() as u32).max(1);
+            let resized =
+                image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
+            return Ok(upload_raw_2d(
+                gpu,
+                label,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (new_w, new_h),
+                (new_w, new_h),
+                resized.as_raw(),
+                new_w * 4,
+                new_h,
+                tex.header.flags_raw,
+                false,
+            ));
+        }
         Ok(upload_raw_2d(
             gpu,
             label,
             wgpu::TextureFormat::Rgba8Unorm,
-            (w, h),
-            (w, h),
+            (orig_w, orig_h),
+            (orig_w, orig_h),
             &decoded.pixels,
-            w * 4,
-            h,
+            orig_w * 4,
+            orig_h,
             tex.header.flags_raw,
             false,
         ))

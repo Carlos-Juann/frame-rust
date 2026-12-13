@@ -137,5 +137,25 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   4. **WGSL Uniform Scalar Arrays (`we_shader.rs`)**: Rewrite `std140` scalar/vec2 uniform arrays (`array<f32, N>` -> `array<vec4<f32>, N>` with `.x`/`.xy` indexed swizzles) in emitted WGSL to satisfy WGSL's 16-byte uniform array stride rule while preserving exact `std140` byte offsets (`16` bytes/element). Unlocked `Simple_Audio_Bars` on `3085606089` (`9/9` effects, `15/15` passes, `0` skipped).
 - **Alternatives Considered**: `boa_engine v0.22.0` (5.2× slower per-frame `update()` and heavier dependency graph); `cpal` (unnecessary cross-platform wrapper when we already target Windows WASAPI loopback directly via `windows v0.101.0`); `rustfft` (unneeded extra crate for a fixed 1024-pt power-of-two real FFT).
 
+## ADR-015: RAM & GPU Efficiency Architecture (Shared `RenderTargetPool`, Tight DX12 Suballocation, Pass Batching & Zero-Copy Direct Effect Input)
+- **Date**: 2026-12-13
+- **Status**: Accepted & Empirically Verified on AMD Radeon 780M iGPU (Outperforming Wallpaper Engine RAM)
+- **Decision**:
+  1. **Tight DX12 Allocator Blocks (`crates/render/src/context.rs`)**: Switch `wgpu::MemoryHints` to `Manual { suballocated_device_memory_block_size: 4 MiB..8 MiB }` (instead of `MemoryUsage`'s `8..64 MiB` device / `4..32 MiB` host blocks) to prevent multi-dozen-MB dead DX12 heap blocks on iGPUs.
+  2. **Shared `RenderTargetPool` & Monitor-Capped RTs/Textures (`scene_renderer.rs`, `texture.rs`)**:
+     - Reuse one `RenderTargetPool` (`(w, h) -> [ping_a, ping_b, fbo_0, ...]`) sequentially across all layers and effects instead of allocating per-layer RTs.
+     - Size `scene_rt`, pooled RTs, and oversized uncompressed non-spritesheet textures (`GpuTexture::from_tex_file_capped`) to the host's physical monitor resolution (`SceneRenderer::load_for_viewport`), and flush + `device.poll(Wait)` + `SetProcessWorkingSetSize(-1, -1)` once after dropping `SceneAssetSource`.
+     - Distinguish local `composelayer` widgets (e.g. `240×75` `Simple_Audio_Bars`) from fullscreen compose layers so local widgets allocate tiny RTs and skip rendering entirely when audio is silent (`skip_when_silent`).
+     - Drop `glsl_450`/`wgsl` shader source strings after `create_render_pipeline` (`CompactStageUniforms`), drop idle `TextQuadRenderer` pixel scratch buffers, and eliminate per-frame heap allocations in `pack_uniform_buffer_into` and `PuppetRig::evaluate_bones_std140_into`.
+  3. **GPU Pass Batching & Zero-Copy Direct Effect Input (`scene_renderer.rs`)**:
+     - Batch consecutive `SceneOutput` draws (direct layers, particles, text) into ONE `wgpu::RenderPass` (13 passes -> 1 pass on `1959836574`).
+     - Use `wgpu::LoadOp::DontCare` (guarded by `// SAFETY:`) on full-coverage `NdcQuad` `REPLACE` offscreen passes and `scene_blit`.
+     - Skip redundant `base_pass` copies on unpadded identity-tint layers and skip fullscreen `copy_texture_to_texture` on multi-effect compose layers by sampling `primary_tex` / `scene_rt` directly in pass 0.
+     - Use a drift-free deadline frame pacer in `run-scene` (eliminating 15.6 ms timer sag).
+- **Measured Before vs After (30 FPS, AMD Radeon 780M iGPU vs `wallpaper64.exe` `202.3 MB` WS / `308.6 MB` Private)**:
+  - `3085606089` (Stray Feline): WS `391.8 MB -> 38.9 MB`, Private `380.6 MB -> 217.7 MB` (`-162.9 MB`), `3D GPU = 13.82%`, `150/150` frames (`30.0 FPS`).
+  - `2447397404` (Lofi Cabin, 27 fx): WS `325.2 MB -> 36.4 MB`, Private `314.6 MB -> 233.9 MB` (`-80.7 MB`), load `462.6 ms -> 206.0 ms`, `150/150` frames (`30.0 FPS`).
+  - `1959836574` (11-Particle Forest): WS `233.3 MB -> 18.0 MB`, Private `224.3 MB -> 139.6 MB` (`-84.7 MB`), `3D GPU = 3.80%`, `150/150` frames (`30.0 FPS`).
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

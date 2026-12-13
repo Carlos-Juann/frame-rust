@@ -319,10 +319,44 @@ enum PassGeometry {
     NdcQuad,
 }
 
+/// Compact post-compilation uniform layout retained after dropping `glsl_450` / `wgsl` source strings.
+struct CompactStageUniforms {
+    uniforms: Vec<ReflectedUniform>,
+    buffer_size: u32,
+}
+
+/// Shared pool of off-screen `Rgba8Unorm` render targets reused sequentially across layers and effects.
+///
+/// Because scene layers execute strictly sequentially (layer `i` finishes writing to `SceneOutput`
+/// before layer `i + 1` starts), sharing `(ping_a, ping_b, fbos...)` across layers slashes RT VRAM/RAM
+/// by 5×–8× on multi-effect scenes with zero aliasing.
+#[derive(Default)]
+struct RenderTargetPool {
+    slots: HashMap<(u32, u32), Vec<Arc<GpuTexture>>>,
+}
+
+impl RenderTargetPool {
+    fn get_or_alloc(&mut self, gpu: &GpuContext, w: u32, h: u32, slot: usize) -> Arc<GpuTexture> {
+        let key = (w.max(1), h.max(1));
+        let entry = self.slots.entry(key).or_default();
+        while entry.len() <= slot {
+            let idx = entry.len();
+            entry.push(Arc::new(GpuTexture::render_target(
+                gpu,
+                key.0,
+                key.1,
+                OFFSCREEN_FORMAT,
+                &format!("rt-pool-{}x{}-{idx}", key.0, key.1),
+            )));
+        }
+        Arc::clone(&entry[slot])
+    }
+}
+
 struct CompiledPass {
     pipeline: wgpu::RenderPipeline,
-    vs_meta: TranslatedShader,
-    fs_meta: TranslatedShader,
+    vs_uniforms: CompactStageUniforms,
+    fs_uniforms: CompactStageUniforms,
     vs_ubo: Option<wgpu::Buffer>,
     fs_ubo: Option<wgpu::Buffer>,
     vs_bind_group: wgpu::BindGroup,
@@ -396,6 +430,9 @@ struct PreparedLayer {
     brightness: f32,
     alpha: f32,
     fullscreen: bool,
+    /// True for non-fullscreen audio visualizer compose layers (e.g. `Simple_Audio_Bars`) that can
+    /// be skipped cleanly when audio is silent.
+    skip_when_silent: bool,
     /// If `Some(rt)`, copy the current `scene_rt` into `rt` before executing this layer's passes.
     capture_scene_into: Option<Arc<GpuTexture>>,
     vertex_buffer: wgpu::Buffer,
@@ -438,13 +475,14 @@ pub struct SceneRenderer {
     audio_spectrum: RefCell<AudioSpectrumSnapshot>,
     script_engine: Option<RefCell<SceneScriptEngine>>,
     last_time_sec: Cell<Option<f32>>,
+    ubo_scratch: RefCell<Vec<u8>>,
     report: SceneLoadReport,
 }
 
 impl SceneRenderer {
     /// Convenience constructor for headless off-screen rendering (`Rgba8Unorm`).
     pub fn load_offscreen(gpu: &GpuContext, assets: &SceneAssetSource) -> Result<Self> {
-        Self::load(gpu, assets, wgpu::TextureFormat::Rgba8Unorm)
+        Self::load_for_viewport(gpu, assets, wgpu::TextureFormat::Rgba8Unorm, None)
     }
 
     /// Loads `scene.json`, models, materials, textures, effects, and WE shaders from `assets`
@@ -454,6 +492,20 @@ impl SceneRenderer {
         assets: &SceneAssetSource,
         target_format: wgpu::TextureFormat,
     ) -> Result<Self> {
+        Self::load_for_viewport(gpu, assets, target_format, None)
+    }
+
+    /// Loads a scene sized to `max_viewport` (e.g., the host's largest physical monitor resolution),
+    /// capping off-screen render targets and oversized uncompressed textures to avoid wasting VRAM/RAM
+    /// and fragment shader work beyond native display resolution.
+    pub fn load_for_viewport(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        target_format: wgpu::TextureFormat,
+        max_viewport: Option<(u32, u32)>,
+    ) -> Result<Self> {
+        let rt_max_dim = max_viewport.map_or(MAX_RT_DIM, |(w, h)| w.max(h).clamp(256, MAX_RT_DIM));
+        let max_uncompressed_tex_dim = max_viewport.map(|(w, h)| w.max(h).max(1920));
         let scene_text = assets
             .read_text("scene.json")
             .ok_or_else(|| RenderError::SceneAsset("scene.json not found".to_string()))?;
@@ -514,7 +566,7 @@ impl SceneRenderer {
         gpu.queue()
             .write_buffer(&ndc_quad_vb, 0, SceneVertex::slice_as_bytes(&ndc_verts));
 
-        // Determine if any visible layer requires capturing `_rt_FullFrameBuffer` (composition layer).
+        // Determine if any visible fullscreen composition layer requires capturing `_rt_FullFrameBuffer`.
         let needs_scene_rt = doc.objects.iter().any(|obj| {
             let visible = obj
                 .visible
@@ -530,12 +582,11 @@ impl SceneRenderer {
                     .and_then(|d| dynamic_to_bool(d, &user_props))
                     .unwrap_or(true)
             });
-            let is_compose = is_compose_object(obj);
-            is_compose && has_visible_effects
+            is_fullscreen_compose_object(obj, ortho_w, ortho_h) && has_visible_effects
         });
 
         let (scene_rt, scene_blit, scene_draw_format) = if needs_scene_rt {
-            let (rt_w, rt_h) = cap_rt_dimensions(ortho_w, ortho_h);
+            let (rt_w, rt_h) = cap_rt_dimensions_to(ortho_w, ortho_h, rt_max_dim);
             let rt = Arc::new(GpuTexture::render_target(
                 gpu,
                 rt_w,
@@ -548,6 +599,8 @@ impl SceneRenderer {
         } else {
             (None, None, target_format)
         };
+
+        let mut rt_pool = RenderTargetPool::default();
 
         // Index objects by ID so parent-child transform chains can be resolved cleanly.
         let obj_by_id: HashMap<u64, &SceneObject> = doc
@@ -769,6 +822,8 @@ impl SceneRenderer {
                     .first()
                     .and_then(|t| t.as_deref())
                     .is_some_and(|t| t.starts_with("_rt_") || t.starts_with("_alias_"));
+            let is_fullscreen_compose =
+                is_compose && is_fullscreen_compose_object(obj, ortho_w, ortho_h);
 
             // Collect visible effects on this layer.
             let visible_effects: Vec<&frame_scene::SceneEffect> = obj
@@ -802,6 +857,7 @@ impl SceneRenderer {
                         tex_ref,
                         &mut tex_cache,
                         &fallback_white,
+                        max_uncompressed_tex_dim,
                         &mut stats,
                     ));
                 } else {
@@ -813,7 +869,7 @@ impl SceneRenderer {
             }
 
             let primary_tex = &base_textures[0];
-            let quad_size = if is_compose {
+            let quad_size = if is_fullscreen_compose {
                 [ortho_w as f32, ortho_h as f32]
             } else {
                 resolve_layer_size(obj, model_def.as_ref(), primary_tex, ortho_w, ortho_h)
@@ -867,14 +923,16 @@ impl SceneRenderer {
             let has_puppet = loaded_puppet.is_some();
 
             // Attempt to build multi-pass effect graph if the layer has visible effects.
-            let (rt_w, rt_h) = if is_compose {
-                scene_rt
-                    .as_ref()
-                    .map_or_else(|| cap_rt_dimensions(ortho_w, ortho_h), |rt| rt.texture_size)
+            let (rt_w, rt_h) = if is_fullscreen_compose {
+                scene_rt.as_ref().map_or_else(
+                    || cap_rt_dimensions_to(ortho_w, ortho_h, rt_max_dim),
+                    |rt| rt.texture_size,
+                )
             } else {
-                cap_rt_dimensions(
+                cap_rt_dimensions_to(
                     quad_size[0].round().max(1.0) as u32,
                     quad_size[1].round().max(1.0) as u32,
+                    rt_max_dim,
                 )
             };
 
@@ -883,48 +941,82 @@ impl SceneRenderer {
             let mut puppet_effect_output_rt: Option<Arc<GpuTexture>> = None;
 
             if !visible_effects.is_empty() {
-                let ping_a = Arc::new(GpuTexture::render_target(
-                    gpu,
-                    rt_w,
-                    rt_h,
-                    OFFSCREEN_FORMAT,
-                    &format!("layer-{}-ping-a", obj.name),
-                ));
-                let ping_b = Arc::new(GpuTexture::render_target(
-                    gpu,
-                    rt_w,
-                    rt_h,
-                    OFFSCREEN_FORMAT,
-                    &format!("layer-{}-ping-b", obj.name),
-                ));
+                // Reuse shared ping-pong RTs from `rt_pool` instead of allocating fresh per-layer RTs.
+                let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                let ping_b = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 1);
 
-                // Compile all valid effects into passes targeting ping-pong RTs.
-                // For puppet layers, effects run in unskinned atlas UV space into an offscreen RT,
-                // and the final skinned puppet mesh pass samples that RT directly to `SceneOutput`.
-                let (mut eff_passes, final_rt) = build_layer_effect_passes(
+                let obj_color = obj
+                    .color
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let obj_brightness = obj
+                    .brightness
+                    .as_ref()
+                    .and_then(|d| dynamic_to_f32(d, &user_props))
+                    .unwrap_or(1.0);
+                let obj_alpha = obj
+                    .alpha
+                    .as_ref()
+                    .and_then(|d| dynamic_to_f32(d, &user_props))
+                    .unwrap_or(1.0);
+                let simple_base_shader = mat_pass.shader.as_deref().is_none_or(|s| {
+                    s.eq_ignore_ascii_case("genericimage2")
+                        || s.eq_ignore_ascii_case("genericimage4")
+                });
+                let identity_tint = (obj_color[0] - 1.0).abs() < 1e-3
+                    && (obj_color[1] - 1.0).abs() < 1e-3
+                    && (obj_color[2] - 1.0).abs() < 1e-3
+                    && (obj_brightness - 1.0).abs() < 1e-3
+                    && (obj_alpha - 1.0).abs() < 1e-3
+                    && !obj.color.as_ref().is_some_and(DynamicValue::has_script)
+                    && !obj.alpha.as_ref().is_some_and(DynamicValue::has_script);
+                let can_skip_base_pass = !is_compose
+                    && simple_base_shader
+                    && identity_tint
+                    && (primary_tex.uv_scale[0] - 1.0).abs() < 1e-4
+                    && (primary_tex.uv_scale[1] - 1.0).abs() < 1e-4
+                    && mat_pass.constantshadervalues.is_empty();
+
+                // Compile all valid effects into passes targeting shared ping-pong RTs.
+                // - Non-compose layers with identity tint & unpadded UVs sample `primary_tex` directly
+                //   in pass 0 (eliminating a full-size copy `base_pass` every frame!).
+                // - Multi-pass fullscreen compose layers sample `scene_rt` directly in pass 0
+                //   (eliminating a fullscreen `copy_texture_to_texture` copy every frame!).
+                let (mut eff_passes, final_rt, used_direct_input) = build_layer_effect_passes(
                     gpu,
                     assets,
                     &obj.name,
                     &visible_effects,
                     &ping_a,
                     &ping_b,
+                    if can_skip_base_pass {
+                        Some(primary_tex)
+                    } else {
+                        None
+                    },
+                    &mut rt_pool,
+                    rt_max_dim,
                     scene_rt.as_ref(),
                     (rt_w, rt_h),
                     scene_draw_format,
                     mat_pass.blending.as_deref(),
-                    is_compose,
+                    is_fullscreen_compose,
                     has_puppet,
                     &user_props,
                     &mut tex_cache,
                     &fallback_white,
+                    max_uncompressed_tex_dim,
                     &mut stats,
                 );
 
                 if !eff_passes.is_empty() {
-                    if is_compose {
-                        // Capture `scene_rt` -> `ping_a` via GPU texture copy before running effects.
-                        capture_scene_into = Some(Arc::clone(&ping_a));
-                    } else {
+                    if is_fullscreen_compose {
+                        if !used_direct_input {
+                            // Single-pass compose layer: snapshot `scene_rt` -> `ping_a` before draw.
+                            capture_scene_into = Some(Arc::clone(&ping_a));
+                        }
+                    } else if !is_compose && !used_direct_input {
                         // Draw base layer (unskinned atlas quad) into `ping_a` first.
                         let base_pass = compile_material_pass(
                             gpu,
@@ -1108,7 +1200,15 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|d| dynamic_to_f32(d, &user_props))
                 .unwrap_or(1.0);
-            let fullscreen = obj.fullscreen.unwrap_or(false) || is_compose;
+            let fullscreen = obj.fullscreen.unwrap_or(false) || is_fullscreen_compose;
+            let layer_uses_audio = prepared_passes.iter().any(|p| {
+                p.vs_uniforms
+                    .uniforms
+                    .iter()
+                    .chain(p.fs_uniforms.uniforms.iter())
+                    .any(|u| u.name.starts_with("g_AudioSpectrum"))
+            });
+            let skip_when_silent = is_compose && !fullscreen && layer_uses_audio;
             let scripts = compile_layer_scripts(
                 &mut script_engine,
                 (ortho_w, ortho_h),
@@ -1136,6 +1236,7 @@ impl SceneRenderer {
                 brightness,
                 alpha,
                 fullscreen,
+                skip_when_silent,
                 capture_scene_into,
                 vertex_buffer,
                 puppet_vb,
@@ -1146,6 +1247,10 @@ impl SceneRenderer {
                 passes: prepared_passes,
             })));
         }
+
+        // Flush all texture/buffer uploads and wait once so `wgpu` reclaims load-time staging buffers.
+        gpu.queue().submit(std::iter::empty());
+        let _ = gpu.device().poll(wgpu::PollType::wait_indefinitely());
 
         let report = SceneLoadReport {
             ortho_size: (ortho_w, ortho_h),
@@ -1166,10 +1271,10 @@ impl SceneRenderer {
 
         let shader_uses_audio = nodes.iter().any(|n| match n {
             SceneNode::Image(layer) => layer.passes.iter().any(|p| {
-                p.vs_meta
+                p.vs_uniforms
                     .uniforms
                     .iter()
-                    .chain(p.fs_meta.uniforms.iter())
+                    .chain(p.fs_uniforms.uniforms.iter())
                     .any(|u| u.name.starts_with("g_AudioSpectrum"))
             }),
             SceneNode::Particle(_) | SceneNode::Text(_) => false,
@@ -1197,6 +1302,7 @@ impl SceneRenderer {
             audio_spectrum: RefCell::new(AudioSpectrumSnapshot::SILENT),
             script_engine: script_engine.map(RefCell::new),
             last_time_sec: Cell::new(None),
+            ubo_scratch: RefCell::new(Vec::with_capacity(2048)),
             report,
         })
     }
@@ -1291,26 +1397,6 @@ impl SceneRenderer {
                 label: Some("scene-render-encoder"),
             });
 
-        // Clear the active scene color target once at frame start.
-        if self.clear_enabled {
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene-clear-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-        }
-
         // Advance SceneScript engine once per frame if this scene has active scripts.
         let audio_snap = *self.audio_spectrum.borrow();
         let frametime = match self.last_time_sec.replace(Some(time_sec)) {
@@ -1327,6 +1413,91 @@ impl SceneRenderer {
                 .borrow_mut()
                 .begin_frame(frametime, time_sec, &audio_snap, cursor_world);
         }
+
+        // Batch consecutive `SceneOutput` draws (direct layers, particles, text) into ONE `RenderPass`
+        // to eliminate redundant color-target load/store flushes on the iGPU.
+        enum SceneOutputDraw<'a> {
+            Particle {
+                layer: &'a ParticleLayer,
+                count: u32,
+            },
+            Text {
+                layer: &'a PreparedTextLayer,
+            },
+            ImagePass {
+                layer: &'a PreparedLayer,
+                pass: &'a CompiledPass,
+            },
+        }
+
+        let mut pending_draws: Vec<SceneOutputDraw<'_>> = Vec::with_capacity(self.nodes.len());
+        let mut scene_cleared = !self.clear_enabled;
+        let mut ubo_buf = self.ubo_scratch.borrow_mut();
+
+        let flush_scene_draws = |draws: &mut Vec<SceneOutputDraw<'_>>,
+                                 enc: &mut wgpu::CommandEncoder,
+                                 cleared: &mut bool,
+                                 clear_color: wgpu::Color| {
+            if draws.is_empty() && *cleared {
+                return;
+            }
+            let load_op = if !*cleared {
+                *cleared = true;
+                wgpu::LoadOp::Clear(clear_color)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-batched-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            for draw in draws.drain(..) {
+                match draw {
+                    SceneOutputDraw::Particle { layer, count } => {
+                        layer.record_draw(&mut rpass, count);
+                    }
+                    SceneOutputDraw::Text { layer } => {
+                        layer.renderer.record_draw(&mut rpass);
+                    }
+                    SceneOutputDraw::ImagePass { layer, pass } => {
+                        rpass.set_pipeline(&pass.pipeline);
+                        rpass.set_bind_group(0, &pass.vs_bind_group, &[]);
+                        rpass.set_bind_group(1, &pass.fs_bind_group, &[]);
+                        match pass.geometry {
+                            PassGeometry::PuppetMesh => {
+                                if let (Some(pvb), Some(pib)) = (&layer.puppet_vb, &layer.puppet_ib)
+                                {
+                                    rpass.set_vertex_buffer(0, pvb.slice(..));
+                                    rpass
+                                        .set_index_buffer(pib.slice(..), wgpu::IndexFormat::Uint16);
+                                    rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
+                                }
+                            }
+                            PassGeometry::LayerQuad => {
+                                rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
+                                rpass.draw(0..6, 0..1);
+                            }
+                            PassGeometry::NdcQuad => {
+                                rpass.set_vertex_buffer(0, self.ndc_quad_vb.slice(..));
+                                rpass.draw(0..6, 0..1);
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
         // Update all pass UBOs and record passes/particles/text in strict scene z-order.
         for node in &self.nodes {
@@ -1345,23 +1516,10 @@ impl SceneRenderer {
                     let world_mvp = Mat4::mul(vp, model);
                     let inst_count = pl.update_and_upload(gpu, world_mvp.0, time_sec);
                     if inst_count > 0 {
-                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("scene-particle-pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: scene_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            occlusion_query_set: None,
-                            timestamp_writes: None,
-                            multiview_mask: None,
+                        pending_draws.push(SceneOutputDraw::Particle {
+                            layer: pl,
+                            count: inst_count,
                         });
-                        pl.record_draw(&mut rpass, inst_count);
                     }
                     continue;
                 }
@@ -1438,28 +1596,17 @@ impl SceneRenderer {
                     );
                     let model = Mat4::mul(tl.parent_transform, local);
                     let world_mvp = Mat4::mul(vp, model);
-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("scene-text-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                        multiview_mask: None,
-                    });
                     tl.renderer
-                        .draw(gpu, &mut rpass, world_mvp.0, color, tl.brightness, alpha);
+                        .upload_uniforms(gpu, world_mvp.0, color, tl.brightness, alpha);
+                    pending_draws.push(SceneOutputDraw::Text { layer: tl });
                     continue;
                 }
                 SceneNode::Image(layer) => layer,
             };
+
+            if layer.skip_when_silent && audio_snap.is_silent() {
+                continue;
+            }
 
             let mut layer_visible = true;
             let mut layer_alpha = layer.alpha;
@@ -1535,10 +1682,16 @@ impl SceneRenderer {
             };
             let world_mvp = Mat4::mul(vp, model);
 
-            // Composition layer snapshot: GPU-to-GPU copy of `scene_rt` into `ping_a`.
+            // Composition layer snapshot: flush prior scene draws before GPU-to-GPU copy.
             if let (Some(src_rt), Some(dst_rt)) = (&self.scene_rt, &layer.capture_scene_into)
                 && src_rt.texture_size == dst_rt.texture_size
             {
+                flush_scene_draws(
+                    &mut pending_draws,
+                    &mut encoder,
+                    &mut scene_cleared,
+                    self.clear_color,
+                );
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &src_rt.texture,
@@ -1560,142 +1713,183 @@ impl SceneRenderer {
                 );
             }
 
-            let puppet_bones_bytes = layer.puppet_rig.as_ref().map(|rig| {
-                if puppet_blend_overrides.is_empty() {
-                    rig.evaluate_bones_std140(time_sec)
-                } else {
-                    rig.evaluate_bones_std140_with_overrides(time_sec, &puppet_blend_overrides)
-                }
-            });
-
-            for cpass in &layer.passes {
-                if let Some((src, dst)) = &cpass.pre_copy
-                    && src.texture_size == dst.texture_size
-                {
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &src.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &dst.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: src.texture_size.0,
-                            height: src.texture_size.1,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-
-                let (pass_mvp, pass_viewport) = match (&cpass.target, cpass.geometry) {
-                    (
-                        PassTarget::Offscreen(rt),
-                        PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
-                    ) => (
-                        layer.local_ortho,
-                        [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
-                    ),
-                    (PassTarget::Offscreen(rt), PassGeometry::NdcQuad) => (
-                        Mat4::identity(),
-                        [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
-                    ),
-                    (
-                        PassTarget::SceneOutput,
-                        PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
-                    ) => (world_mvp, [vw, vh]),
-                    (PassTarget::SceneOutput, PassGeometry::NdcQuad) => {
-                        (Mat4::identity(), [vw, vh])
+            let mut run_passes = |bones_slice: Option<&[u8]>| {
+                for cpass in &layer.passes {
+                    if let Some((src, dst)) = &cpass.pre_copy
+                        && src.texture_size == dst.texture_size
+                    {
+                        flush_scene_draws(
+                            &mut pending_draws,
+                            &mut encoder,
+                            &mut scene_cleared,
+                            self.clear_color,
+                        );
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &src.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &dst.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: src.texture_size.0,
+                                height: src.texture_size.1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
                     }
-                };
 
-                let ctx = UniformEvalContext {
-                    mvp: pass_mvp,
-                    effect_mvp: world_mvp,
-                    model,
-                    vp,
-                    color: layer_color,
-                    brightness: layer.brightness,
-                    alpha: layer_alpha,
-                    time_sec,
-                    viewport: pass_viewport,
-                    pointer: [mouse_x, 1.0 - mouse_y],
-                    textures: &cpass.textures,
-                    constants: &cpass.constants,
-                    bones_std140: puppet_bones_bytes.as_deref(),
-                    audio: &audio_snap,
-                };
+                    let (pass_mvp, pass_viewport) = match (&cpass.target, cpass.geometry) {
+                        (
+                            PassTarget::Offscreen(rt),
+                            PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
+                        ) => (
+                            layer.local_ortho,
+                            [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
+                        ),
+                        (PassTarget::Offscreen(rt), PassGeometry::NdcQuad) => (
+                            Mat4::identity(),
+                            [rt.texture_size.0 as f32, rt.texture_size.1 as f32],
+                        ),
+                        (
+                            PassTarget::SceneOutput,
+                            PassGeometry::LayerQuad | PassGeometry::PuppetMesh,
+                        ) => (world_mvp, [vw, vh]),
+                        (PassTarget::SceneOutput, PassGeometry::NdcQuad) => {
+                            (Mat4::identity(), [vw, vh])
+                        }
+                    };
 
-                if let Some(ubo) = &cpass.vs_ubo {
-                    let bytes = pack_uniform_buffer(
-                        &cpass.vs_meta.uniforms,
-                        cpass.vs_meta.uniform_buffer_size,
-                        &ctx,
-                    );
-                    gpu.queue().write_buffer(ubo, 0, &bytes);
-                }
-                if let Some(ubo) = &cpass.fs_ubo {
-                    let bytes = pack_uniform_buffer(
-                        &cpass.fs_meta.uniforms,
-                        cpass.fs_meta.uniform_buffer_size,
-                        &ctx,
-                    );
-                    gpu.queue().write_buffer(ubo, 0, &bytes);
-                }
+                    let ctx = UniformEvalContext {
+                        mvp: pass_mvp,
+                        effect_mvp: world_mvp,
+                        model,
+                        vp,
+                        color: layer_color,
+                        brightness: layer.brightness,
+                        alpha: layer_alpha,
+                        time_sec,
+                        viewport: pass_viewport,
+                        pointer: [mouse_x, 1.0 - mouse_y],
+                        textures: &cpass.textures,
+                        constants: &cpass.constants,
+                        bones_std140: bones_slice,
+                        audio: &audio_snap,
+                    };
 
-                let (attach_view, load_op) = match &cpass.target {
-                    PassTarget::Offscreen(rt) => {
-                        (&rt.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+                    if let Some(ubo) = &cpass.vs_ubo {
+                        pack_uniform_buffer_into(
+                            &cpass.vs_uniforms.uniforms,
+                            cpass.vs_uniforms.buffer_size,
+                            &ctx,
+                            &mut ubo_buf,
+                        );
+                        gpu.queue().write_buffer(ubo, 0, &ubo_buf);
                     }
-                    PassTarget::SceneOutput => (scene_view, wgpu::LoadOp::Load),
-                };
+                    if let Some(ubo) = &cpass.fs_ubo {
+                        pack_uniform_buffer_into(
+                            &cpass.fs_uniforms.uniforms,
+                            cpass.fs_uniforms.buffer_size,
+                            &ctx,
+                            &mut ubo_buf,
+                        );
+                        gpu.queue().write_buffer(ubo, 0, &ubo_buf);
+                    }
 
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene-layer-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: attach_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: load_op,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                });
-                rpass.set_pipeline(&cpass.pipeline);
-                rpass.set_bind_group(0, &cpass.vs_bind_group, &[]);
-                rpass.set_bind_group(1, &cpass.fs_bind_group, &[]);
-                match cpass.geometry {
-                    PassGeometry::PuppetMesh => {
-                        if let (Some(pvb), Some(pib)) = (&layer.puppet_vb, &layer.puppet_ib) {
-                            rpass.set_vertex_buffer(0, pvb.slice(..));
-                            rpass.set_index_buffer(pib.slice(..), wgpu::IndexFormat::Uint16);
-                            rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
+                    match &cpass.target {
+                        PassTarget::SceneOutput => {
+                            pending_draws.push(SceneOutputDraw::ImagePass { layer, pass: cpass });
+                        }
+                        PassTarget::Offscreen(rt) => {
+                            flush_scene_draws(
+                                &mut pending_draws,
+                                &mut encoder,
+                                &mut scene_cleared,
+                                self.clear_color,
+                            );
+                            let offscreen_load = if cpass.geometry == PassGeometry::NdcQuad {
+                                // SAFETY: `PassGeometry::NdcQuad` covers 100% of the offscreen RT
+                                // (`[-1..+1]`) with `BlendState::REPLACE`, overwriting every pixel
+                                // without reading previous attachment contents.
+                                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+                            } else {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            };
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("scene-offscreen-pass"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &rt.view,
+                                        depth_slice: None,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: offscreen_load,
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    occlusion_query_set: None,
+                                    timestamp_writes: None,
+                                    multiview_mask: None,
+                                });
+                            rpass.set_pipeline(&cpass.pipeline);
+                            rpass.set_bind_group(0, &cpass.vs_bind_group, &[]);
+                            rpass.set_bind_group(1, &cpass.fs_bind_group, &[]);
+                            match cpass.geometry {
+                                PassGeometry::PuppetMesh => {
+                                    if let (Some(pvb), Some(pib)) =
+                                        (&layer.puppet_vb, &layer.puppet_ib)
+                                    {
+                                        rpass.set_vertex_buffer(0, pvb.slice(..));
+                                        rpass.set_index_buffer(
+                                            pib.slice(..),
+                                            wgpu::IndexFormat::Uint16,
+                                        );
+                                        rpass.draw_indexed(0..layer.puppet_index_count, 0, 0..1);
+                                    }
+                                }
+                                PassGeometry::LayerQuad => {
+                                    rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
+                                    rpass.draw(0..6, 0..1);
+                                }
+                                PassGeometry::NdcQuad => {
+                                    rpass.set_vertex_buffer(0, self.ndc_quad_vb.slice(..));
+                                    rpass.draw(0..6, 0..1);
+                                }
+                            }
                         }
                     }
-                    PassGeometry::LayerQuad => {
-                        rpass.set_vertex_buffer(0, layer.vertex_buffer.slice(..));
-                        rpass.draw(0..6, 0..1);
-                    }
-                    PassGeometry::NdcQuad => {
-                        rpass.set_vertex_buffer(0, self.ndc_quad_vb.slice(..));
-                        rpass.draw(0..6, 0..1);
-                    }
                 }
+            };
+
+            if let Some(rig) = &layer.puppet_rig {
+                rig.evaluate_bones_std140_into(time_sec, &puppet_blend_overrides, |bones| {
+                    run_passes(Some(bones));
+                });
+            } else {
+                run_passes(None);
             }
         }
 
+        // Flush any remaining batched `SceneOutput` draws (and ensure clear runs even for empty scenes).
+        flush_scene_draws(
+            &mut pending_draws,
+            &mut encoder,
+            &mut scene_cleared,
+            self.clear_color,
+        );
+
         // If the scene rendered into `scene_rt` for composition layers, blit to `target_view`.
         if let Some(blit) = &self.scene_blit {
+            // SAFETY: Fullscreen triangle (`0..3`) covers 100% of `target_view` with `REPLACE`
+            // blending, unconditionally overwriting every pixel.
+            let blit_load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-final-blit-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1703,7 +1897,7 @@ impl SceneRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: blit_load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2243,6 +2437,9 @@ fn build_layer_effect_passes(
     visible_effects: &[&frame_scene::SceneEffect],
     ping_a: &Arc<GpuTexture>,
     ping_b: &Arc<GpuTexture>,
+    direct_base_tex: Option<&Arc<GpuTexture>>,
+    rt_pool: &mut RenderTargetPool,
+    rt_max_dim: u32,
     scene_rt: Option<&Arc<GpuTexture>>,
     layer_rt_size: (u32, u32),
     scene_draw_format: wgpu::TextureFormat,
@@ -2252,8 +2449,9 @@ fn build_layer_effect_passes(
     user_props: &BTreeMap<String, Value>,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
     fallback_white: &Arc<GpuTexture>,
+    max_uncompressed_tex_dim: Option<u32>,
     stats: &mut LoadStats,
-) -> (Vec<CompiledPass>, Arc<GpuTexture>) {
+) -> (Vec<CompiledPass>, Arc<GpuTexture>, bool) {
     // Parse all effect definitions upfront so we know which effect is truly the final one.
     let mut parsed_effects: Vec<(&frame_scene::SceneEffect, EffectDefinition)> = Vec::new();
     for &eff in visible_effects {
@@ -2276,33 +2474,42 @@ fn build_layer_effect_passes(
     }
 
     if parsed_effects.is_empty() {
-        return (Vec::new(), Arc::clone(ping_a));
+        return (Vec::new(), Arc::clone(ping_a), false);
     }
 
+    // Determine whether pass 0 can read directly from its source texture without an extra copy pass:
+    // - Non-compose layers with an unpadded `direct_base_tex` sample `direct_base_tex` -> `ping_a`
+    //   (always hazard-free because `direct_base_tex` is never a render target).
+    // - Multi-effect fullscreen compose layers (`parsed_effects.len() >= 2`) sample `scene_rt` -> `ping_a`
+    //   in effect 0, then switch `prev_rt` to `ping_a` before the final effect writes back to `scene_rt`!
     let mut all_passes: Vec<CompiledPass> = Vec::new();
-    let mut prev_rt = Arc::clone(ping_a);
-    let mut next_rt = Arc::clone(ping_b);
+    let (mut prev_rt, mut next_rt, used_direct_input) = if let Some(base_tex) = direct_base_tex {
+        (Arc::clone(base_tex), Arc::clone(ping_a), true)
+    } else if is_compose
+        && parsed_effects.len() >= 2
+        && let Some(srt) = scene_rt
+    {
+        (Arc::clone(srt), Arc::clone(ping_a), true)
+    } else {
+        (Arc::clone(ping_a), Arc::clone(ping_b), false)
+    };
+    let spare_rt = Arc::clone(ping_b);
+    let mut first_direct_swap = used_direct_input;
     let total_effects = parsed_effects.len();
 
     for (eff_idx, (scene_eff, eff_def)) in parsed_effects.into_iter().enumerate() {
         let is_last_effect = eff_idx + 1 == total_effects;
 
-        // Allocate named FBOs declared by this effect (`scale` is a divisor: 2 -> half res).
+        // Reuse shared named FBOs from `rt_pool` (`slot = 2 + fbo_idx`, so slots 0/1 remain `ping_a`/`ping_b`).
         let mut fbo_map: HashMap<String, Arc<GpuTexture>> = HashMap::new();
-        for fbo in &eff_def.fbos {
+        for (fbo_idx, fbo) in eff_def.fbos.iter().enumerate() {
             if fbo.name.is_empty() {
                 continue;
             }
             let div = fbo.scale.unwrap_or(1.0).max(0.25);
-            let fw = ((layer_rt_size.0 as f32 / div).round() as u32).clamp(1, MAX_RT_DIM);
-            let fh = ((layer_rt_size.1 as f32 / div).round() as u32).clamp(1, MAX_RT_DIM);
-            let rt = Arc::new(GpuTexture::render_target(
-                gpu,
-                fw,
-                fh,
-                OFFSCREEN_FORMAT,
-                &format!("fbo-{}-{}", layer_name, fbo.name),
-            ));
+            let fw = ((layer_rt_size.0 as f32 / div).round() as u32).clamp(1, rt_max_dim);
+            let fh = ((layer_rt_size.1 as f32 / div).round() as u32).clamp(1, rt_max_dim);
+            let rt = rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx);
             fbo_map.insert(fbo.name.clone(), rt);
         }
 
@@ -2428,9 +2635,14 @@ fn build_layer_effect_passes(
                     if let Some(rt) = resolve_rt_ref(tref, &prev_rt, scene_rt, &fbo_map) {
                         resolved_textures[slot] = rt;
                         slot_is_bound[slot] = true;
-                    } else if let Some(gpu_tex) =
-                        try_load_or_cache_texture(gpu, assets, tref, tex_cache, stats)
-                    {
+                    } else if let Some(gpu_tex) = try_load_or_cache_texture(
+                        gpu,
+                        assets,
+                        tref,
+                        tex_cache,
+                        max_uncompressed_tex_dim,
+                        stats,
+                    ) {
                         resolved_textures[slot] = gpu_tex;
                         slot_is_bound[slot] = true;
                     }
@@ -2466,9 +2678,14 @@ fn build_layer_effect_passes(
                     if let Some(rt) = resolve_rt_ref(def_tex, &prev_rt, scene_rt, &fbo_map) {
                         resolved_textures[slot] = rt;
                         slot_is_bound[slot] = true;
-                    } else if let Some(gpu_tex) =
-                        try_load_or_cache_texture(gpu, assets, def_tex, tex_cache, stats)
-                    {
+                    } else if let Some(gpu_tex) = try_load_or_cache_texture(
+                        gpu,
+                        assets,
+                        def_tex,
+                        tex_cache,
+                        max_uncompressed_tex_dim,
+                        stats,
+                    ) {
                         resolved_textures[slot] = gpu_tex;
                         slot_is_bound[slot] = true;
                     }
@@ -2596,7 +2813,13 @@ fn build_layer_effect_passes(
             stats.we_shaders_compiled += effect_compiled_passes.len();
             all_passes.append(&mut effect_compiled_passes);
             if effect_wrote_ping_pong {
-                std::mem::swap(&mut prev_rt, &mut next_rt);
+                if first_direct_swap {
+                    prev_rt = Arc::clone(&next_rt);
+                    next_rt = Arc::clone(&spare_rt);
+                    first_direct_swap = false;
+                } else {
+                    std::mem::swap(&mut prev_rt, &mut next_rt);
+                }
             }
         }
     }
@@ -2640,7 +2863,7 @@ fn build_layer_effect_passes(
         }
     }
 
-    (all_passes, prev_rt)
+    (all_passes, prev_rt, used_direct_input)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2794,8 +3017,14 @@ fn build_compiled_pass(
 
     Ok(CompiledPass {
         pipeline,
-        vs_meta,
-        fs_meta,
+        vs_uniforms: CompactStageUniforms {
+            uniforms: vs_meta.uniforms,
+            buffer_size: vs_meta.uniform_buffer_size,
+        },
+        fs_uniforms: CompactStageUniforms {
+            uniforms: fs_meta.uniforms,
+            buffer_size: fs_meta.uniform_buffer_size,
+        },
         vs_ubo,
         fs_ubo,
         vs_bind_group,
@@ -2910,6 +3139,7 @@ fn try_load_or_cache_texture(
     assets: &SceneAssetSource,
     tex_ref: &str,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    max_uncompressed_dim: Option<u32>,
     stats: &mut LoadStats,
 ) -> Option<Arc<GpuTexture>> {
     if let Some(cached) = tex_cache.get(tex_ref) {
@@ -2918,8 +3148,9 @@ fn try_load_or_cache_texture(
     let (resolved_path, bytes) = assets.read_texture_bytes(tex_ref)?;
     match TexFile::from_bytes(&bytes)
         .map_err(|e| RenderError::TextureUpload(e.to_string()))
-        .and_then(|tf| GpuTexture::from_tex_file(gpu, &tf, &resolved_path))
-    {
+        .and_then(|tf| {
+            GpuTexture::from_tex_file_capped(gpu, &tf, &resolved_path, max_uncompressed_dim)
+        }) {
         Ok(gpu_tex) => {
             if gpu_tex.is_bc_compressed {
                 stats.bc_textures += 1;
@@ -2943,9 +3174,10 @@ fn load_or_cache_texture(
     tex_ref: &str,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
     fallback_white: &Arc<GpuTexture>,
+    max_uncompressed_dim: Option<u32>,
     stats: &mut LoadStats,
 ) -> Arc<GpuTexture> {
-    try_load_or_cache_texture(gpu, assets, tex_ref, tex_cache, stats)
+    try_load_or_cache_texture(gpu, assets, tex_ref, tex_cache, max_uncompressed_dim, stats)
         .unwrap_or_else(|| Arc::clone(fallback_white))
 }
 
@@ -2969,14 +3201,35 @@ fn is_compose_object(obj: &SceneObject) -> bool {
     })
 }
 
-fn cap_rt_dimensions(w: u32, h: u32) -> (u32, u32) {
+/// Returns `true` for composition layers that cover the full framebuffer (`fullscreenlayer`,
+/// `projectlayer`, or a `composelayer` matching scene ortho dimensions), and `false` for
+/// small local `composelayer` widgets (e.g. a `240×75` audio bar) that do not need a full-screen RT.
+fn is_fullscreen_compose_object(obj: &SceneObject, ortho_w: u32, ortho_h: u32) -> bool {
+    if !is_compose_object(obj) {
+        return false;
+    }
+    if obj.fullscreen == Some(true) {
+        return true;
+    }
+    let low = obj.image.as_deref().unwrap_or("").to_ascii_lowercase();
+    if low.contains("fullscreenlayer") || low.contains("projectlayer") {
+        return true;
+    }
+    if let Some([w, h]) = obj.size.as_deref().and_then(parse_vec2_str) {
+        return w >= ortho_w as f32 * 0.9 && h >= ortho_h as f32 * 0.9;
+    }
+    true
+}
+
+fn cap_rt_dimensions_to(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     let w = w.max(1);
     let h = h.max(1);
+    let cap = max_dim.clamp(64, MAX_RT_DIM);
     let max_side = w.max(h);
-    if max_side <= MAX_RT_DIM {
+    if max_side <= cap {
         return (w, h);
     }
-    let scale = MAX_RT_DIM as f32 / max_side as f32;
+    let scale = cap as f32 / max_side as f32;
     (
         ((w as f32 * scale).round() as u32).max(1),
         ((h as f32 * scale).round() as u32).max(1),
@@ -3000,13 +3253,15 @@ struct UniformEvalContext<'a> {
     audio: &'a AudioSpectrumSnapshot,
 }
 
-fn pack_uniform_buffer(
+fn pack_uniform_buffer_into(
     uniforms: &[ReflectedUniform],
     total_size: u32,
     ctx: &UniformEvalContext<'_>,
-) -> Vec<u8> {
+    buf: &mut Vec<u8>,
+) {
     let buf_len = (total_size as usize).max(16);
-    let mut buf = vec![0u8; buf_len];
+    buf.clear();
+    buf.resize(buf_len, 0);
 
     for u in uniforms {
         let off = u.offset as usize;
@@ -3014,55 +3269,51 @@ fn pack_uniform_buffer(
             continue;
         }
         match u.name.as_str() {
-            "g_ModelViewProjectionMatrix" => write_bytes(&mut buf, off, ctx.mvp.as_bytes()),
-            "g_EffectModelViewProjectionMatrix" => {
-                write_bytes(&mut buf, off, ctx.effect_mvp.as_bytes())
-            }
-            "g_ModelMatrix" | "g_AltModelMatrix" => {
-                write_bytes(&mut buf, off, ctx.model.as_bytes())
-            }
+            "g_ModelViewProjectionMatrix" => write_bytes(buf, off, ctx.mvp.as_bytes()),
+            "g_EffectModelViewProjectionMatrix" => write_bytes(buf, off, ctx.effect_mvp.as_bytes()),
+            "g_ModelMatrix" | "g_AltModelMatrix" => write_bytes(buf, off, ctx.model.as_bytes()),
             "g_ViewProjectionMatrix" | "g_AltViewProjectionMatrix" => {
-                write_bytes(&mut buf, off, ctx.vp.as_bytes())
+                write_bytes(buf, off, ctx.vp.as_bytes())
             }
             "g_Bones" => {
                 if let Some(bones) = ctx.bones_std140 {
                     let len = bones.len().min(u.size as usize);
-                    write_bytes(&mut buf, off, &bones[..len]);
+                    write_bytes(buf, off, &bones[..len]);
                 }
             }
             "g_BonesAlpha" => {
                 // Default all bone skinning alpha entries to 1.0 (std140 float[] stride = 16 bytes).
                 let count = (u.size as usize) / 16;
                 for i in 0..count {
-                    write_f32s(&mut buf, off + i * 16, &[1.0]);
+                    write_f32s(buf, off + i * 16, &[1.0]);
                 }
             }
             "g_AudioSpectrum16Left" => {
                 let (l, _) = ctx.audio.downsample_16();
-                write_std140_float_array(&mut buf, off, u.size as usize, &l);
+                write_std140_float_array(buf, off, u.size as usize, &l);
             }
             "g_AudioSpectrum16Right" => {
                 let (_, r) = ctx.audio.downsample_16();
-                write_std140_float_array(&mut buf, off, u.size as usize, &r);
+                write_std140_float_array(buf, off, u.size as usize, &r);
             }
             "g_AudioSpectrum32Left" => {
                 let (l, _) = ctx.audio.downsample_32();
-                write_std140_float_array(&mut buf, off, u.size as usize, &l);
+                write_std140_float_array(buf, off, u.size as usize, &l);
             }
             "g_AudioSpectrum32Right" => {
                 let (_, r) = ctx.audio.downsample_32();
-                write_std140_float_array(&mut buf, off, u.size as usize, &r);
+                write_std140_float_array(buf, off, u.size as usize, &r);
             }
             "g_AudioSpectrum64Left" => {
-                write_std140_float_array(&mut buf, off, u.size as usize, &ctx.audio.left_64);
+                write_std140_float_array(buf, off, u.size as usize, &ctx.audio.left_64);
             }
             "g_AudioSpectrum64Right" => {
-                write_std140_float_array(&mut buf, off, u.size as usize, &ctx.audio.right_64);
+                write_std140_float_array(buf, off, u.size as usize, &ctx.audio.right_64);
             }
-            "g_Texture0Rotation" => write_f32s(&mut buf, off, &[1.0, 0.0, 0.0, 1.0]),
-            "g_Texture0Translation" => write_f32s(&mut buf, off, &[0.0, 0.0]),
+            "g_Texture0Rotation" => write_f32s(buf, off, &[1.0, 0.0, 0.0, 1.0]),
+            "g_Texture0Translation" => write_f32s(buf, off, &[0.0, 0.0]),
             "g_Color4" => write_f32s(
-                &mut buf,
+                buf,
                 off,
                 &[
                     ctx.color[0] * ctx.brightness,
@@ -3071,13 +3322,13 @@ fn pack_uniform_buffer(
                     ctx.alpha,
                 ],
             ),
-            "g_Brightness" => write_f32s(&mut buf, off, &[ctx.brightness]),
-            "g_UserAlpha" => write_f32s(&mut buf, off, &[ctx.alpha]),
-            "g_Time" => write_f32s(&mut buf, off, &[ctx.time_sec]),
-            "g_Daytime" => write_f32s(&mut buf, off, &[0.5]),
-            "g_Frametime" => write_f32s(&mut buf, off, &[1.0 / 60.0]),
+            "g_Brightness" => write_f32s(buf, off, &[ctx.brightness]),
+            "g_UserAlpha" => write_f32s(buf, off, &[ctx.alpha]),
+            "g_Time" => write_f32s(buf, off, &[ctx.time_sec]),
+            "g_Daytime" => write_f32s(buf, off, &[0.5]),
+            "g_Frametime" => write_f32s(buf, off, &[1.0 / 60.0]),
             "g_Screen" => write_f32s(
-                &mut buf,
+                buf,
                 off,
                 &[
                     ctx.viewport[0],
@@ -3086,16 +3337,14 @@ fn pack_uniform_buffer(
                 ],
             ),
             "g_TexelSize" => write_f32s(
-                &mut buf,
+                buf,
                 off,
                 &[
                     1.0 / ctx.viewport[0].max(1.0),
                     1.0 / ctx.viewport[1].max(1.0),
                 ],
             ),
-            "g_PointerPosition" | "g_PointerPositionLast" => {
-                write_f32s(&mut buf, off, &ctx.pointer)
-            }
+            "g_PointerPosition" | "g_PointerPositionLast" => write_f32s(buf, off, &ctx.pointer),
             name if name.starts_with("g_Texture") && name.ends_with("Resolution") => {
                 let slot = name
                     .trim_start_matches("g_Texture")
@@ -3103,9 +3352,9 @@ fn pack_uniform_buffer(
                     .parse::<usize>()
                     .unwrap_or(0);
                 if let Some(tex) = ctx.textures.get(slot) {
-                    write_f32s(&mut buf, off, &tex.we_resolution_vec4());
+                    write_f32s(buf, off, &tex.we_resolution_vec4());
                 } else {
-                    write_f32s(&mut buf, off, &[1.0, 1.0, 1.0, 1.0]);
+                    write_f32s(buf, off, &[1.0, 1.0, 1.0, 1.0]);
                 }
             }
             name if name.starts_with("g_Texture") && name.ends_with("Texel") => {
@@ -3115,9 +3364,9 @@ fn pack_uniform_buffer(
                     .parse::<usize>()
                     .unwrap_or(0);
                 if let Some(tex) = ctx.textures.get(slot) {
-                    write_f32s(&mut buf, off, &tex.we_texel_vec4());
+                    write_f32s(buf, off, &tex.we_texel_vec4());
                 } else {
-                    write_f32s(&mut buf, off, &[1.0, 1.0, 1.0, 1.0]);
+                    write_f32s(buf, off, &[1.0, 1.0, 1.0, 1.0]);
                 }
             }
             other => {
@@ -3145,13 +3394,11 @@ fn pack_uniform_buffer(
                     })
                     .or(u.default_value.as_ref());
                 if let Some(v) = val {
-                    write_json_uniform(&mut buf, off, &u.glsl_type, v);
+                    write_json_uniform(buf, off, &u.glsl_type, v);
                 }
             }
         }
     }
-
-    buf
 }
 
 fn write_bytes(dst: &mut [u8], offset: usize, src: &[u8]) {
