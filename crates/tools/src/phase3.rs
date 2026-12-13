@@ -30,7 +30,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "missing <web-dir-or-html> argument for `run-web`".to_string())?;
     let flag_args = &args[1..];
 
-    let (root_dir, entry_file, project) =
+    let (root_dir, entry_file, mut project) =
         resolve_web_wallpaper_input(Path::new(input)).map_err(|e| e.to_string())?;
     if let Some(ref proj) = project
         && !proj.raw_type.is_empty()
@@ -66,14 +66,30 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             ));
         }
     };
+    let saved_settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
         PausePolicy {
+            pause_on_fullscreen: saved_settings.pause_on_fullscreen,
+            pause_on_maximized: saved_settings.pause_on_maximized,
+            pause_on_battery_saver: saved_settings.pause_on_battery_saver,
             fullscreen_scope,
             ..PausePolicy::default()
         }
     };
+
+    // Apply any saved per-wallpaper user property overrides from settings.json.
+    if let Some(ref mut proj) = project {
+        let overrides = saved_settings.property_overrides_for_path(&root_dir);
+        for (k, v) in overrides {
+            if let Some(prop) = proj.general.properties.get_mut(&k) {
+                prop.value = v;
+            }
+        }
+    }
 
     let stop = install_ctrlc_flag()?;
     let mut host = DesktopHost::new(DesktopHostConfig {

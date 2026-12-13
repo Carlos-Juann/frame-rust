@@ -259,7 +259,16 @@ impl SceneRenderBundle {
             surfaces.insert(dev, ms);
         }
 
-        let assets = SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
+        let mut assets =
+            SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
+        if let Ok(settings) =
+            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+        {
+            let overrides = settings.property_overrides_for_path(scene_path);
+            if !overrides.is_empty() {
+                assets = assets.with_user_property_overrides(overrides);
+            }
+        }
         let renderer =
             SceneRenderer::load_for_viewport(&gpu, &assets, target_format, Some((max_w, max_h)))
                 .map_err(|e| e.to_string())?;
@@ -331,10 +340,16 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
 
+    let saved_settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
     let pause_policy = if no_pause {
         PausePolicy::disabled()
     } else {
         PausePolicy {
+            pause_on_fullscreen: saved_settings.pause_on_fullscreen,
+            pause_on_maximized: saved_settings.pause_on_maximized,
+            pause_on_battery_saver: saved_settings.pause_on_battery_saver,
             fullscreen_scope: FullscreenPauseScope::PerMonitor,
             ..PausePolicy::default()
         }
@@ -460,6 +475,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             if let Some(ref mut t) = tray {
                 for cmd in t.poll_commands() {
                     match cmd {
+                        TrayCommand::OpenUi => {}
                         TrayCommand::TogglePause => {
                             manual_paused = !manual_paused;
                             t.update_status(

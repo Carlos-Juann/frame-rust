@@ -182,5 +182,22 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
      - Matched WE's `300 DPI` (`300/72`) `Text` layer `pointsize` scaling, dynamic `maxwidth`/`maxrows`/`limituseellipsis` wrapping, `horizontalalign`/`verticalalign` anchoring, and DirectWrite coverage gamma (`cov^0.72`).
      - Added NaN-safe `_we_smoothstep` in `we_shader.rs` (eliminating DX12/WGSL `smoothstep(e, e, x)` UB on `Simple_Audio_Bars`), comma-separated vector uniform parsing, transparent local compose RT clearing, `g_Color`/`g_Alpha` for `flat`/`Solid` layers, `2048`-pt FFT for sharper bass separation, and lightweight quarter-res `general.bloom` post-process (active only when `general.bloom == true`).
 
+## ADR-018: Phase 6 — Desktop GUI (`frame-ui`) via Native Win32 Window + On-Demand `wry` (WebView2) & Job-Object Wallpaper Supervisor (Resolves PD-006)
+- **Date**: 2026-12-13
+- **Status**: Accepted & Implemented
+- **Decision**:
+  1. **UI Stack (`PD-006` resolved)**: Build `frame-ui` on a lightweight native Win32 RAII top-level window (`crates/ui/src/window.rs`, dark DWM titlebar + `HasWindowHandle`, zero `winit`/`tao` overhead) hosting an **on-demand `wry v0.58.2` (WebView2)** child view served via a custom `https://frameui.localhost/` protocol (`crates/ui/src/protocol.rs`, allow-listed `/preview/<key>` ID lookup immune to path traversal).
+  2. **Why `wry` over `egui` and full Tauri**:
+     - **0 MB UI RAM when closed to tray**: Closing the `frame-ui` window (`WM_CLOSE`) drops `UiSession` (`WebView` before `UiWindow`), releasing 100% of WebView2 UI browser memory while keeping the tiny system tray host + background wallpaper worker alive (mirroring Wallpaper Engine's own `ui32.exe` on-demand architecture). Reopening via tray **Open frame-rust** or double-clicking the tray icon recreates the window instantaneously.
+     - **Native animated `preview.gif` thumbnails & crisp desktop craft**: Real Steam Workshop items predominantly use animated `.gif` thumbnails, which WebView2 renders natively with smooth scrolling, tabular Windows typography, and dense Wallpaper Engine–style split-pane ergonomics without pulling Tauri's 200+ crate bundle or an extra `egui`/OpenGL GPU context (`wry v0.58.2` was already in `Cargo.lock` under `Apache-2.0 OR MIT`).
+  3. **Isolated Background Wallpaper Supervisor (`crates/ui/src/supervisor.rs`)**:
+     - `WallpaperSupervisor` spawns `frame-tools.exe run-wallpaper <path> --no-tray ...` with `CREATE_NO_WINDOW` inside a Win32 RAII Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+     - Switching between DX12 Scenes, `libmpv` Videos, WebView2 Web wallpapers, and Application `.exe` wallpapers is 100% leak-free and crash-isolated, manual Pause stops the worker (`0%` GPU / `0 MB` worker RAM), and exiting `frame-ui` guarantees zero orphaned child processes.
+  4. **General Particle Physics Parity (`c871c48`)**:
+     - Modeled `scene.json` `general.perspectiveoverridefov` (e.g., `95°` on `3085606089`) in `frame-scene`, replaced hardcoded `50°` FOV and Z-plane clamping in `particles.rs` with true perspective projection (`camera_z = ortho_h / (2 * tan(fov_y / 2))`) + near-plane culling/soft fade, upgraded 3D `sphererandom` emitters to uniform spherical volume sampling (`cbrt`), and aligned `spritetrail` width/length with WE's `ComputeParticlePosition` (`size` full width, `minlength` support).
+- **Alternatives Considered**:
+  - `egui`/`eframe`: adds an OpenGL/wgpu UI context and manual GIF decoding, and is harder to polish into native Windows dense desktop typography.
+  - Full Tauri v2: adds hundreds of crates and bundler scaffolding we do not need since `wry` + our own Win32 RAII host already provides full control.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
-- **PD-006 (Phase 6 — Next)**: UI framework (`egui` vs Tauri — owner delegated choice to the engineer; will evaluate and recommend the best fit for a flawless, non-AI-looking Wallpaper Engine–grade desktop GUI at the start of Phase 6).
+- None currently open (`PD-001` through `PD-006` are all resolved).

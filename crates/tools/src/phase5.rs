@@ -131,10 +131,15 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
 
+    let saved_settings =
+        AppSettings::load_or_default(&AppSettings::default_path()).unwrap_or_default();
     let pause_policy = if no_pause {
         PausePolicy::disabled()
     } else {
         PausePolicy {
+            pause_on_fullscreen: saved_settings.pause_on_fullscreen,
+            pause_on_maximized: saved_settings.pause_on_maximized,
+            pause_on_battery_saver: saved_settings.pause_on_battery_saver,
             fullscreen_scope: FullscreenPauseScope::PerMonitor,
             ..PausePolicy::default()
         }
@@ -194,6 +199,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         if let Some(ref mut t) = tray {
             for cmd in t.poll_commands() {
                 match cmd {
+                    TrayCommand::OpenUi => {}
                     TrayCommand::TogglePause => {
                         manual_paused = !manual_paused;
                         t.update_status(

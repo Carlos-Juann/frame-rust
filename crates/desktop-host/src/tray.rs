@@ -28,6 +28,7 @@ use crate::raii::{OwnedHwnd, WindowClassGuard};
 const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
 const TRAY_ICON_UID: u32 = 1;
 
+const CMD_OPEN_UI: usize = 1000;
 const CMD_TOGGLE_PAUSE: usize = 1001;
 const CMD_TOGGLE_MUTE: usize = 1002;
 const CMD_RELOAD: usize = 1003;
@@ -38,6 +39,8 @@ static NEXT_TRAY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 /// User action triggered from the Windows system tray icon menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
+    /// User clicked "Open frame-rust" or double-clicked the tray icon in UI mode.
+    OpenUi,
     /// User clicked "Pause Wallpaper" / "Resume Wallpaper".
     TogglePause,
     /// User clicked "Mute Audio" / "Unmute Audio".
@@ -49,6 +52,7 @@ pub enum TrayCommand {
 }
 
 struct TraySharedState {
+    has_ui: bool,
     paused: bool,
     muted: bool,
     queue: VecDeque<TrayCommand>,
@@ -80,6 +84,16 @@ pub struct SystemTrayIcon {
 impl SystemTrayIcon {
     /// Creates a hidden `HWND_MESSAGE` owner window and registers the tray icon with `tooltip`.
     pub fn new(tooltip: &str) -> Result<Self> {
+        Self::new_internal(tooltip, false)
+    }
+
+    /// Creates a tray icon configured for the desktop GUI app (`Open frame-rust` menu item and
+    /// left double-click reopening the UI window).
+    pub fn new_with_ui(tooltip: &str) -> Result<Self> {
+        Self::new_internal(tooltip, true)
+    }
+
+    fn new_internal(tooltip: &str, has_ui: bool) -> Result<Self> {
         // SAFETY: `GetModuleHandleW(None)` returns the calling executable's `HMODULE`.
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|e| win32_err("GetModuleHandleW(tray)", e))?;
@@ -103,6 +117,7 @@ impl SystemTrayIcon {
         let class_guard = unsafe { WindowClassGuard::new(class_name_wide, hinstance) };
 
         let state = Box::new(RefCell::new(TraySharedState {
+            has_ui,
             paused: false,
             muted: false,
             queue: VecDeque::new(),
@@ -241,18 +256,21 @@ unsafe extern "system" fn tray_wnd_proc(
             // SAFETY: Pointer is non-null and cleared in `SystemTrayIcon::drop` before deallocation.
             let state_cell = unsafe { &*ptr };
             if event == WM_LBUTTONDBLCLK {
-                state_cell
-                    .borrow_mut()
-                    .queue
-                    .push_back(TrayCommand::TogglePause);
+                let mut st = state_cell.borrow_mut();
+                let cmd = if st.has_ui {
+                    TrayCommand::OpenUi
+                } else {
+                    TrayCommand::TogglePause
+                };
+                st.queue.push_back(cmd);
                 return LRESULT(0);
             }
             if event == WM_RBUTTONUP {
-                let (paused, muted) = {
+                let (has_ui, paused, muted) = {
                     let st = state_cell.borrow();
-                    (st.paused, st.muted)
+                    (st.has_ui, st.paused, st.muted)
                 };
-                if let Some(cmd) = show_tray_context_menu(hwnd, paused, muted) {
+                if let Some(cmd) = show_tray_context_menu(hwnd, has_ui, paused, muted) {
                     state_cell.borrow_mut().queue.push_back(cmd);
                 }
                 return LRESULT(0);
@@ -263,11 +281,17 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn show_tray_context_menu(hwnd: HWND, paused: bool, muted: bool) -> Option<TrayCommand> {
+fn show_tray_context_menu(
+    hwnd: HWND,
+    has_ui: bool,
+    paused: bool,
+    muted: bool,
+) -> Option<TrayCommand> {
     // SAFETY: `CreatePopupMenu` returns an `HMENU` owned by `OwnedMenu` RAII guard.
     let raw_menu = unsafe { CreatePopupMenu() }.ok()?;
     let menu = OwnedMenu(raw_menu);
 
+    let open_label = encode_wide("Open frame-rust");
     let pause_label = encode_wide(if paused {
         "Resume Wallpaper"
     } else {
@@ -279,6 +303,15 @@ fn show_tray_context_menu(hwnd: HWND, paused: bool, muted: bool) -> Option<TrayC
 
     // SAFETY: All UTF-16 label buffers live through `AppendMenuW` and `TrackPopupMenu`.
     unsafe {
+        if has_ui {
+            let _ = AppendMenuW(
+                menu.0,
+                MF_STRING,
+                CMD_OPEN_UI,
+                PCWSTR::from_raw(open_label.as_ptr()),
+            );
+            let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(
             menu.0,
             MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
@@ -322,6 +355,7 @@ fn show_tray_context_menu(hwnd: HWND, paused: bool, muted: bool) -> Option<TrayC
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
         match chosen.0 as usize {
+            CMD_OPEN_UI => Some(TrayCommand::OpenUi),
             CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
             CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
             CMD_RELOAD => Some(TrayCommand::Reload),

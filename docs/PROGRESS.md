@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Phase 5 (Application Wallpapers + Native Windows System Tray + Steam Library Scanner + Persistent `settings.json` + Unified `run-wallpaper` Launcher + Phase 4f Visual Parity Polish)** — Complete & Verified via CI (`77/77` tests, `0` warnings), real Steam library scan (`33` wallpapers discovered), live `run-wallpaper 3085606089` (`60/60` frames), and live `run-app charmap.exe` (`SetParent` embed + `0` leftover processes after Job Object teardown). Ready for owner review and **Phase 6 (`frame-ui`)** kickoff!
+- **Milestone: Phase 6 (`frame-ui` Desktop Manager + General Particle Perspective/Trail Parity Fix)** — Complete! Native Win32 dark-mode window + on-demand `wry` WebView2 UI (0 MB UI RAM when closed to system tray), Wallpaper Engine–inspired Installed browser with animated `.gif` thumbnails, dynamic `project.json` property inspector (`slider`, `bool`, `color`, `combo`, `textinput`), multi-monitor Displays topology canvas, persistent Settings editor, and Job-Object-isolated background wallpaper supervisor (`frame-ui` binary). Ready for owner live desktop verification!
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -44,14 +44,20 @@
   - **Direct Swapchain Final Pass (`PassTarget::FinalSwapchain`)**: Trailing unconditional fullscreen compose passes render directly into `target_view` with `LoadOp::DontCare`, eliminating the extra `scene_blit` pass.
   - **Owner Visual Parity Fixes (`e38885b`, `421982f`)**: Fixed WE `300 DPI` (`300/72`) `Text` sizing + dynamic `maxwidth`/`maxrows`/ellipsis + DirectWrite gamma (`cov^0.72`), added NaN-safe `_we_smoothstep` & clean transparent local compose RT clearing for `Simple_Audio_Bars`, upgraded FFT to `2048`-pt, wired `g_Color`/`g_Alpha` for `flat` (`Solid` audio-bar baseline), and added lightweight quarter-res `general.bloom` (`bloomthreshold`, `bloomstrength`, `bloomtint`).
 - **Phase 5 (Application Wallpapers, System Tray, Library Discovery & Persistent Settings — `ADR-017`)**:
-  - **Application Wallpapers (`crates/desktop-host/src/app_embed.rs`)**: Win32 RAII Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `EnumWindows` main window discovery + chrome/taskbar stripping + `SetParent` embedding behind desktop icons (`run-app`, verified with `charmap.exe` -> `0` leftover processes on exit).
-  - **Native Windows System Tray (`crates/desktop-host/src/tray.rs`)**: Pure-Win32 RAII `Shell_NotifyIconW` tray icon with right-click popup menu (`Pause/Resume`, `Mute/Unmute`, `Reload Wallpaper`, `Exit frame-rust`) integrated into `run-scene`, `run-app`, and `run-wallpaper`.
-  - **Library Discovery & Persistent Config (`crates/scene/src/{library,config}.rs`)**: Auto-scans Steam Workshop (`431960`), local WE `defaultprojects`, and custom folders (`list-library` discovered 33 wallpapers); atomic `%APPDATA%\frame-rust\settings.json` persistence (`show-config`, `run-wallpaper --save`) + `SceneAssetSource::with_user_property_overrides`.
+  - **Application Wallpapers (`crates/desktop-host/src/app_embed.rs`)**: Win32 RAII Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `EnumWindows` main window discovery + chrome/taskbar stripping + `SetParent` embedding behind desktop icons (`run-app`, verified live by owner with `charmap.exe` -> `0` leftover processes on exit).
+  - **Native Windows System Tray (`crates/desktop-host/src/tray.rs`)**: Pure-Win32 RAII `Shell_NotifyIconW` tray icon with right-click popup menu (`Open frame-rust`, `Pause/Resume`, `Mute/Unmute`, `Reload Wallpaper`, `Exit frame-rust`).
+  - **Library Discovery & Persistent Config (`crates/scene/src/{library,config}.rs`)**: Auto-scans Steam Workshop (`431960`), local WE `defaultprojects`, and custom folders (`list-library` verified live by owner: 33 wallpapers); atomic `%APPDATA%\frame-rust\settings.json` persistence (`show-config`, `run-wallpaper --save`) + per-wallpaper persistent `wallpaper_properties` overrides honored by Scene and Web runners.
+- **Phase 6 (Desktop GUI `frame-ui` + General Particle Perspective Fix — `ADR-018`, resolving `PD-006`)**:
+  - **General Particle Physics Parity (`c871c48`)**: Parsed `general.perspectiveoverridefov` (`95°` on `3085606089`), replaced flat Z-clamping with true perspective projection + near-plane culling/soft fade, uniform 3D spherical volume sampling (`cbrt`), and exact WE `spritetrail` width/length (`minlength` + full `size` quad width).
+  - **`frame-ui` Desktop Manager (`crates/ui`)**:
+    - Native Win32 RAII dark-titlebar window (`window.rs`) + on-demand `wry` WebView2 (`app.rs`), closing cleanly to system tray (**0 MB UI RAM** when minimized) and reopening instantaneously on tray double-click or `Open frame-rust`.
+    - Secure `https://frameui.localhost/` custom protocol (`protocol.rs`) with allow-listed preview registry serving animated `.gif`/`.jpg`/`.png` Workshop thumbnails with zero path-traversal exposure.
+    - Wallpaper Engine–inspired matte-graphite desktop utility (`assets/{index.html,styles.css,app.js}`): Installed library grid with search/type/audio/sort filters, right-hand Inspector with live animated preview & dynamic `project.json` property controls (`slider`, `bool`, `color`, `combo`, `textinput`, section headers), proportional multi-monitor Displays canvas, and Engine Settings panel.
+    - Job-Object-isolated `WallpaperSupervisor` (`supervisor.rs`) managing leak-free switching, pause (`0%` GPU), mute, and reload across Scene, Video, Web, and Application wallpapers.
 
 ## Next Up
-1. Owner live desktop verification of Phase 5 (`list-library`, `run-wallpaper 3085606089 --save`, system tray Pause/Mute/Reload/Exit, updated `Solid` baseline + golden `bloom` glow on `3085606089`, and `run-app`).
-2. **Phase 6 — Desktop GUI (`frame-ui`, `PD-006`)**:
-   - Flawless, native-feeling Wallpaper Engine–inspired desktop library & per-wallpaper property editor (clean, non-AI-looking design: thumbnail grid with search/type filters, monitor picker, live property sliders/color pickers/combos, tray integration, settings panel).
+1. Owner live desktop verification of **Phase 6 (`frame-ui`)** and the general particle perspective/rain fix (`3085606089`).
+2. Post-Phase 6 optional parity polish based on owner feedback (e.g., per-monitor independent wallpaper workers for multi-monitor setups, 3D `.model` mesh support, Windows startup toggle, packaging/installer).
 
 ## Known Bugs & Open Risks
 - **Still deferred (explicitly reported, never silent)**:

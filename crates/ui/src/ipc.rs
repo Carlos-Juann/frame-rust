@@ -1,0 +1,504 @@
+//! Typed JSON IPC protocol and ViewModel serializers bridging the Rust backend
+//! (`frame-scene`, `frame-desktop-host`, `WallpaperSupervisor`) and the WebView2 UI.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use frame_desktop_host::MonitorInfo;
+use frame_scene::{
+    AppSettings, ComboOption, LibraryScanResult, ProjectProperty, WallpaperLibraryEntry,
+    normalize_wallpaper_key,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::supervisor::SupervisorStatus;
+
+/// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "cmd", rename_all = "camelCase")]
+pub enum UiRequest {
+    /// Initial hydration request once the DOM has mounted.
+    Bootstrap,
+    /// Re-scan Steam Workshop, WE default presets, and custom directories.
+    RefreshLibrary,
+    /// Apply and optionally persist a wallpaper selection.
+    ApplyWallpaper {
+        /// Library path to launch.
+        path: String,
+        /// Display title for status display.
+        title: Option<String>,
+        /// Target monitor key (`"default"` or `\\.\DISPLAY1`).
+        monitor_key: Option<String>,
+        /// Persist this assignment into `settings.json`.
+        save_default: Option<bool>,
+    },
+    /// Stop the running wallpaper worker.
+    StopWallpaper,
+    /// Toggle manual pause/resume.
+    TogglePause,
+    /// Toggle global audio mute.
+    ToggleMute,
+    /// Reload the active wallpaper cleanly.
+    ReloadWallpaper,
+    /// Save per-wallpaper `project.json` property overrides (and reload if active).
+    SaveWallpaperProperties {
+        /// Wallpaper directory path.
+        path: String,
+        /// Overridden key -> WE value map.
+        overrides: BTreeMap<String, Value>,
+        /// Immediately reload if this wallpaper is currently running.
+        apply_now: Option<bool>,
+    },
+    /// Reset per-wallpaper property overrides back to `project.json` defaults.
+    ResetWallpaperProperties {
+        /// Wallpaper directory path.
+        path: String,
+        /// Immediately reload if this wallpaper is currently running.
+        apply_now: Option<bool>,
+    },
+    /// Update global `AppSettings` and reload active wallpaper if needed.
+    SaveSettings {
+        /// Target FPS (`1..=240`).
+        target_fps: u32,
+        /// Master volume (`0..=100`).
+        master_volume: u8,
+        /// Global mute flag.
+        muted: bool,
+        /// Pause on fullscreen apps.
+        pause_on_fullscreen: bool,
+        /// Pause on maximized windows.
+        pause_on_maximized: bool,
+        /// Pause on Windows Battery Saver.
+        pause_on_battery_saver: bool,
+        /// Prefer discrete/high-performance GPU.
+        high_perf_gpu: bool,
+        /// Optional manual WE `assets/` path override.
+        we_assets_override: Option<String>,
+        /// Extra custom library directories.
+        extra_library_dirs: Vec<String>,
+    },
+    /// Open a folder in Windows Explorer (`explorer.exe`).
+    OpenFolder {
+        /// Folder path on disk.
+        path: String,
+    },
+}
+
+/// Complete state payload pushed from Rust to `window.__frameReceiveState(...)`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiStateSnapshot {
+    /// Scanned library items with sanitized property schemas & active overrides.
+    pub library: Vec<UiWallpaperItem>,
+    /// Roots scanned during library discovery.
+    pub scanned_roots: Vec<String>,
+    /// Live enumerated physical displays.
+    pub monitors: Vec<UiMonitorItem>,
+    /// Current global persistent settings.
+    pub settings: UiSettingsDto,
+    /// Live wallpaper worker playback state.
+    pub status: SupervisorStatus,
+    /// Path to `settings.json` on disk.
+    pub config_path: String,
+    /// Optional transient feedback banner message.
+    pub toast: Option<UiToast>,
+}
+
+/// Short transient feedback notification for the UI status footer.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiToast {
+    /// `"ok"`, `"info"`, or `"error"`.
+    pub kind: String,
+    /// Concise message text.
+    pub message: String,
+}
+
+/// Serializable monitor card model for the Displays view and monitor selector.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiMonitorItem {
+    /// Windows device name (e.g. `\\.\DISPLAY1`).
+    pub device_name: String,
+    /// Friendly monitor number label (`Display 1`).
+    pub label: String,
+    /// Primary display flag.
+    pub is_primary: bool,
+    /// Virtual desktop left X coordinate.
+    pub x: i32,
+    /// Virtual desktop top Y coordinate.
+    pub y: i32,
+    /// Physical width in pixels.
+    pub width: u32,
+    /// Physical height in pixels.
+    pub height: u32,
+    /// Per-monitor DPI scale percentage (e.g. `100`, `125`, `150`).
+    pub dpi_percent: u32,
+    /// Assigned wallpaper path for this display (if configured).
+    pub assigned_path: Option<String>,
+}
+
+/// Serializable wallpaper entry exposed to the Installed grid and Inspector.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiWallpaperItem {
+    /// Stable preview/list key (`wp_<idx>`).
+    pub key: String,
+    /// Workshop ID or preset folder slug.
+    pub id: String,
+    /// Display title.
+    pub title: String,
+    /// `"Scene"`, `"Video"`, `"Web"`, `"Application"`, or `"Unknown"`.
+    pub wallpaper_type: String,
+    /// `"Workshop"`, `"WE Preset"`, or `"Custom"`.
+    pub source: String,
+    /// On-disk wallpaper directory path.
+    pub path: String,
+    /// Normalized lowercase path key for matching assignments.
+    pub norm_key: String,
+    /// Custom-protocol URL for `preview.gif` / `preview.jpg`, if available.
+    pub preview_url: Option<String>,
+    /// Whether this wallpaper supports audio reactivity.
+    pub audio_reactive: bool,
+    /// Whether this wallpaper supports media/SMTC integration.
+    pub media_integration: bool,
+    /// Content rating or description text if present.
+    pub description: Option<String>,
+    /// Ordered `project.json` user property definitions.
+    pub properties: Vec<UiPropertyItem>,
+    /// Saved overrides for this wallpaper (`key -> WE value`).
+    pub overrides: BTreeMap<String, Value>,
+}
+
+/// Serializable property control definition for the Inspector panel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPropertyItem {
+    /// Property key in `project.json`.
+    pub key: String,
+    /// Sanitized plain-text label.
+    pub label: String,
+    /// Control kind (`bool`, `slider`, `color`, `combo`, `textinput`, `text`, etc.).
+    pub prop_type: String,
+    /// Sort order from `project.json`.
+    pub order: i32,
+    /// Default value from `project.json`.
+    pub default_value: Value,
+    /// Minimum value for sliders.
+    pub min: Option<f64>,
+    /// Maximum value for sliders.
+    pub max: Option<f64>,
+    /// Step precision for sliders.
+    pub step: Option<f64>,
+    /// Options for `combo` dropdowns.
+    pub options: Vec<UiComboOption>,
+}
+
+/// Option entry inside a `combo` property control.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiComboOption {
+    /// Display text.
+    pub label: String,
+    /// Value string or JSON value.
+    pub value: Value,
+}
+
+/// Serializable settings model synchronized with `AppSettings`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSettingsDto {
+    /// Target FPS (`1..=240`).
+    pub target_fps: u32,
+    /// Master volume (`0..=100`).
+    pub master_volume: u8,
+    /// Global mute toggle.
+    pub muted: bool,
+    /// Pause on fullscreen app.
+    pub pause_on_fullscreen: bool,
+    /// Pause on maximized window.
+    pub pause_on_maximized: bool,
+    /// Pause on Windows Battery Saver.
+    pub pause_on_battery_saver: bool,
+    /// Prefer discrete/high-performance GPU.
+    pub high_perf_gpu: bool,
+    /// Optional WE `assets/` path override.
+    pub we_assets_override: Option<String>,
+    /// Custom library folder paths.
+    pub extra_library_dirs: Vec<String>,
+}
+
+impl From<&AppSettings> for UiSettingsDto {
+    fn from(s: &AppSettings) -> Self {
+        Self {
+            target_fps: s.target_fps,
+            master_volume: s.master_volume,
+            muted: s.muted,
+            pause_on_fullscreen: s.pause_on_fullscreen,
+            pause_on_maximized: s.pause_on_maximized,
+            pause_on_battery_saver: s.pause_on_battery_saver,
+            high_perf_gpu: s.high_perf_gpu,
+            we_assets_override: s
+                .we_assets_override
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            extra_library_dirs: s
+                .extra_library_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        }
+    }
+}
+
+/// Builds the UI library items and preview allow-list map from a [`LibraryScanResult`].
+#[must_use]
+pub fn build_library_items(
+    scan: &LibraryScanResult,
+    settings: &AppSettings,
+) -> (Vec<UiWallpaperItem>, HashMap<String, PathBuf>) {
+    let mut items = Vec::with_capacity(scan.entries.len());
+    let mut previews = HashMap::new();
+
+    for (idx, entry) in scan.entries.iter().enumerate() {
+        let key = format!("wp_{idx}");
+        let preview_url = entry.preview_path.as_ref().map(|p| {
+            previews.insert(key.clone(), p.clone());
+            format!("https://frameui.localhost/preview/{key}")
+        });
+        items.push(wallpaper_entry_to_ui(&key, entry, preview_url, settings));
+    }
+
+    (items, previews)
+}
+
+fn wallpaper_entry_to_ui(
+    key: &str,
+    entry: &WallpaperLibraryEntry,
+    preview_url: Option<String>,
+    settings: &AppSettings,
+) -> UiWallpaperItem {
+    let mut properties: Vec<UiPropertyItem> = entry
+        .project
+        .general
+        .properties
+        .iter()
+        .filter_map(|(prop_key, prop)| property_to_ui(prop_key, prop))
+        .collect();
+    properties.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
+
+    let overrides = settings.property_overrides_for_path(&entry.dir);
+    let description = entry
+        .project
+        .description
+        .as_deref()
+        .map(strip_html_tags)
+        .filter(|s| !s.is_empty());
+
+    UiWallpaperItem {
+        key: key.to_string(),
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        wallpaper_type: entry.type_label().to_string(),
+        source: entry.source.label().to_string(),
+        path: entry.dir.to_string_lossy().into_owned(),
+        norm_key: normalize_wallpaper_key(&entry.dir),
+        preview_url,
+        audio_reactive: entry.project.general.supportsaudioprocessing,
+        media_integration: entry.project.general.supportsmultimedia,
+        description,
+        properties,
+        overrides,
+    }
+}
+
+fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
+    let raw_type = if prop.property_type.trim().is_empty() {
+        "text".to_string()
+    } else {
+        prop.property_type.trim().to_ascii_lowercase()
+    };
+    // Skip internal file/directory/scenetexture properties not directly editable via inline widgets.
+    if matches!(raw_type.as_str(), "file" | "directory" | "scenetexture") {
+        return None;
+    }
+    let stripped = strip_html_tags(&prop.text);
+    let label = if stripped.is_empty() {
+        key.to_string()
+    } else {
+        stripped
+    };
+
+    let step = if raw_type == "slider" {
+        let range = prop.max.unwrap_or(100.0) - prop.min.unwrap_or(0.0);
+        if range <= 2.0 {
+            Some(0.01)
+        } else if range <= 20.0 {
+            Some(0.1)
+        } else {
+            Some(1.0)
+        }
+    } else {
+        None
+    };
+
+    let options: Vec<UiComboOption> = prop
+        .options
+        .iter()
+        .map(|ComboOption { label, value }| UiComboOption {
+            label: strip_html_tags(label),
+            value: value.clone(),
+        })
+        .collect();
+
+    Some(UiPropertyItem {
+        key: key.to_string(),
+        label,
+        prop_type: raw_type,
+        order: prop.order,
+        default_value: prop.value.clone(),
+        min: prop.min,
+        max: prop.max,
+        step,
+        options,
+    })
+}
+
+/// Converts enumerated [`MonitorInfo`] structs into UI DTOs with saved assignments.
+#[must_use]
+pub fn build_monitor_items(monitors: &[MonitorInfo], settings: &AppSettings) -> Vec<UiMonitorItem> {
+    monitors
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let assigned_path = settings
+                .assignment_for_monitor(&m.device_name)
+                .map(|a| a.wallpaper_path.to_string_lossy().into_owned());
+            let dpi_percent = ((m.dpi_x as f32 / 96.0) * 100.0).round().max(50.0) as u32;
+            UiMonitorItem {
+                device_name: m.device_name.clone(),
+                label: format!("Display {}", idx + 1),
+                is_primary: m.is_primary,
+                x: m.bounds.left,
+                y: m.bounds.top,
+                width: m.bounds.width(),
+                height: m.bounds.height(),
+                dpi_percent,
+                assigned_path,
+            }
+        })
+        .collect()
+}
+
+/// Strips inline HTML tags (`<h4>`, `<br>`, `<b>`, etc.) frequently embedded in WE `project.json` labels.
+#[must_use]
+pub fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            '>' => {
+                in_tag = false;
+            }
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Converts a Wallpaper Engine normalized RGB string (`"0.18 0.55 1.0"`) to `#RRGGBB`.
+#[must_use]
+pub fn we_color_to_hex(raw: &str) -> Option<String> {
+    let parts: Vec<f32> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let scale = if parts.iter().take(3).any(|&v| v > 1.01) {
+        1.0
+    } else {
+        255.0
+    };
+    let r = (parts[0] * scale).round().clamp(0.0, 255.0) as u8;
+    let g = (parts[1] * scale).round().clamp(0.0, 255.0) as u8;
+    let b = (parts[2] * scale).round().clamp(0.0, 255.0) as u8;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+/// Converts a `#RRGGBB` hex string back into Wallpaper Engine's `"r g b"` (`0..1`) format.
+#[must_use]
+pub fn hex_to_we_color(hex: &str) -> Option<String> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+    Some(format!("{r:.5} {g:.5} {b:.5}"))
+}
+
+/// Validates that `path` is an existing directory before handing it to Windows Explorer.
+#[must_use]
+pub fn resolve_existing_dir(raw: &str) -> Option<PathBuf> {
+    let p = Path::new(raw.trim());
+    if p.is_dir() {
+        Some(p.to_path_buf())
+    } else if p.is_file() {
+        p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_we_html_property_labels_cleanly() {
+        assert_eq!(
+            strip_html_tags("<h4><br>Audio Visualizer</h4>"),
+            "Audio Visualizer"
+        );
+        assert_eq!(strip_html_tags("<b>Rain</b>  Intensity"), "Rain Intensity");
+        assert_eq!(strip_html_tags("Plain Label"), "Plain Label");
+    }
+
+    #[test]
+    fn round_trips_we_color_strings_and_hex() {
+        assert_eq!(we_color_to_hex("1 0.5 0"), Some("#ff8000".to_string()));
+        assert_eq!(we_color_to_hex("0, 0, 0"), Some("#000000".to_string()));
+        assert_eq!(
+            hex_to_we_color("#2d8cff"),
+            Some("0.17647 0.54902 1.00000".to_string())
+        );
+        assert_eq!(
+            we_color_to_hex(&hex_to_we_color("#2d8cff").unwrap()),
+            Some("#2d8cff".to_string())
+        );
+    }
+
+    #[test]
+    fn deserializes_ui_ipc_requests() {
+        let req: UiRequest = serde_json::from_str(
+            r#"{"cmd":"applyWallpaper","path":"C:\\wp\\123","saveDefault":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(req, UiRequest::ApplyWallpaper { .. }));
+
+        let req2: UiRequest = serde_json::from_str(r#"{"cmd":"togglePause"}"#).unwrap();
+        assert!(matches!(req2, UiRequest::TogglePause));
+    }
+}

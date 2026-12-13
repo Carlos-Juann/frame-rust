@@ -1,5 +1,16 @@
-//! Application UI: wallpaper library, settings, and per-wallpaper property
-//! editor (UI framework decision between `egui` and Tauri deferred).
+//! Desktop GUI application (`frame-ui`) built on a native Win32 window + on-demand
+//! WebView2 (`wry`), Wallpaper Engine–inspired library browser, dynamic `project.json`
+//! property inspector, multi-monitor display map, system tray integration, and an
+//! isolated background wallpaper worker supervisor.
+
+pub mod app;
+pub mod ipc;
+pub mod protocol;
+pub mod supervisor;
+pub mod window;
+
+pub use app::{UiApp, UiAppConfig};
+pub use supervisor::{SupervisorStatus, WallpaperSupervisor};
 
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]

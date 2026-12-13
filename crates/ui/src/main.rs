@@ -1,0 +1,56 @@
+//! `frame-ui` desktop manager entry point.
+//!
+//! Launches the Wallpaper Engine–inspired library browser, property inspector, display map,
+//! settings panel, and persistent Windows system tray supervisor.
+
+use std::path::PathBuf;
+
+use frame_ui::{UiApp, UiAppConfig};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "frame-ui — Live Wallpaper Engine Desktop Manager\n\
+             Usage: frame-ui [--minimized] [--devtools] [--no-resume] [--seconds N] [--config <path>]\n\n\
+             Flags:\n\
+               --minimized      Start directly in the system tray (0 MB UI RAM)\n\
+               --devtools       Enable WebView2 DevTools (F12)\n\
+               --no-resume      Do not auto-launch the saved default wallpaper on startup\n\
+               --seconds N      Auto-exit after N seconds (for smoke testing)\n\
+               --config <path>  Override settings.json path"
+        );
+        return;
+    }
+
+    let config = UiAppConfig {
+        start_minimized: args.iter().any(|a| a == "--minimized"),
+        devtools: args.iter().any(|a| a == "--devtools"),
+        auto_resume: !args.iter().any(|a| a == "--no-resume"),
+        max_seconds: parse_u64_flag(&args, "--seconds"),
+        config_path: parse_str_flag(&args, "--config").map(PathBuf::from),
+    };
+
+    match UiApp::start(config).and_then(UiApp::run) {
+        Ok(()) => {}
+        Err(err) => {
+            eprintln!("frame-ui error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn parse_str_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].as_str())
+}
+
+fn parse_u64_flag(args: &[String], name: &str) -> Option<u64> {
+    parse_str_flag(args, name).and_then(|v| v.parse::<u64>().ok())
+}

@@ -1,0 +1,230 @@
+//! Custom `https://frameui.localhost/` protocol serving embedded UI assets and
+//! allow-listed local wallpaper preview images (`preview.gif`, `preview.jpg`, `preview.png`).
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use wry::http::{Request, Response, StatusCode, header};
+
+/// Custom scheme registered with `wry` (`https://frameui.localhost/`).
+pub const UI_PROTOCOL_SCHEME: &str = "frameui";
+
+/// Root URL loaded by the desktop UI WebView2 instance.
+pub const UI_ENTRY_URL: &str = "https://frameui.localhost/index.html";
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const STYLES_CSS: &str = include_str!("../assets/styles.css");
+const APP_JS: &str = include_str!("../assets/app.js");
+
+/// Thread-safe allow-list mapping wallpaper preview IDs to validated on-disk image paths.
+///
+/// Serving previews strictly through this ID lookup table eliminates arbitrary filesystem read
+/// or path traversal risks from WebView requests.
+#[derive(Debug, Clone, Default)]
+pub struct PreviewRegistry {
+    map: Arc<RwLock<HashMap<String, PathBuf>>>,
+}
+
+impl PreviewRegistry {
+    /// Replaces the registry with the latest scanned `(id -> preview_path)` mapping.
+    pub fn replace_all(&self, entries: HashMap<String, PathBuf>) {
+        if let Ok(mut guard) = self.map.write() {
+            *guard = entries;
+        }
+    }
+
+    /// Resolves a registered preview path by wallpaper key.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<PathBuf> {
+        self.map.read().ok()?.get(key).cloned()
+    }
+}
+
+/// Handles a WebView2 custom-protocol request for `https://frameui.localhost/...`.
+pub fn serve_ui_request(
+    previews: &PreviewRegistry,
+    request: &Request<Vec<u8>>,
+) -> Response<Cow<'static, [u8]>> {
+    let raw_path = request.uri().path();
+    let trimmed = raw_path.trim_start_matches('/');
+
+    match trimmed {
+        "" | "index.html" => text_response(StatusCode::OK, "text/html; charset=utf-8", INDEX_HTML),
+        "styles.css" => text_response(StatusCode::OK, "text/css; charset=utf-8", STYLES_CSS),
+        "app.js" => text_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            APP_JS,
+        ),
+        other => {
+            if let Some(encoded_key) = other.strip_prefix("preview/") {
+                serve_preview(previews, encoded_key)
+            } else {
+                not_found("Resource not found")
+            }
+        }
+    }
+}
+
+fn serve_preview(previews: &PreviewRegistry, encoded_key: &str) -> Response<Cow<'static, [u8]>> {
+    let key = percent_decode(encoded_key);
+    if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Cow::Borrowed(b"Invalid preview key".as_slice()))
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())));
+    }
+
+    let Some(path) = previews.get(&key) else {
+        return not_found("Preview not registered");
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return not_found("Preview file missing");
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime_for_image(&path))
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Cow::Owned(bytes))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
+}
+
+fn text_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Cow::Borrowed(body.as_bytes()))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
+}
+
+fn not_found(msg: &'static str) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::Borrowed(msg.as_bytes()))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
+}
+
+/// Maps image file extensions to HTTP MIME types.
+#[must_use]
+pub fn mime_for_image(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Minimal RFC 3986 percent-decoder for preview IDs in URL paths.
+#[must_use]
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_image_mime_types_and_blocks_preview_traversal() {
+        assert_eq!(mime_for_image(Path::new("preview.gif")), "image/gif");
+        assert_eq!(mime_for_image(Path::new("preview.JPG")), "image/jpeg");
+        assert_eq!(mime_for_image(Path::new("preview.png")), "image/png");
+        assert_eq!(mime_for_image(Path::new("preview.webp")), "image/webp");
+
+        let registry = PreviewRegistry::default();
+        let bad_req = Request::builder()
+            .uri("https://frameui.localhost/preview/..%2Fsecret.png")
+            .body(Vec::new())
+            .unwrap();
+        let resp = serve_ui_request(&registry, &bad_req);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let missing_req = Request::builder()
+            .uri("https://frameui.localhost/preview/nonexistent")
+            .body(Vec::new())
+            .unwrap();
+        let resp2 = serve_ui_request(&registry, &missing_req);
+        assert_eq!(resp2.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn serves_embedded_ui_assets_and_registered_preview() {
+        let dir = std::env::temp_dir().join("frame_ui_proto_test");
+        let _ = fs::create_dir_all(&dir);
+        let gif = dir.join("preview.gif");
+        let sample = b"GIF89a";
+        fs::write(&gif, sample).unwrap();
+
+        let registry = PreviewRegistry::default();
+        let mut map = HashMap::new();
+        map.insert("item_0".to_string(), gif.clone());
+        registry.replace_all(map);
+
+        let html_req = Request::builder()
+            .uri("https://frameui.localhost/index.html")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, &html_req).status(),
+            StatusCode::OK
+        );
+
+        let prev_req = Request::builder()
+            .uri("https://frameui.localhost/preview/item_0")
+            .body(Vec::new())
+            .unwrap();
+        let prev_resp = serve_ui_request(&registry, &prev_req);
+        assert_eq!(prev_resp.status(), StatusCode::OK);
+        assert_eq!(
+            prev_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/gif"
+        );
+        assert_eq!(&prev_resp.body()[..], sample);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

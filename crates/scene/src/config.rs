@@ -51,6 +51,10 @@ pub struct AppSettings {
     /// Per-monitor wallpaper assignments keyed by Windows display device name
     /// (e.g. `\\.\DISPLAY1`) or `"default"` fallback.
     pub monitors: BTreeMap<String, MonitorWallpaperAssignment>,
+    /// Persistent per-wallpaper user property overrides keyed by normalized wallpaper path
+    /// (lowercase forward-slash path) so customizations survive switching between wallpapers.
+    #[serde(default)]
+    pub wallpaper_properties: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl Default for AppSettings {
@@ -67,6 +71,7 @@ impl Default for AppSettings {
             we_assets_override: None,
             extra_library_dirs: Vec::new(),
             monitors: BTreeMap::new(),
+            wallpaper_properties: BTreeMap::new(),
         }
     }
 }
@@ -154,6 +159,48 @@ impl AppSettings {
             .or_else(|| self.monitors.get("default"))
     }
 
+    /// Returns merged user property overrides for `wallpaper_path` (checking both
+    /// `wallpaper_properties` and any matching monitor assignment).
+    #[must_use]
+    pub fn property_overrides_for_path(&self, wallpaper_path: &Path) -> BTreeMap<String, Value> {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let mut merged = BTreeMap::new();
+        for assignment in self.monitors.values() {
+            if normalize_wallpaper_key(&assignment.wallpaper_path) == key {
+                for (k, v) in &assignment.property_overrides {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(saved) = self.wallpaper_properties.get(&key) {
+            for (k, v) in saved {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
+
+    /// Saves per-wallpaper property overrides for `wallpaper_path` and mirrors them onto
+    /// any monitor currently assigned to that wallpaper.
+    pub fn set_property_overrides_for_path(
+        &mut self,
+        wallpaper_path: &Path,
+        overrides: BTreeMap<String, Value>,
+    ) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        if overrides.is_empty() {
+            self.wallpaper_properties.remove(&key);
+        } else {
+            self.wallpaper_properties
+                .insert(key.clone(), overrides.clone());
+        }
+        for assignment in self.monitors.values_mut() {
+            if normalize_wallpaper_key(&assignment.wallpaper_path) == key {
+                assignment.property_overrides = overrides.clone();
+            }
+        }
+    }
+
     fn sanitize(&mut self) {
         self.target_fps = self.target_fps.clamp(1, 240);
         self.master_volume = self.master_volume.min(100);
@@ -161,6 +208,14 @@ impl AppSettings {
             self.version = SETTINGS_SCHEMA_VERSION;
         }
     }
+}
+
+/// Normalizes a filesystem path into a case-insensitive forward-slash lookup key.
+#[must_use]
+pub fn normalize_wallpaper_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']).replace('\\', "/");
+    trimmed.to_ascii_lowercase()
 }
 
 #[cfg(test)]

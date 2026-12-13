@@ -253,7 +253,32 @@ cargo run --release -p frame-tools -- run-app C:\Windows\System32\charmap.exe
 ```
 
 ### Checklist
-- [ ] **Stray Feline (`3085606089`) baseline & glow**: Confirm the crisp white horizontal baseline (`Solid`) now sits right underneath the 16 top-right audio bars, and the Artist/Title text + audio bars + cat whiskers have the warm golden `general.bloom` glow.
-- [ ] **System Tray icon**: Look in the Windows taskbar notification area (bottom-right) while `run-wallpaper` is running; right-click the tray icon and verify **Pause/Resume Wallpaper**, **Mute/Unmute Audio**, **Reload Wallpaper**, and **Exit frame-rust** all work cleanly and remove the tray icon on exit.
-- [ ] **Persistent config (`--save`)**: Running `run-wallpaper` with no arguments relaunches your saved wallpaper with saved FPS/volume/mute settings.
-- [ ] **Application wallpaper (`run-app`)**: The application window embeds framelessly behind your clickable desktop icons, disappears from Alt-Tab / taskbar, and exits completely with zero leftover processes when you click tray **Exit** or press `Ctrl-C`.
+- [x] **Stray Feline (`3085606089`) baseline & glow**: Verified by owner.
+- [x] **System Tray icon**: Verified by owner.
+- [x] **Persistent config (`--save`)**: Verified by owner.
+- [x] **Application wallpaper (`run-app`)**: Verified by owner.
+
+---
+
+## Phase 6 — Desktop Manager GUI (`frame-ui`) & General Particle Perspective Fix
+
+Build both `frame-tools` (background worker) and `frame-ui` (desktop manager) in release mode, then launch `frame-ui`:
+
+```powershell
+# 1. Build both release binaries (required once so frame-ui finds target\release\frame-tools.exe):
+cargo build --release -p frame-tools -p frame-ui
+
+# 2. Launch the full desktop GUI (auto-resumes your saved wallpaper, opens the library window + tray icon):
+.\target\release\frame-ui.exe
+
+# Optional: start minimized directly into the system tray (0 MB UI RAM):
+.\target\release\frame-ui.exe --minimized
+```
+
+### Checklist
+- [ ] **Visual Craft & Library Grid**: Window opens with dark native Windows titlebar, matte graphite Wallpaper Engine–style layout (zero AI-slop aesthetics), animated `.gif` thumbnails for your 33 Steam Workshop & preset wallpapers, instant search (`/`), type filters (`All / Scene / Video / Web / App`), `Audio` filter, and sorting.
+- [ ] **Switching & Applying Wallpapers**: Double-click any wallpaper (or click a tile -> **Apply Wallpaper**) to switch cleanly between Scene (`3085606089`, `2447397404`, `1959836574`), Video (`1498197700`), and Web (`1373816444`) wallpapers with zero GPU/RAM leaks.
+- [ ] **Dynamic Property Editor**: Select `Stray Feline` (`3085606089`) or `Lofi Cabin` (`2447397404`), tweak a slider/toggle/color in the right-hand **Properties** panel, click **Apply Properties**, and confirm the live wallpaper updates immediately (and **Reset Defaults** restores defaults).
+- [ ] **General Particle Perspective Fix (`3085606089`)**: Verify rain streaks now show natural 3D depth separation (fast close-up foreground streaks + distant fine drizzle) matching WE's `perspectiveoverridefov: 95°`.
+- [ ] **Displays & Settings Tabs**: Check **Displays** shows your real monitor resolution/DPI topology; check **Settings** saves FPS (`15/30/60/120`), Master Volume, GPU profile, and Pause rules atomically and applies them live.
+- [ ] **Close-to-Tray 0 MB UI RAM & Clean Exit**: Click the window's `X` close button -> the UI closes cleanly to the system tray while your wallpaper keeps running (check Task Manager: WebView2 UI memory disappears!). Double-click the tray icon (or right-click -> **Open frame-rust**) to reopen instantaneously; right-click tray -> **Exit frame-rust** to stop everything cleanly with zero leftover processes.
