@@ -204,3 +204,27 @@ cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\st
 - [ ] **Stray Feline (`3085606089`) parity & audio**: Rain streaks fall quickly and naturally (no slow over-stretched streaks), cat head sway & blinking run smoothly, and audio-reactive bars respond when music is playing (and stay cleanly out of the way when silent).
 - [ ] **Forest (`1959836574`) parity**: Original deep teal tones, subtle mist/fog, small crisp leaves, and delicate pinpoint fireflies on the right match Wallpaper Engine closely.
 - [ ] **Efficiency & pause**: CPU/GPU stays low on iGPU (`AMD Radeon 780M`), dGPU stays `0%`, non-audio scenes (`2447397404`, `1959836574`) do not open WASAPI loopback, and maximizing any window drops GPU usage to `0%`.
+
+---
+
+## Phase 4f — Windows SMTC Media Integration, Scene Sound (`rodio`), Scripted Effect Uniforms, Lights & 3D Camera
+
+Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell (`Ctrl-C` to exit live desktop tests):
+
+```powershell
+# 1. Lofi Rainy Cabin (2447397404): Live ambient Lofi MP3 soundtrack (rodio) + live clock + 27 effects + rain & leaves
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30
+
+# 1b. Same scene with custom volume (35%) or completely muted:
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30 --volume 35
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30 --mute
+
+# 2. Stray Feline (3085606089): Live Windows SMTC song Title + Artist display + audio bars + direct-swapchain final pass!
+#    Start playing a song on Spotify, YouTube (Chrome/Edge), or any Windows media player while running!
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\3085606089" --fps 30
+```
+
+### Checklist
+- [ ] **Lofi Cabin (`2447397404`) ambient sound & auto-pause**: The embedded Lofi MP3 track plays smoothly at default volume, respects `--volume 35` and `--mute`, pauses automatically when you maximize any window (and resumes cleanly when you unmaximize), and stops immediately on `Ctrl-C`.
+- [ ] **Stray Feline (`3085606089`) Windows SMTC media metadata**: When playing a track in Spotify / Chrome / Edge / Media Player, the scene's `Artist Name` and `Media Title` text layers update automatically with the live song info and hide/fade cleanly when paused or stopped; `Simple_Audio_Bars` opacity script reacts smoothly to live audio.
+- [ ] **No stutter / low GPU & RAM**: Confirm `frame-tools.exe` stays well below real Wallpaper Engine in both RAM and GPU on iGPU, and dragging windows across the desktop never causes stutter or false pausing.

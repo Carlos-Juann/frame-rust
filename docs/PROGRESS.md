@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Phase 4e (`frame-audio` WASAPI Loopback FFT + `frame-script` `rquickjs` SceneScript Runtime + `fontdue` `Text` Layers + Full Audio-Bar Shader Parity)** — Complete & Verified visually and via CI (`67/67` tests, `0` warnings) across `2447397404` (Lofi Cabin: live local clock `"13:35"` tilted on window pane + 27/27 effects + 2 particles), `3085606089` (Stray Feline: `9/9` effects / `15/15` passes / `0` skipped including live WASAPI `Simple_Audio_Bars`, 21-bone puppet + `"Head sway"` SceneScript, 2 text layers, 6 active scripts, `uses_audio=true`), and `1959836574` (11-particle Forest: `12/12` layers, `0` skipped, zero script/audio overhead). Awaiting owner's live desktop verification before starting the next phase.
+- **Milestone: Phase 4f (Windows SMTC Media Integration + `rodio` Scene Sound Layers + Scripted Effect Uniforms & `thisScene.getLayer` + Dynamic Lights & 3D Perspective Camera + Direct Swapchain Final Pass)** — Complete & Verified via CI (`73/73` tests, `0` warnings), headless PNG visual inspection, and live 30 FPS RAM/GPU benchmarks across `2447397404` (`skipped=0`, `sounds=1`, `36.6 MB` WS / `233.1 MB` Private), `3085606089` (`9/9` effects, `15/15` passes, `7` scripts, `uses_audio=true`, `uses_media=true`, `44.0 MB` WS / `217.7 MB` Private, `14.65%` 3D GPU), `1959836574` (`12/12` layers, `skipped=0`, `18.1 MB` WS / `139.0 MB` Private, `5.4%` 3D GPU), and `3477054430` (`lights=4`, perspective camera). Awaiting owner's live desktop verification before starting Phase 5.
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -35,16 +35,23 @@
     - **Measured vs `wallpaper64.exe` (`202.3 MB` WS / `308.6 MB` Private)**: `3085606089` `38.9 MB` WS / `217.7 MB` Private (`3D GPU 13.8%`), `2447397404` `36.4 MB` WS / `233.9 MB` Private (`load 206 ms`), `1959836574` `18.0 MB` WS / `139.6 MB` Private (`3D GPU 3.8%`) — beating Wallpaper Engine in both Working Set and Private Commit across every scene.
     - Unclamped `rainperspective` close-up perspective scaling (`persp` up to `3.1×`) and `raw_speed * length` / `0.65 * size` `spritetrail` width for snappier, fuller cat rain streaks (`3085606089`).
 
+  - **Live Stutter & False-Pause Fixes (`ab7f1c6`)**: Replaced 1000 Hz `WM_INPUT` wakeups in `run-scene` with per-frame 30 Hz `GetCursorPos` + strict `now >= next_frame` gating, and hardened `sample_maximized_monitors` against Windows 11 Snap/drag/transparent/tool/owned overlays (verified live by owner: ahead of real Wallpaper Engine in both RAM and GPU with zero drag stutter).
+- **Phase 4f (Remaining Scene Engine Features & Final GPU Polish — `ADR-016`)**:
+  - **Windows SMTC Media Integration (`crates/audio/src/media.rs`)**: WinRT `GlobalSystemMediaTransportControlsSessionManager` background MTA monitor with lock-free `AtomicU64` revision gating; wired lazily into `SceneScriptEngine` (`mediaPropertiesChanged` / `mediaPlaybackChanged`), `run-scene`, and `run-web` (`supportsmultimedia`).
+  - **Scene Ambient Sound Layers (`crates/audio/src/sound.rs`, `rodio v0.23.0`)**: Pure-Rust MP3/Vorbis/WAV/FLAC playback for `kind=Sound` scene objects (`loop`/`random`/`single`, per-layer volume), auto-pausing in sync with `DesktopHost` monitor pause, with `--mute` and `--volume <0..100>` CLI controls. `2447397404` now loads with `skipped=0` and `sounds=1`.
+  - **Scripted Effect Uniforms & `thisScene.getLayer(name)`**: Pre-registered all named scene objects in `__weLayers` before script `init()` and compiled inline `constantshadervalues.*.script` overrides (unlocking `Simple_Audio_Bars` opacity script on `3085606089` -> `7` active scripts).
+  - **Dynamic Lights (`kind=Light`) & 3D Perspective Camera**: Wired `g_LightsPosition[4]`, `g_LightsColorPremultiplied[3]` (with light 3 packed in `.w`), `g_LightAmbientColor`, `g_LightSkylightColor`, `g_EyePosition`, `std140` `g_NormalModelMatrix`, and `orthogonalprojection == null` right-handed perspective camera (`Mat4::look_at_rh` + `Mat4::perspective_wgpu_rh`).
+  - **Direct Swapchain Final Pass (`PassTarget::FinalSwapchain`)**: Trailing unconditional fullscreen compose passes render directly into `target_view` with `LoadOp::DontCare`, eliminating the extra `scene_blit` pass.
+
 ## Next Up
-1. Owner live desktop verification of Phase 4e (`probe-audio`, `2447397404` live clock, `3085606089` live WASAPI audio bars + cat puppet + SceneScript, `1959836574` forest, and `run-web` with live audio).
-2. **Next Milestone (Phase 5 / Application Wallpapers + UI / Remaining Scene Features — after owner decision on `PD-006`)**:
-   - **Windows SMTC (System Media Transport Controls) Media Integration**: Feed live playing track title/artist/playback state into SceneScript `mediaPropertiesChanged` / `mediaPlaybackChanged` and Web API `wallpaperRegisterMediaPropertiesListener` (so `3085606089` displays live Spotify/YouTube song artist & title!).
-   - **Scene Sound Layers (`kind=Sound`)** & **Puppet `puppettexturechannels` (`Blink Texture`)** & **Dynamic Lights (`kind=Light`) / 3D Perspective Camera (`3477054430`)**.
-   - **Application Wallpapers** & **Desktop GUI (`frame-ui`, `PD-006`: `egui` vs Tauri)**.
+1. Owner live desktop verification of Phase 4f (`2447397404` live Lofi ambient soundtrack + auto-pause + `--volume`/`--mute`; `3085606089` live Spotify/YouTube SMTC Artist/Title display + audio-reactive bars).
+2. **Phase 5 — Application Wallpapers, System Tray & Persistent Configuration**:
+   - Application wallpaper embedding (`type: "application"`, spawning & reparenting Win32 app windows cleanly behind desktop icons with crash/exit recovery).
+   - System tray icon + quick pause/mute/reload/exit menu, Steam Workshop library discovery & persistent user settings (`settings.json` per-monitor wallpaper assignments, per-wallpaper user property overrides, FPS/volume/pause rules).
+3. **Phase 6 — Desktop GUI (`frame-ui`, `PD-006`)**:
+   - Flawless, native-feeling library & per-wallpaper property editor modeled closely on Wallpaper Engine's UI (non-AI-looking layout, thumbnails, search/filter, monitor picker, live property sliders/color pickers).
 
 ## Known Bugs & Open Risks
-- **Still deferred to later stages (explicitly skipped & reported)**:
-  - **Windows SMTC Media Integration**: Media scripts (`Artist Name`, `Media Title`) execute cleanly and stay cleanly hidden until live OS media metadata is wired.
-  - **Sound layers (`kind=Sound`)**, **Dynamic lights (`kind=Light`)**, and **3D camera/perspective `.mdl` scenes** (e.g. `3477054430`).
-  - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred until texture-channel blending pass is wired.
-  - **SceneScript cross-layer references (`thisScene.getLayer(...)`) & effect pass uniform scripts (`constantshadervalues.*.script`)**: currently stubbed safely (`getLayer` returns `null`); per-layer and puppet-blend scripts run live.
+- **Still deferred (explicitly reported, never silent)**:
+  - **WE 3D FBX / deferred-shadow `.model` scenes (`objects[].model`, e.g., `3477054430`'s 5 3D mesh objects)**: Perspective camera and 4 lights load cleanly, while standalone 3D `.model` mesh nodes (`kind=Other`) remain skipped (separate 3D mesh/depth-buffer subsystem if prioritized later).
+  - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred (eye blinking on `3085606089` already animates via `Blink Puppet` skeletal rig).

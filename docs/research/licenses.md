@@ -2,7 +2,7 @@
 
 This file records the verified license of every external project we study and flags licensing implications for planned runtime dependencies. Always check a project's `LICENSE` before studying or depending on it.
 
-Last verified: **2026-12-11**.
+Last verified: **2026-12-13**.
 
 ---
 
@@ -18,17 +18,17 @@ Last verified: **2026-12-11**.
 
 ---
 
-## 2. Planned Dependency License Watch-List (For Future Phases)
+## 2. Adopted & Planned Dependency License Audit
 
-Before adding any crate via `cargo add`, verify its exact version and license on `crates.io` / `docs.rs` and record the decision in `DECISIONS.md`.
+Project license (confirmed by owner): **`MIT OR Apache-2.0`**. Every crate added via `cargo add` is audited below and recorded in `DECISIONS.md`.
 
-| Planned Component | Candidate Crates / Libraries | Expected License | Important Licensing Notes |
-|---|---|---|---|
-| Win32 / COM bindings | `windows` or `windows-sys` | MIT OR Apache-2.0 | Permissive; safe for any project license. |
-| GPU / Shader translation | `wgpu`, `naga` | MIT OR Apache-2.0 | Permissive; core graphics stack. |
-| Video playback (Phase 2) | `libmpv` (C library) + `libmpv2` (Rust crate) | `libmpv`: **LGPL-2.1+** (ONLY if built with GPL disabled; many Windows prebuilts enable GPL codecs/filters!) / `libmpv2`: **LGPL-2.1** | **Requires owner decision!** Dynamic linking to an LGPL-only `mpv-2.dll` is required to avoid GPL copyleft, AND statically linking an LGPL Rust wrapper crate (`libmpv2`) has LGPL relinking/notice obligations unless we write our own thin MIT/Apache FFI binding loaded dynamically via `libloading` against an LGPL `mpv-2.dll`. |
-| WebView2 host (Phase 3) | `wry` or `webview2-com` | `wry`: Apache-2.0 OR MIT / `webview2-com`: MIT | Permissive; WebView2 runtime ships with Windows 10/11. |
-| SceneScript JS engine | `boa_engine` vs `rquickjs` | `boa_engine`: Unlicense OR MIT / `rquickjs` + QuickJS: MIT | Both permissive; choose via benchmark in SceneScript phase. |
-| UI Framework (later) | `egui` / `eframe` vs `tauri` | MIT OR Apache-2.0 | Both permissive; owner decision deferred. |
-
-> **Action Item for Owner**: Confirm the target license for `frame-rust` itself (currently placeholder `MIT OR Apache-2.0` in root `Cargo.toml`) and note the `libmpv` LGPL vs GPL build distinction before Phase 2 starts.
+| Component | Adopted / Candidate Crate | Verified Version | Verified License | Licensing Notes |
+|---|---|---|---|---|
+| Win32 / COM / WinRT | `windows` | `0.101.0` | `MIT OR Apache-2.0` | Permissive; covers Progman/WorkerW, DPI, WASAPI loopback, and WinRT SMTC (`Media_Control`). |
+| GPU & Shader Translation | `wgpu`, `naga` | `31.0.1` | `MIT OR Apache-2.0` | Permissive; DX12 DirectComposition + Vulkan fallback + GLSL 450 -> WGSL. |
+| Video Playback (Phase 2) | `libloading` + thin FFI loader against `libmpv-2.dll` | `0.8.x` | `ISC` (loader) / **LGPL-2.1+** (dynamic DLL) | **LGPL-safe dynamic loading**: `frame-video` contains zero GPL/LGPL Rust code and dynamically loads the user's LGPL-only `libmpv-2.dll` at runtime (never bundled in git). |
+| WebView2 Host (Phase 3) | `wry` | `0.58.2` | `Apache-2.0 OR MIT` | Permissive; uses OS-provided WebView2 Runtime on Windows 10/11. |
+| SceneScript JS Engine (Phase 4e) | `rquickjs` (QuickJS-NG) | `0.15.0` | `MIT` | Permissive; selected over `boa_engine` via `PD-005` benchmark (`0.35 µs/call`, 4 crates). |
+| Text Rasterization (Phase 4e) | `fontdue` | `0.9.5` | `MIT OR Apache-2.0 OR Zlib` | Permissive pure-Rust TTF/OTF rasterizer. |
+| Scene Ambient Audio (Phase 4f) | `rodio` (+ `cpal`, `symphonia` pure-Rust codecs) | `rodio 0.23.0` (`symphonia 0.5.5`, `cpal 0.18.2`) | `rodio`: `MIT OR Apache-2.0`; `cpal`: `Apache-2.0`; `symphonia`: **`MPL-2.0`** | `MPL-2.0` is weak file-level copyleft and is compatible with `MIT OR Apache-2.0` binaries as long as unmodified `symphonia` source files remain under MPL-2.0 (standard Cargo dependency usage). Pure-Rust MP3/Vorbis/WAV/FLAC decoding with zero external C DLLs. |
+| UI Framework (Phase 6 — `PD-006`) | `egui` / `eframe` vs `tauri` | TBD | `MIT OR Apache-2.0` | Both permissive; to be chosen in Phase 6 after Phase 5 completes. |
