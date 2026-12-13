@@ -369,6 +369,9 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
         WallpaperType::Web => {
             fwd.push("--fps".into());
             fwd.push(fps.to_string());
+            if muted || volume == 0 {
+                fwd.push("--mute".into());
+            }
             forward_common_flags(flag_args, &mut fwd);
             phase3::cmd_run_web(&fwd)
         }

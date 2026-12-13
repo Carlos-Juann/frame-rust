@@ -829,7 +829,43 @@
     document.getElementById("btn-apply").textContent = isRunningThis ? "Re-apply Wallpaper" : "Apply Wallpaper";
     document.getElementById("btn-stop").disabled = state.status.state === "stopped";
 
+    renderWallpaperAudioControl(wp);
     renderPropertiesEditor(wp);
+  }
+
+  function renderWallpaperAudioControl(wp) {
+    const card = document.getElementById("wp-audio-card");
+    const supportsAudio = wp.wallpaperType === "Scene" || wp.wallpaperType === "Video" || wp.wallpaperType === "Web";
+    card.hidden = !supportsAudio;
+    if (!supportsAudio) return;
+
+    const enabledInp = document.getElementById("wp-audio-enabled");
+    const subEl = document.getElementById("wp-audio-sub");
+    const volRow = document.getElementById("wp-audio-vol-row");
+    const volInp = document.getElementById("wp-audio-vol");
+    const volVal = document.getElementById("wp-audio-vol-val");
+
+    const globalMuted = Boolean(state.settings && state.settings.muted);
+    const isEnabled = !wp.audioMuted;
+    const effectiveVol = wp.audioVolume != null
+      ? Number(wp.audioVolume)
+      : Number((state.settings && state.settings.masterVolume != null) ? state.settings.masterVolume : 100);
+
+    enabledInp.checked = isEnabled;
+    volInp.value = String(effectiveVol);
+    volVal.textContent = `${effectiveVol}%`;
+    updateSliderFill(volInp);
+    volRow.classList.toggle("is-muted-row", !isEnabled);
+
+    if (wp.audioMuted) {
+      subEl.textContent = "Muted for this wallpaper";
+    } else if (globalMuted) {
+      subEl.textContent = "Global audio is muted in toolbar";
+    } else if (wp.audioVolume != null) {
+      subEl.textContent = `Custom wallpaper volume (${effectiveVol}%)`;
+    } else {
+      subEl.textContent = "Enable music & sound effects";
+    }
   }
 
   function renderPropertiesEditor(wp) {
@@ -1368,6 +1404,48 @@
       const wp = selectedWallpaper();
       if (!wp) return;
       post({ cmd: "saveWallpaperProperties", path: wp.path, overrides: state.draftProps, apply_now: true });
+    });
+
+    const wpAudioEnabled = document.getElementById("wp-audio-enabled");
+    const wpAudioVol = document.getElementById("wp-audio-vol");
+    const wpAudioVolVal = document.getElementById("wp-audio-vol-val");
+    const wpAudioVolRow = document.getElementById("wp-audio-vol-row");
+
+    wpAudioEnabled.addEventListener("change", () => {
+      const wp = selectedWallpaper();
+      if (!wp) return;
+      const muted = !wpAudioEnabled.checked;
+      wpAudioVolRow.classList.toggle("is-muted-row", muted);
+      post({
+        cmd: "saveWallpaperAudio",
+        path: wp.path,
+        muted,
+        volume: wp.audioVolume != null ? wp.audioVolume : null,
+        apply_now: true,
+      });
+    });
+
+    wpAudioVol.addEventListener("input", () => {
+      wpAudioVolVal.textContent = `${wpAudioVol.value}%`;
+      updateSliderFill(wpAudioVol);
+    });
+
+    wpAudioVol.addEventListener("change", () => {
+      const wp = selectedWallpaper();
+      if (!wp) return;
+      const vol = Math.max(0, Math.min(100, Number(wpAudioVol.value) || 0));
+      const muted = !wpAudioEnabled.checked || vol === 0;
+      if (vol === 0) {
+        wpAudioEnabled.checked = false;
+        wpAudioVolRow.classList.add("is-muted-row");
+      }
+      post({
+        cmd: "saveWallpaperAudio",
+        path: wp.path,
+        muted,
+        volume: vol,
+        apply_now: true,
+      });
     });
 
     document.getElementById("btn-reset-props").addEventListener("click", () => {

@@ -381,6 +381,7 @@ impl WallpaperSupervisor {
             return Err(msg);
         }
 
+        let (effective_volume, effective_muted) = settings.effective_audio_for_path(wallpaper_path);
         let mut cmd = Command::new(&self.worker_exe);
         cmd.arg("run-wallpaper")
             .arg(wallpaper_path)
@@ -388,11 +389,11 @@ impl WallpaperSupervisor {
             .arg("--fps")
             .arg(settings.target_fps.to_string())
             .arg("--volume")
-            .arg(settings.master_volume.to_string());
+            .arg(effective_volume.to_string());
         if monitor_key != "default" {
             cmd.arg("--monitor").arg(monitor_key);
         }
-        if settings.muted {
+        if effective_muted {
             cmd.arg("--mute");
         } else {
             cmd.arg("--unmute");

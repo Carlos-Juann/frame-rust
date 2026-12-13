@@ -433,7 +433,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut media_rev = 0u64;
     let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
     let sound_specs = bundle.renderer.take_sound_specs();
-    let mut sound_player = (!synthetic && !sound_specs.is_empty())
+    // Skip spinning up the sound decoding/playback thread completely when managed by `frame-ui`
+    // (`--no-tray`) and muted/zero-volume — zero extra RAM and CPU.
+    let spawn_sound =
+        !synthetic && !sound_specs.is_empty() && !(no_tray && (muted || volume_pct == 0));
+    let mut sound_player = spawn_sound
         .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
     let scene_label = scene_path
         .file_name()

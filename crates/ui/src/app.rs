@@ -690,6 +690,53 @@ impl UiApp {
                     message: "Properties reset to defaults".into(),
                 }));
             }
+            UiRequest::SaveWallpaperAudio {
+                path,
+                muted,
+                volume,
+                apply_now,
+            } => {
+                let wp_path = PathBuf::from(&path);
+                self.settings
+                    .set_audio_override_for_path(&wp_path, muted, volume);
+                let save_res = self.settings.save(&self.config_path);
+                self.sync_library_overrides();
+
+                let mut reload_err = None;
+                if apply_now.unwrap_or(true)
+                    && self
+                        .supervisor
+                        .has_active_path(&normalize_wallpaper_key(&wp_path))
+                    && let Err(e) = self.supervisor.reload(&self.settings)
+                {
+                    reload_err = Some(e);
+                }
+
+                let toast = if let Err(e) = save_res {
+                    Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    })
+                } else if let Some(e) = reload_err {
+                    Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    })
+                } else {
+                    let msg = if muted {
+                        "Wallpaper audio muted".to_string()
+                    } else if let Some(v) = volume {
+                        format!("Wallpaper audio set to {v}%")
+                    } else {
+                        "Wallpaper audio enabled".to_string()
+                    };
+                    Some(UiToast {
+                        kind: "ok".into(),
+                        message: msg,
+                    })
+                };
+                self.push_state_to_ui(toast);
+            }
             UiRequest::SaveSettings {
                 target_fps,
                 master_volume,
@@ -902,9 +949,11 @@ impl UiApp {
 
     fn sync_library_overrides(&mut self) {
         for item in &mut self.library {
-            item.overrides = self
-                .settings
-                .property_overrides_for_path(std::path::Path::new(&item.path));
+            let p = std::path::Path::new(&item.path);
+            item.overrides = self.settings.property_overrides_for_path(p);
+            let audio_ov = self.settings.audio_override_for_path(p);
+            item.audio_muted = audio_ov.muted;
+            item.audio_volume = audio_ov.volume;
         }
     }
 

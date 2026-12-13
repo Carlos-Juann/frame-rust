@@ -101,6 +101,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
+    let muted = has_flag(flag_args, "--mute") || synthetic;
     let mut views: HashMap<String, WebWallpaperView> = HashMap::new();
     for win in host.windows() {
         let cfg = WebWallpaperConfig {
@@ -112,6 +113,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             language: "en-us".to_string(),
             project: project.clone(),
             devtools,
+            muted,
         };
         let view = WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
         views.insert(win.monitor().device_name.clone(), view);
@@ -137,6 +139,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         project.as_ref(),
         target_fps,
         devtools,
+        muted,
         max_seconds,
         &stop,
     )?;
@@ -228,6 +231,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             language: "en-us".to_string(),
             project,
             devtools: false,
+            muted: true,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -282,6 +286,7 @@ fn run_web_event_loop(
     project: Option<&frame_scene::WallpaperProject>,
     target_fps: u32,
     devtools: bool,
+    muted: bool,
     max_seconds: Option<u64>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -337,6 +342,7 @@ fn run_web_event_loop(
                         language: "en-us".to_string(),
                         project: project.cloned(),
                         devtools,
+                        muted,
                     };
                     let view =
                         WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;

@@ -237,6 +237,27 @@
                 <span class="section-heading">Properties</span>
                 <span class="props-count" id="props-count"></span>
               </div>
+
+              <div class="wp-audio-card" id="wp-audio-card" hidden>
+                <div class="prop-row">
+                  <div class="prop-label-col">
+                    <div class="prop-label">Wallpaper Audio</div>
+                    <div class="prop-sub" id="wp-audio-sub">Enable music &amp; sound effects</div>
+                  </div>
+                  <label class="win-toggle">
+                    <input type="checkbox" id="wp-audio-enabled" checked />
+                    <span class="win-toggle-track"></span>
+                  </label>
+                </div>
+                <div class="prop-row is-stacked" id="wp-audio-vol-row">
+                  <div class="prop-label">Volume</div>
+                  <div class="prop-slider-wrap">
+                    <input type="range" class="win-slider" id="wp-audio-vol" min="0" max="100" step="1" value="100" />
+                    <span class="mono-val" id="wp-audio-vol-val">100%</span>
+                  </div>
+                </div>
+              </div>
+
               <div class="props-list" id="props-list"></div>
               <div class="props-footer" id="props-footer" hidden>
                 <button class="win-btn-accent btn-sm" id="btn-save-props">Apply Changes</button>

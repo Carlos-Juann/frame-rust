@@ -53,6 +53,8 @@ pub struct WebWallpaperConfig {
     pub project: Option<WallpaperProject>,
     /// Enable WebView2 DevTools (default `false` for lower memory/overhead).
     pub devtools: bool,
+    /// Mute Chromium/WebView2 audio playback for this web wallpaper.
+    pub muted: bool,
 }
 
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
@@ -100,7 +102,7 @@ impl WebWallpaperView {
             size: PhysicalSize::new(config.width.max(1), config.height.max(1)).into(),
         };
 
-        let webview = WebViewBuilder::new()
+        let mut builder = WebViewBuilder::new()
             .with_bounds(bounds)
             .with_background_color((0, 0, 0, 255))
             .with_autoplay(true)
@@ -109,7 +111,11 @@ impl WebWallpaperView {
             .with_initialization_script(&preload_js)
             .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
                 serve_local_asset(&root_for_protocol, &req)
-            })
+            });
+        if config.muted {
+            builder = builder.with_additional_browser_args("--mute-audio");
+        }
+        let webview = builder
             .with_ipc_handler(move |req| {
                 if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
                     let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");

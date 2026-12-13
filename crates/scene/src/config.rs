@@ -14,6 +14,17 @@ use serde_json::Value;
 /// Current configuration schema version.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
+/// Per-wallpaper playback audio override stored under `AppSettings::wallpaper_audio`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WallpaperAudioOverride {
+    /// Mute this specific wallpaper's audio/music while keeping global audio unmuted.
+    #[serde(default)]
+    pub muted: bool,
+    /// Optional per-wallpaper volume percentage (`0..=100`); `None` inherits `master_volume`.
+    #[serde(default)]
+    pub volume: Option<u8>,
+}
+
 /// Wallpaper assignment and per-wallpaper user property overrides for one display.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MonitorWallpaperAssignment {
@@ -70,6 +81,10 @@ pub struct AppSettings {
     /// (lowercase forward-slash path) so customizations survive switching between wallpapers.
     #[serde(default)]
     pub wallpaper_properties: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Persistent per-wallpaper playback audio overrides (mute & optional volume) keyed by
+    /// normalized wallpaper path.
+    #[serde(default)]
+    pub wallpaper_audio: BTreeMap<String, WallpaperAudioOverride>,
 }
 
 impl Default for AppSettings {
@@ -93,6 +108,7 @@ impl Default for AppSettings {
             imported_wallpapers: Vec::new(),
             monitors: BTreeMap::new(),
             wallpaper_properties: BTreeMap::new(),
+            wallpaper_audio: BTreeMap::new(),
         }
     }
 }
@@ -222,6 +238,45 @@ impl AppSettings {
         }
     }
 
+    /// Returns the saved per-wallpaper audio override for `wallpaper_path` (default unmuted / inherit volume).
+    #[must_use]
+    pub fn audio_override_for_path(&self, wallpaper_path: &Path) -> WallpaperAudioOverride {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.wallpaper_audio.get(&key).cloned().unwrap_or_default()
+    }
+
+    /// Saves per-wallpaper audio mute and optional volume override for `wallpaper_path`.
+    pub fn set_audio_override_for_path(
+        &mut self,
+        wallpaper_path: &Path,
+        muted: bool,
+        volume: Option<u8>,
+    ) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let clamped_vol = volume.map(|v| v.min(100));
+        if !muted && clamped_vol.is_none() {
+            self.wallpaper_audio.remove(&key);
+        } else {
+            self.wallpaper_audio.insert(
+                key,
+                WallpaperAudioOverride {
+                    muted,
+                    volume: clamped_vol,
+                },
+            );
+        }
+    }
+
+    /// Resolves effective `(volume_0_to_100, muted)` for `wallpaper_path`, merging global and
+    /// per-wallpaper audio settings.
+    #[must_use]
+    pub fn effective_audio_for_path(&self, wallpaper_path: &Path) -> (u8, bool) {
+        let ov = self.audio_override_for_path(wallpaper_path);
+        let eff_vol = ov.volume.unwrap_or(self.master_volume).min(100);
+        let eff_muted = self.muted || ov.muted || eff_vol == 0;
+        (eff_vol, eff_muted)
+    }
+
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
     pub fn toggle_favorite(&mut self, wallpaper_path: &Path) -> bool {
         let key = normalize_wallpaper_key(wallpaper_path);
@@ -267,6 +322,11 @@ impl AppSettings {
     fn sanitize(&mut self) {
         self.target_fps = self.target_fps.clamp(1, 240);
         self.master_volume = self.master_volume.min(100);
+        for ov in self.wallpaper_audio.values_mut() {
+            if let Some(v) = ov.volume.as_mut() {
+                *v = (*v).min(100);
+            }
+        }
         if self.version == 0 {
             self.version = SETTINGS_SCHEMA_VERSION;
         }
@@ -316,5 +376,28 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn per_wallpaper_audio_override_merges_with_global_settings() {
+        let mut cfg = AppSettings {
+            master_volume: 80,
+            muted: false,
+            ..AppSettings::default()
+        };
+        let wp = Path::new(r"C:\Wallpapers\music_cat");
+        assert_eq!(cfg.effective_audio_for_path(wp), (80, false));
+
+        cfg.set_audio_override_for_path(wp, true, Some(35));
+        assert_eq!(cfg.effective_audio_for_path(wp), (35, true));
+
+        cfg.set_audio_override_for_path(wp, false, Some(35));
+        assert_eq!(cfg.effective_audio_for_path(wp), (35, false));
+
+        cfg.muted = true;
+        assert_eq!(cfg.effective_audio_for_path(wp), (35, true));
+
+        cfg.set_audio_override_for_path(wp, false, None);
+        assert!(cfg.wallpaper_audio.is_empty());
     }
 }

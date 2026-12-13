@@ -803,7 +803,11 @@ html, body {
 .prop-heading { margin-top: 8px; padding-bottom: 4px; border-bottom: 1px solid var(--stroke-subtle); font-size: 12px; font-weight: 600; color: var(--accent); }
 .prop-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; padding: 8px 10px; background: var(--card-fill); border: 1px solid var(--stroke-subtle); border-radius: 5px; }
 .prop-row.is-stacked { grid-template-columns: 1fr; gap: 7px; }
+.prop-label-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .prop-label { font-size: 12.5px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; }
+.prop-sub { font-size: 11px; color: var(--text-tertiary); }
+.wp-audio-card { display: flex; flex-direction: column; gap: 7px; }
+.wp-audio-card .is-muted-row { opacity: 0.48; pointer-events: none; }
 .prop-slider-wrap { display: flex; align-items: center; gap: 10px; }
 .mono-val { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
 .color-ctrl { display: inline-flex; align-items: center; gap: 8px; }

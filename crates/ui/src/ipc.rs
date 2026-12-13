@@ -59,6 +59,17 @@ pub enum UiRequest {
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
+    /// Save per-wallpaper audio mute and optional volume override (and reload if active).
+    SaveWallpaperAudio {
+        /// Wallpaper directory or file path.
+        path: String,
+        /// Mute this wallpaper's music/audio independently of global mute.
+        muted: bool,
+        /// Optional per-wallpaper volume (`0..=100`); `None` uses global `master_volume`.
+        volume: Option<u8>,
+        /// Immediately reload if this wallpaper is currently running.
+        apply_now: Option<bool>,
+    },
     /// Update global `AppSettings` and reload active wallpaper if needed.
     SaveSettings {
         /// Target FPS (`1..=240`).
@@ -218,6 +229,10 @@ pub struct UiWallpaperItem {
     pub properties: Vec<UiPropertyItem>,
     /// Saved overrides for this wallpaper (`key -> WE value`).
     pub overrides: BTreeMap<String, Value>,
+    /// Per-wallpaper playback audio mute flag (independent of global mute).
+    pub audio_muted: bool,
+    /// Optional per-wallpaper volume (`0..=100`); `None` inherits global `master_volume`.
+    pub audio_volume: Option<u8>,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -439,6 +454,8 @@ fn imported_path_to_ui(
             description: None,
             properties,
             overrides: settings.property_overrides_for_path(path),
+            audio_muted: settings.audio_override_for_path(path).muted,
+            audio_volume: settings.audio_override_for_path(path).volume,
         });
     }
 
@@ -485,6 +502,8 @@ fn imported_path_to_ui(
         description: None,
         properties: Vec::new(),
         overrides: BTreeMap::new(),
+        audio_muted: settings.audio_override_for_path(path).muted,
+        audio_volume: settings.audio_override_for_path(path).volume,
     })
 }
 
@@ -504,6 +523,7 @@ fn wallpaper_entry_to_ui(
     properties.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
 
     let overrides = settings.property_overrides_for_path(&entry.dir);
+    let audio_ov = settings.audio_override_for_path(&entry.dir);
     let description = entry
         .project
         .description
@@ -529,6 +549,8 @@ fn wallpaper_entry_to_ui(
         description,
         properties,
         overrides,
+        audio_muted: audio_ov.muted,
+        audio_volume: audio_ov.volume,
     }
 }
 
