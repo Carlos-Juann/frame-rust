@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use frame_audio::WasapiLoopbackCapture;
+use frame_audio::{SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
     enable_per_monitor_dpi_awareness, trim_process_working_set,
@@ -108,10 +108,15 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     println!("Particles  : loaded={}", r.particles_loaded);
     println!("Puppets    : loaded={}", r.puppets_loaded);
     println!(
-        "Text/Script: texts={}, scripts={}, uses_audio={}",
+        "Text/Script: texts={}, scripts={}, uses_audio={}, uses_media={}",
         r.texts_loaded,
         r.scripts_loaded,
-        renderer.uses_audio()
+        renderer.uses_audio(),
+        renderer.uses_media()
+    );
+    println!(
+        "Audio/Light: sounds={}, lights={}",
+        r.sounds_loaded, r.lights_loaded
     );
     for skip in &r.effects_skipped {
         println!("  [effect-skip] {skip}");
@@ -270,14 +275,14 @@ impl SceneRenderBundle {
     }
 }
 
-/// `frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf]`
+/// `frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf] [--mute] [--volume 0..100]`
 pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let scene_path = args
         .first()
         .filter(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .ok_or_else(|| {
-            "Usage: frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf]"
+            "Usage: frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf] [--mute] [--volume 0..100]"
                 .to_string()
         })?;
 
@@ -286,6 +291,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let synthetic = has_flag(args, "--synthetic");
     let high_perf = has_flag(args, "--high-perf");
     let no_pause = has_flag(args, "--no-pause") || synthetic;
+    let muted = has_flag(args, "--mute") || synthetic;
+    let volume_pct = parse_u64_flag(args, "--volume", 100).min(100);
     let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
 
     let dpi_status = enable_per_monitor_dpi_awareness();
@@ -336,7 +343,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         bundle.gpu.supports_bc_compression()
     );
     println!(
-        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, texts={}, scripts={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, texts={}, scripts={}, sounds={}, lights={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
         rep.ortho_size.0,
         rep.ortho_size.1,
         rep.rendered_layers,
@@ -347,17 +354,38 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         rep.puppets_loaded,
         rep.texts_loaded,
         rep.scripts_loaded,
+        rep.sounds_loaded,
+        rep.lights_loaded,
         rep.bc_textures,
         rep.uncompressed_textures,
         rep.we_shaders_compiled
     );
-    println!("Target FPS   : {fps} | Monitors: {}", bundle.surfaces.len());
+    println!(
+        "Target FPS   : {fps} | Monitors: {} | Audio: {} | Media(SMTC): {}",
+        bundle.surfaces.len(),
+        if muted {
+            "muted".to_string()
+        } else {
+            format!("{volume_pct}%")
+        },
+        bundle.renderer.uses_media()
+    );
     println!("Press Ctrl-C to exit cleanly.");
 
     let mut audio_capture = bundle
         .renderer
         .uses_audio()
         .then(WasapiLoopbackCapture::start);
+    let mut smtc_monitor = bundle.renderer.uses_media().then(SmtcMediaMonitor::start);
+    let mut media_rev = 0u64;
+    let sound_specs = bundle.renderer.take_sound_specs();
+    let mut sound_player = (!muted && volume_pct > 0 && !sound_specs.is_empty()).then(|| {
+        SceneSoundPlayer::start(
+            sound_specs,
+            (volume_pct as f32 / 100.0).clamp(0.0, 1.0),
+            false,
+        )
+    });
     let start = Instant::now();
     let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
     let pause_poll_interval = Duration::from_millis(500);
@@ -403,8 +431,13 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 drop(bundle);
                 bundle =
                     SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
+                // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
+                let _ = bundle.renderer.take_sound_specs();
             }
             if ev.all_monitors_paused() {
+                if let Some(ref mut sp) = sound_player {
+                    sp.set_paused(true);
+                }
                 paused_ticks += 1;
                 host.wait_for_events(250);
                 next_frame = Instant::now();
@@ -422,6 +455,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
         };
 
+        if let Some(ref mut sp) = sound_player {
+            sp.set_paused(false);
+        }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();
         next_frame = (next_frame + frame_interval).max(now);
@@ -429,6 +465,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         let elapsed = start.elapsed().as_secs_f32();
         if let Some(ref audio) = audio_capture {
             bundle.renderer.set_audio_spectrum(audio.snapshot());
+        }
+        if let Some(ref smtc) = smtc_monitor
+            && let Some(snap) = smtc.snapshot_if_changed(&mut media_rev)
+        {
+            bundle.renderer.dispatch_media(&snap);
         }
         let cursor = host.sample_cursor_now().cloned();
         let mut any_rendered = false;
@@ -457,6 +498,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Some(ref mut sp) = sound_player {
+        sp.stop();
+    }
+    if let Some(ref mut smtc) = smtc_monitor {
+        smtc.stop();
+    }
     if let Some(ref mut audio) = audio_capture {
         audio.stop();
     }

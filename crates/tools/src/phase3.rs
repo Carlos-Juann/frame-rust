@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use frame_audio::WasapiLoopbackCapture;
+use frame_audio::{
+    MediaPlaybackState as AudioMediaPlaybackState, SmtcMediaMonitor, WasapiLoopbackCapture,
+};
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
 };
@@ -270,6 +272,10 @@ fn run_web_event_loop(
     let mut last_pause_check = Instant::now();
     let audio_enabled = project.is_none_or(|p| p.general.supportsaudioprocessing);
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
+    let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
+    let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
+    let mut media_rev = 0u64;
+    let mut sent_media_status = false;
     let mut sent_silent_audio = true;
 
     while !stop.load(Ordering::Acquire) {
@@ -352,11 +358,44 @@ fn run_web_event_loop(
             }
         }
 
+        if let Some(ref smtc) = smtc_monitor
+            && !events.all_monitors_paused()
+            && let Some(snap) = smtc.snapshot_if_changed(&mut media_rev)
+        {
+            let web_state = match snap.state {
+                AudioMediaPlaybackState::Stopped => MediaPlaybackState::Stopped,
+                AudioMediaPlaybackState::Playing => MediaPlaybackState::Playing,
+                AudioMediaPlaybackState::Paused => MediaPlaybackState::Paused,
+            };
+            let props_ev = MediaPropertiesEvent {
+                title: snap.title,
+                artist: snap.artist,
+                sub_title: snap.sub_title,
+                album_title: snap.album_title,
+                album_artist: snap.album_artist,
+                genres: String::new(),
+                content_type: "music".to_string(),
+            };
+            for view in views.values() {
+                if !view.is_paused() {
+                    if !sent_media_status {
+                        let _ = view.push_media_status(true);
+                    }
+                    let _ = view.push_media_playback(web_state);
+                    let _ = view.push_media_properties(&props_ev);
+                }
+            }
+            sent_media_status = true;
+        }
+
         host.wait_for_events(if events.all_monitors_paused() {
             250
         } else {
             33
         });
+    }
+    if let Some(ref mut smtc) = smtc_monitor {
+        smtc.stop();
     }
     if let Some(ref mut audio) = audio_capture {
         audio.stop();
