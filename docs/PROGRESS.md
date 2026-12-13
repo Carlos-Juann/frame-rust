@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Phase 4d (Stage S4 Particle Systems + Stage S5 `.mdl` Puppet Mesh & Skeletal Animation)** — Complete & Verified visually and live on AMD Radeon 780M iGPU across `2447397404` (Lofi Cabin: 27 effects + rain & leaves particles), `1959836574` (11-particle Forest: light shafts, fog, fireflies, leaves), and `3085606089` (Stray Feline: 21-bone `.mdl` puppet assembly + blinking/ear/breathing/head-sway animation + `iris`/`foliagesway` effects + rain particles). Awaiting owner's live desktop verification before starting Phase 4e.
+- **Milestone: Phase 4e (`frame-audio` WASAPI Loopback FFT + `frame-script` `rquickjs` SceneScript Runtime + `fontdue` `Text` Layers + Full Audio-Bar Shader Parity)** — Complete & Verified visually and via CI (`67/67` tests, `0` warnings) across `2447397404` (Lofi Cabin: live local clock `"13:35"` tilted on window pane + 27/27 effects + 2 particles), `3085606089` (Stray Feline: `9/9` effects / `15/15` passes / `0` skipped including live WASAPI `Simple_Audio_Bars`, 21-bone puppet + `"Head sway"` SceneScript, 2 text layers, 6 active scripts, `uses_audio=true`), and `1959836574` (11-particle Forest: `12/12` layers, `0` skipped, zero script/audio overhead). Awaiting owner's live desktop verification before starting the next phase.
 
 ## Completed
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
@@ -24,15 +24,23 @@
     - Fixed `spritetrail` length formula (`p.size * clamp(speed * length, 1.0, max_length) * tex_aspect` matching WE `common_particles.h`), depth perspective scaling (`flags & 4`), steady-state rate capping (eliminating wave pulsing on `rainperspective` when `ov.count < 1`), `alpharandom` default `min = 0.0`, and `alphafade` default `fadeouttime = 0.5` (fixing overly bright forest fog).
     - Added generic HLSL->GLSL 450 compatibility rules in `we_shader.rs` (`mix(float, vecN, float)` overloads, `(a < b) * x -> float(a < b) * x`, `float x = texture(...) -> .r`, `vec3 fn(vec4)` wrapper overloads, `mul(mat3, vec3)` row-major matrix fix, VS `vec4` -> FS `vec2` varying width adapter, combo integer ternary `INVERT ? -> ((INVERT) != 0) ?`) + `g_TexelSize` + `projectlayer` composition recognition.
     - Verified visually & on live DX12 on `3085606089` (Stray Feline): **`effects=8 (14 passes), we_shaders=20, fallback=0`** (all visual post-processing effects including `bokeh_blur`, `ACES Tonemap`, `color_grading`, `sharpen_filter`, `lut_loader`, and `gradient_color` now run alongside elongated silky rain streaks and 21-bone GPU-skinned cat animation!).
+- **Phase 4e (`frame-audio` WASAPI Loopback FFT + `frame-script` SceneScript + `Text` Layers + Particle/Shader Parity)**:
+  - **Particle Visual Parity**: Aligned `in_ParticleSize = size * 0.5`, 50° vertical FOV perspective (`flags & 4`), and `spritetrail` velocity scaling (`raw_speed * speed_mult`) with Wallpaper Engine, visually restoring forest tones/leaf sizes/fireflies (`1959836574`) and snappy natural rain streaks (`3085606089`).
+  - **`frame-audio` (WASAPI Loopback + 1024-pt Stereo FFT)**: Zero-allocation radix-2 FFT + Hann window + 64-band logarithmic stereo spectrum (`crates/audio/src/fft.rs`) + RAII Windows WASAPI loopback capture (`crates/audio/src/wasapi.rs`) with silent-buffer sleep & device-change reconnect. Auto-enabled only when `SceneRenderer::uses_audio()` or Web `supportsaudioprocessing` is true. Added `frame-tools probe-audio`.
+  - **`frame-script` (Clean-Room WE SceneScript Runtime — `rquickjs v0.15.0`, resolving `PD-005`)**: Benchmarked `rquickjs v0.15.0` (`0.35 µs/call`, 5.2× faster, 4 crates) vs `boa_engine v0.22.0` (`1.85 µs/call`, ~150 crates). Implemented isolated per-property ES module factories with `WEMath`/`WEColor`/`WEVector`, `Vec2`/`Vec3`, `createScriptProperties()` + `scriptproperties` user-binding resolution, `engine.registerAudioBuffers()`, `engine.setTimeout`/`setInterval`, `new Date()` local time, and 32 MiB / 512 KiB / 50 ms infinite-loop sandbox guards.
+  - **`Text` Layers (`crates/render/src/text.rs`, `fontdue v0.9.5`)**: Runtime font loading from `.pkg` / scene dir / Steam WE `assets/fonts/` / Windows system fonts, dirty-cached `Rgba8Unorm` GPU texture uploads (re-rasterizes only when string changes), wired into `SceneRenderer` with full transforms, alignment, and SceneScript support (`visible`, `alpha`, `color`, `origin`, `scale`, `angles`, `text`, and puppet `animationlayers[].blend`).
+  - **WGSL Uniform Scalar Array Rewrite (`we_shader.rs`)**: Rewrote `std140` scalar/vec2 uniform arrays (`array<f32, N>` -> `array<vec4<f32>, N>` + `.x`/`.xy` reads) to satisfy WGSL's 16-byte uniform array stride rule, unlocking `Simple_Audio_Bars` on `3085606089` (**`9/9` effects, `15/15` passes, `0` skipped**).
 
 ## Next Up
-1. Owner live desktop verification of Phase 4d scenes (`2447397404`, `1959836574`, and `3085606089` Stray Feline).
-2. **Phase 4e (Next Milestone — after owner feedback)**:
-   - **WASAPI Loopback Audio Capture + FFT (`frame-audio`)** exposing WE's 128-band stereo spectrum to both Web wallpapers (`wallpaperRegisterAudioListener`) and Scene shaders/effects.
-   - **Stage S7 SceneScript (`frame-script`)** (`boa_engine` vs `rquickjs` short benchmark -> `DECISIONS.md`) + **Text layers (`kind=Text`)** + **Puppet `puppettexturechannels` (`Blink Texture`) & Workshop HLSL shader compatibility fixes** (`bool * float`, `float = texture(...)` implicit `.r`).
+1. Owner live desktop verification of Phase 4e (`probe-audio`, `2447397404` live clock, `3085606089` live WASAPI audio bars + cat puppet + SceneScript, `1959836574` forest, and `run-web` with live audio).
+2. **Next Milestone (Phase 5 / Application Wallpapers + UI / Remaining Scene Features — after owner decision on `PD-006`)**:
+   - **Windows SMTC (System Media Transport Controls) Media Integration**: Feed live playing track title/artist/playback state into SceneScript `mediaPropertiesChanged` / `mediaPlaybackChanged` and Web API `wallpaperRegisterMediaPropertiesListener` (so `3085606089` displays live Spotify/YouTube song artist & title!).
+   - **Scene Sound Layers (`kind=Sound`)** & **Puppet `puppettexturechannels` (`Blink Texture`)** & **Dynamic Lights (`kind=Light`) / 3D Perspective Camera (`3477054430`)**.
+   - **Application Wallpapers** & **Desktop GUI (`frame-ui`, `PD-006`: `egui` vs Tauri)**.
 
 ## Known Bugs & Open Risks
 - **Still deferred to later stages (explicitly skipped & reported)**:
-  - **Text layers (`kind=Text`)**, **Dynamic lights (`kind=Light`)**, **3D camera/perspective `.mdl` scenes** (e.g. `3477054430`), **SceneScript**, and **WASAPI Audio FFT** -> Phase 4e+.
+  - **Windows SMTC Media Integration**: Media scripts (`Artist Name`, `Media Title`) execute cleanly and stay cleanly hidden until live OS media metadata is wired.
+  - **Sound layers (`kind=Sound`)**, **Dynamic lights (`kind=Light`)**, and **3D camera/perspective `.mdl` scenes** (e.g. `3477054430`).
   - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred until texture-channel blending pass is wired.
-- **Third-party Workshop HLSL quirks**: Some community Workshop shaders (e.g., `Simple_Audio_Bars`, `bokeh_blur` `bool * float`, `sharpen_filter` `float mask = texture(...)`, `color_grading` `mix` overload) are caught safely by `naga` / `wgpu` validation error scopes and reported in `effects_skipped` without crashing.
+  - **SceneScript cross-layer references (`thisScene.getLayer(...)`) & effect pass uniform scripts (`constantshadervalues.*.script`)**: currently stubbed safely (`getLayer` returns `null`); per-layer and puppet-blend scripts run live.

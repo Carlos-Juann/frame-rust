@@ -124,6 +124,18 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   - Single-draw-call instanced particles keep 11-emitter forests at `~32 ms` headless render+PNG-save (`< 1 ms` GPU draw time per frame on iGPU).
   - Running GPU skinning directly through WE's translated `genericimage4` shader guarantees behavioral parity with zero custom per-wallpaper hacks and zero per-frame GPU buffer reallocations.
 
+## ADR-014: Phase 4e WASAPI Loopback FFT (`frame-audio`), SceneScript JS Engine (`rquickjs v0.15.0`, Resolving `PD-005`), `fontdue` Text Layers & WGSL Uniform Scalar Array Rewrite
+- **Date**: 2026-12-13
+- **Status**: Accepted & Empirically Verified (Windows 11 Build 26200, AMD Radeon 780M iGPU)
+- **Decision**:
+  1. **WASAPI Loopback Audio Capture + FFT (`frame-audio`)**: Implement a pure-Rust, zero-allocation 1024-point radix-2 Cooley-Tukey FFT (`crates/audio/src/fft.rs`) with Hann windowing and 64-band logarithmic stereo extraction (`AudioSpectrumSnapshot`, downsampled to 32/16 bands for WE `g_AudioSpectrum{16,32,64}{Left,Right}` shader uniforms and interleaved 128-band `[L0..L63, R0..R63]` for Web wallpapers) fed by a dedicated RAII Windows WASAPI loopback capture thread (`crates/audio/src/wasapi.rs`, `AUDCLNT_STREAMFLAGS_LOOPBACK`, silent-buffer sleep, `AUDCLNT_E_DEVICE_INVALIDATED` reconnect). Auto-start capture **only** when a scene (`renderer.uses_audio()`) or web wallpaper (`supportsaudioprocessing`) actually consumes audio.
+  2. **SceneScript JS Engine (`PD-005` -> `rquickjs v0.15.0`, MIT)**: Choose `rquickjs v0.15.0` (QuickJS-NG) over `boa_engine v0.22.0` after an empirical release-mode benchmark on Windows MSVC running real WE Workshop scripts (`Head sway` flicker + `Clock` `new Date()`):
+     - `rquickjs v0.15.0`: init `2.60 ms`, 10k `update()` calls `3.54 ms` (`0.35 µs/call` — **5.2× faster**), 1k `new Date()` local clock `3.32 µs/call`, 4 Cargo dependencies, clean MSVC build, native Windows local timezone, built-in `set_memory_limit` (`32 MiB`), `set_max_stack_size` (`512 KiB`), and `set_interrupt_handler` (`50 ms` per-call infinite-loop guard).
+     - `boa_engine v0.22.0`: init `3.41 ms`, 10k `update()` calls `18.47 ms` (`1.85 µs/call`), 1k `new Date()` `4.98 µs/call`, ~150 transitive crates (`icu_*` + `temporal_rs`).
+     - Instantiate `SceneScriptEngine` lazily **only** for scenes that contain scripts (zero overhead for non-scripted scenes), isolating each scripted property inside a closure factory so `scriptProperties` and top-level state never collide.
+  3. **Text Layers (`fontdue v0.9.5`, MIT OR Apache-2.0 OR Zlib)**: Rasterize `kind=Text` layers into pre-allocated `Rgba8Unorm` GPU textures using pure-Rust `fontdue`, resolving fonts at runtime from `.pkg` -> scene dir -> Steam WE `assets/fonts/` -> `C:\Windows\Fonts\`. Re-rasterize and upload textures **only when the evaluated UTF-8 string changes** (zero per-frame CPU/GPU overhead for clocks and static labels).
+  4. **WGSL Uniform Scalar Arrays (`we_shader.rs`)**: Rewrite `std140` scalar/vec2 uniform arrays (`array<f32, N>` -> `array<vec4<f32>, N>` with `.x`/`.xy` indexed swizzles) in emitted WGSL to satisfy WGSL's 16-byte uniform array stride rule while preserving exact `std140` byte offsets (`16` bytes/element). Unlocked `Simple_Audio_Bars` on `3085606089` (`9/9` effects, `15/15` passes, `0` skipped).
+- **Alternatives Considered**: `boa_engine v0.22.0` (5.2× slower per-frame `update()` and heavier dependency graph); `cpal` (unnecessary cross-platform wrapper when we already target Windows WASAPI loopback directly via `windows v0.101.0`); `rustfft` (unneeded extra crate for a fixed 1024-pt power-of-two real FFT).
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
-- **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).

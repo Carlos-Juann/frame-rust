@@ -177,3 +177,30 @@ cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\st
 - [ ] **Lofi Cabin (`2447397404`) particles & z-order**: Rain falls diagonally **behind** the cabin window frame (`Vordergrund`) and **in front of** the distant mountains, autumn leaves drift past, plants sway, and fire flickers.
 - [ ] **11-Particle Forest (`1959836574`)**: Soft white/golden light shafts and drifting fog render smoothly (no solid red boxes), green fireflies drift, and autumn leaves tumble cleanly.
 - [ ] **Efficiency & pause**: All three run smoothly on iGPU (`AMD Radeon 780M`), dGPU stays `0%`, and maximizing any window drops GPU usage to `0%`.
+
+---
+
+## Phase 4e — WASAPI Loopback Audio FFT (`frame-audio`), SceneScript (`frame-script`), `Text` Layers & Parity Fixes
+
+Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell (`Ctrl-C` to exit live desktop tests):
+
+```powershell
+# 1. Test live Windows WASAPI loopback audio spectrum (play music or YouTube while running!)
+cargo run --release -p frame-tools -- probe-audio --seconds 5
+
+# 2. Lofi Rainy Cabin (2447397404): Live local-time pixel clock on the upper-right window pane + 27 effects + rain & leaves
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30
+
+# 3. Stray Feline (3085606089): 9/9 effects (including live WASAPI Simple_Audio_Bars!), faster natural rain, cat puppet + Head sway SceneScript
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\3085606089" --fps 30
+
+# 4. 11-Particle Forest (1959836574): Parity-fixed natural teal tone, subtle mist, small tumbling leaves, pinpoint fireflies (0 audio/script overhead)
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1959836574" --fps 30
+```
+
+### Checklist
+- [ ] **`probe-audio` live spectrum**: With silence it reports `silent=true`; while playing music/YouTube, `peak` and left/right bass/mid/treble bars react smoothly in real time without needing any microphone permission.
+- [ ] **Lofi Cabin (`2447397404`) live clock**: The tilted retro pixel-art clock (`HH:MM`, matching your current Windows system time) renders cleanly on the upper-right cabin window pane and updates automatically when the minute ticks over.
+- [ ] **Stray Feline (`3085606089`) parity & audio**: Rain streaks fall quickly and naturally (no slow over-stretched streaks), cat head sway & blinking run smoothly, and audio-reactive bars respond when music is playing (and stay cleanly out of the way when silent).
+- [ ] **Forest (`1959836574`) parity**: Original deep teal tones, subtle mist/fog, small crisp leaves, and delicate pinpoint fireflies on the right match Wallpaper Engine closely.
+- [ ] **Efficiency & pause**: CPU/GPU stays low on iGPU (`AMD Radeon 780M`), dGPU stays `0%`, non-audio scenes (`2447397404`, `1959836574`) do not open WASAPI loopback, and maximizing any window drops GPU usage to `0%`.
