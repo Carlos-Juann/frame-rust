@@ -27,6 +27,14 @@ No Wallpaper Engine assets, shaders, or binaries are bundled in this repository.
 
 Measured on **Windows 11 Pro Build 26200** (`AMD Ryzen 9 8945H`, `AMD Radeon 780M` iGPU, `RTX 4070` dGPU idle at `0%`), **1920x1080 @ 30 FPS**, stripped `thin`-LTO release build (`cargo build --release -p frame-ui -p frame-tools`).
 
+<p align="center">
+  <img src="docs/assets/benchmark-memory.svg" alt="frame-rust vs Wallpaper Engine Memory Footprint (Working Set and Private Commit)" width="860" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/benchmark-gpu.svg" alt="frame-rust GPU Engine Load and Cold Scene Load Latency" width="860" />
+</p>
+
 ### Live Scene Memory & Load Time
 
 | Scene Workload (Steam Workshop) | Working Set RAM | Private Commit | Cold Load (`1080p`) | Shaders Translated |
@@ -88,7 +96,7 @@ Measured on **Windows 11 Pro Build 26200** (`AMD Ryzen 9 8945H`, `AMD Radeon 780
 | Wallpaper Type | Implementation | Status |
 | --- | --- | --- |
 | **Scene (2D)** | Clean-room `.pkg` (`PKGV####`), `.tex` (`TEXV`/`TEXB0001–0004`, LZ4, BC1–BC3, R8/RG88, multi-page `TEXS` spritesheets), multi-pass `effect.json` FBO graphs, CPU/instanced particles (`sprite` & `spritetrail`), `.mdl` skeletal puppet warp (`SKINNING`), `fontdue` text layers, `rquickjs` SceneScript, WASAPI 2048-pt stereo FFT, Windows SMTC media metadata, `rodio` ambient sound, bloom | Working & visually verified against WE |
-| **Scene (3D)** | `MDLV0004`/`0014`/`0017`/`0019`/`0023`/`0026` multi-submesh loader, perspective camera, on-demand `Depth32Float`, `#require LightingV1` direct PBR 4-light shading, normal/emissive/PBR masks, distance fog, JSONC materials, `usershadervalues` & `USERCOLORBLEND` | Working (`LIGHTS_SHADOW_MAPPING` & `SCENESSAO` deferred) |
+| **Scene (3D)** | `MDLV0004`/`0014`/`0017`/`0019`/`0023`/`0026` multi-submesh loader, 3D camera objects & animated `camera.paths`, planar floor reflections (`_rt_Reflection`), on-demand `Depth32Float`, pre-baked `.tex` mipmaps, `#require LightingV1` direct PBR 4-light shading (`g_LightsColorPremultiplied` & `g_LightsColorRadius`), normal/emissive/PBR masks, distance fog, JSONC materials, `usershadervalues` & `USERCOLORBLEND` | Working (`LIGHTS_SHADOW_MAPPING` & `SCENESSAO` deferred) |
 | **Video & Image** | Thin LGPL-safe dynamic `libmpv-2.dll` loader (`libloading`) with D3D11VA zero-copy hardware decoding (`gpu-next`) and `fill`/`fit`/`stretch`/`center` scaling | Working (requires user-supplied `libmpv-2.dll`) |
 | **Web** | Child WebView2 (`wry`) over `https://frame.localhost/` with WE JS API preload shim (`wallpaperPropertyListener`, audio listener, SMTC media events, directory queries, `--mute-audio`) | Working |
 | **Application** | Child `.exe` window reparenting behind desktop icons inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job Object (zero orphaned processes on exit) | Working |
