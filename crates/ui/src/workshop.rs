@@ -267,7 +267,11 @@ impl WorkshopFolderWatcher {
 }
 
 fn winhttp_https_get(host: &str, path: &str) -> Result<String, String> {
-    let ua = encode_wide("frame-rust/0.1 (Windows NT 10.0; Win64; x64)");
+    let ua = encode_wide(concat!(
+        "frame-rust/",
+        env!("CARGO_PKG_VERSION"),
+        " (Windows NT 10.0; Win64; x64)"
+    ));
     let host_w = encode_wide(host);
     let verb_w = encode_wide("GET");
     let path_w = encode_wide(path);

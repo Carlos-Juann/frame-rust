@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-frame-audio = { version = "0.1.0", path = "../audio" }
+frame-audio = { path = "../audio" }
 rquickjs = "0.15.0"
 serde_json = "1.0.157"
 tracing = "0.1.44"
