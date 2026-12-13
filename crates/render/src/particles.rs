@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
 use crate::texture::GpuTexture;
+use crate::we_shader::{ReflectedUniform, translate_we_shader_pair};
 
 /// Instanced WGSL shader rendering rotated `sprite` billboards and velocity-stretched `spritetrail` quads.
 const PARTICLE_WGSL: &str = r#"
@@ -164,6 +165,539 @@ impl ParticleInstance {
     }
 }
 
+/// Frame view/transform context passed to [`ParticleLayer::update_and_upload`].
+#[derive(Debug, Clone, Copy)]
+pub struct ParticleFrameContext {
+    /// Column-major model-view-projection matrix.
+    pub mvp: [f32; 16],
+    /// Column-major world model matrix.
+    pub model: [f32; 16],
+    /// Column-major view-projection matrix.
+    pub vp: [f32; 16],
+    /// Active camera eye position in world space.
+    pub eye_position: [f32; 3],
+    /// Camera right axis in world space.
+    pub view_right: [f32; 3],
+    /// Camera up axis in world space.
+    pub view_up: [f32; 3],
+    /// Camera forward axis in world space.
+    pub view_forward: [f32; 3],
+}
+
+/// Per-corner vertex for custom translated WE particle shaders (`shaders/particle.{vert,frag}` etc.).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ParticleCustomVertex {
+    position: [f32; 3], // @location(0) a_Position
+    tc4: [f32; 4],      // @location(5) a_TexCoordVec4 = [u, v, rot_z, size]
+    color: [f32; 4],    // @location(7) a_Color
+    tc2: [f32; 2],      // @location(8) a_TexCoordC2 = [rot_x, rot_y]
+    tc4_c1: [f32; 4],   // @location(9) a_TexCoordVec4C1 = [vx, vy, vz, age_frac]
+}
+
+impl ParticleCustomVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 12,
+                shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 28,
+                shader_location: 7,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 44,
+                shader_location: 8,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 52,
+                shader_location: 9,
+            },
+        ],
+    };
+
+    fn slice_as_bytes(items: &[Self]) -> &[u8] {
+        // SAFETY: `ParticleCustomVertex` is `#[repr(C)]` containing strictly `f32` arrays with no padding.
+        unsafe {
+            std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), std::mem::size_of_val(items))
+        }
+    }
+}
+
+struct ParticleCustomShader {
+    pipeline: Arc<wgpu::RenderPipeline>,
+    vs_bgl: Arc<wgpu::BindGroupLayout>,
+    fs_bgl: Arc<wgpu::BindGroupLayout>,
+    vs_uniforms: Arc<Vec<ReflectedUniform>>,
+    vs_ubo_size: u32,
+    fs_uniforms: Arc<Vec<ReflectedUniform>>,
+    fs_ubo_size: u32,
+    fs_samplers: Arc<Vec<(u32, u32, u32)>>,
+    constants: Arc<BTreeMap<String, Value>>,
+    textures: Arc<Vec<Arc<GpuTexture>>>,
+    vs_ubo: Option<wgpu::Buffer>,
+    fs_ubo: Option<wgpu::Buffer>,
+    vs_bind_group: wgpu::BindGroup,
+    fs_bind_group: wgpu::BindGroup,
+    vertex_buffer: wgpu::Buffer,
+}
+
+impl ParticleCustomShader {
+    #[allow(clippy::too_many_arguments)]
+    fn try_compile(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        name: &str,
+        mat_pass: &frame_scene::MaterialPass,
+        user_props: &BTreeMap<String, Value>,
+        primary_tex: &Arc<GpuTexture>,
+        fallback_white: &Arc<GpuTexture>,
+        has_spritesheet: bool,
+        is_trail: bool,
+        max_count: usize,
+        target_format: wgpu::TextureFormat,
+        blend: wgpu::BlendState,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+    ) -> Option<Self> {
+        let shader_name = mat_pass.shader.as_deref()?;
+        let is_stock_particle = shader_name.eq_ignore_ascii_case("particle")
+            || shader_name.eq_ignore_ascii_case("genericparticle");
+        if is_stock_particle && !assets.has_project_shader(shader_name) {
+            return None;
+        }
+        let (vert_src, frag_src) = assets.read_shader_pair(shader_name)?;
+
+        let mut combos: BTreeMap<String, i64> = BTreeMap::new();
+        combos.insert("HLSL_GS40_DISABLED".to_string(), 0);
+        combos.insert("GS_ENABLED".to_string(), 0);
+        combos.insert("THICKFORMAT".to_string(), i64::from(is_trail));
+        combos.insert("TRAILRENDERER".to_string(), i64::from(is_trail));
+        combos.insert("SPRITESHEET".to_string(), i64::from(has_spritesheet));
+        for (k, v) in &mat_pass.combos {
+            let iv = match v {
+                Value::Number(n) => n.as_i64().unwrap_or(0),
+                Value::Bool(b) => i64::from(*b),
+                Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            combos.insert(k.clone(), iv);
+        }
+
+        let (vs_meta, fs_meta) = translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
+            assets.read_shader_include(inc)
+        })
+        .ok()?;
+        if !fs_meta
+            .varying_locations
+            .keys()
+            .all(|k| vs_meta.varying_locations.contains_key(k))
+        {
+            return None;
+        }
+
+        // Resolve additional textures beyond slot 0 if declared.
+        let mut textures: Vec<Arc<GpuTexture>> = vec![Arc::clone(primary_tex)];
+        for extra in mat_pass.textures.iter().skip(1) {
+            let tex = extra
+                .as_deref()
+                .and_then(|tref| assets.read_texture_bytes(tref))
+                .and_then(|(resolved, bytes)| {
+                    let tf = TexFile::from_bytes(&bytes).ok()?;
+                    Some(Arc::new(
+                        GpuTexture::from_tex_file(gpu, &tf, &resolved).ok()?,
+                    ))
+                })
+                .unwrap_or_else(|| Arc::clone(fallback_white));
+            textures.push(tex);
+        }
+
+        // Merge material `constantshadervalues` + resolved `usershadervalues`.
+        let mut constants = mat_pass.constantshadervalues.clone();
+        for (prop_key, mat_key) in &mat_pass.usershadervalues {
+            if let Some(val) = user_props.get(prop_key) {
+                constants.insert(mat_key.clone(), val.clone());
+            }
+        }
+
+        let device = gpu.device();
+        let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&format!("we-particle-custom-vs-{name}")),
+            source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.into()),
+        });
+        let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&format!("we-particle-custom-fs-{name}")),
+            source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.into()),
+        });
+
+        let mut vs_entries = Vec::new();
+        if vs_meta.uniform_buffer_size > 0 {
+            vs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let vs_bgl = Arc::new(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(&format!("we-particle-custom-vs-bgl-{name}")),
+                entries: &vs_entries,
+            }),
+        );
+
+        let mut fs_entries = Vec::new();
+        if fs_meta.uniform_buffer_size > 0 {
+            fs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let mut fs_samplers: Vec<(u32, u32, u32)> = Vec::new();
+        for s in &fs_meta.samplers {
+            let slot = s
+                .name
+                .strip_prefix("g_Texture")
+                .and_then(|rest| rest.parse::<u32>().ok())
+                .unwrap_or(0);
+            fs_samplers.push((s.texture_binding, s.sampler_binding, slot));
+            fs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: s.texture_binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+            fs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: s.sampler_binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
+        let fs_bgl = Arc::new(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(&format!("we-particle-custom-fs-bgl-{name}")),
+                entries: &fs_entries,
+            }),
+        );
+
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(&format!("we-particle-custom-pl-{name}")),
+            bind_group_layouts: &[Some(vs_bgl.as_ref()), Some(fs_bgl.as_ref())],
+            immediate_size: 0,
+        });
+
+        let pipeline = Arc::new(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("we-particle-custom-rp-{name}")),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &vs_module,
+                    entry_point: Some("main"),
+                    buffers: &[Some(ParticleCustomVertex::LAYOUT)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fs_module,
+                    entry_point: Some("main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }),
+        );
+
+        let vs_uniforms = Arc::new(vs_meta.uniforms);
+        let vs_ubo_size = vs_meta.uniform_buffer_size;
+        let fs_uniforms = Arc::new(fs_meta.uniforms);
+        let fs_ubo_size = fs_meta.uniform_buffer_size;
+        let fs_samplers = Arc::new(fs_samplers);
+        let constants = Arc::new(constants);
+        let textures = Arc::new(textures);
+
+        Some(Self::create_instance_buffers(
+            gpu,
+            name,
+            pipeline,
+            vs_bgl,
+            fs_bgl,
+            vs_uniforms,
+            vs_ubo_size,
+            fs_uniforms,
+            fs_ubo_size,
+            fs_samplers,
+            constants,
+            textures,
+            max_count,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_instance_buffers(
+        gpu: &GpuContext,
+        name: &str,
+        pipeline: Arc<wgpu::RenderPipeline>,
+        vs_bgl: Arc<wgpu::BindGroupLayout>,
+        fs_bgl: Arc<wgpu::BindGroupLayout>,
+        vs_uniforms: Arc<Vec<ReflectedUniform>>,
+        vs_ubo_size: u32,
+        fs_uniforms: Arc<Vec<ReflectedUniform>>,
+        fs_ubo_size: u32,
+        fs_samplers: Arc<Vec<(u32, u32, u32)>>,
+        constants: Arc<BTreeMap<String, Value>>,
+        textures: Arc<Vec<Arc<GpuTexture>>>,
+        max_count: usize,
+    ) -> Self {
+        let device = gpu.device();
+        let vs_ubo = (vs_ubo_size > 0).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("particle-custom-vs-ubo-{name}")),
+                size: u64::from(vs_ubo_size.max(16)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let fs_ubo = (fs_ubo_size > 0).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("particle-custom-fs-ubo-{name}")),
+                size: u64::from(fs_ubo_size.max(16)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let mut vs_bg_entries = Vec::new();
+        if let Some(ref buf) = vs_ubo {
+            vs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        let vs_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-custom-vs-bg-{name}")),
+            layout: vs_bgl.as_ref(),
+            entries: &vs_bg_entries,
+        });
+
+        let mut fs_bg_entries = Vec::new();
+        if let Some(ref buf) = fs_ubo {
+            fs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        for &(tex_binding, smp_binding, slot) in fs_samplers.iter() {
+            let tex = textures.get(slot as usize).unwrap_or(&textures[0]);
+            fs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: tex_binding,
+                resource: wgpu::BindingResource::TextureView(&tex.view),
+            });
+            fs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: smp_binding,
+                resource: wgpu::BindingResource::Sampler(&tex.sampler),
+            });
+        }
+        let fs_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-custom-fs-bg-{name}")),
+            layout: fs_bgl.as_ref(),
+            entries: &fs_bg_entries,
+        });
+
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-custom-vb-{name}")),
+            size: (max_count * 6 * size_of::<ParticleCustomVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            pipeline,
+            vs_bgl,
+            fs_bgl,
+            vs_uniforms,
+            vs_ubo_size,
+            fs_uniforms,
+            fs_ubo_size,
+            fs_samplers,
+            constants,
+            textures,
+            vs_ubo,
+            fs_ubo,
+            vs_bind_group,
+            fs_bind_group,
+            vertex_buffer,
+        }
+    }
+
+    fn clone_for_spawn(&self, gpu: &GpuContext, name: &str, max_count: usize) -> Self {
+        Self::create_instance_buffers(
+            gpu,
+            name,
+            Arc::clone(&self.pipeline),
+            Arc::clone(&self.vs_bgl),
+            Arc::clone(&self.fs_bgl),
+            Arc::clone(&self.vs_uniforms),
+            self.vs_ubo_size,
+            Arc::clone(&self.fs_uniforms),
+            self.fs_ubo_size,
+            Arc::clone(&self.fs_samplers),
+            Arc::clone(&self.constants),
+            Arc::clone(&self.textures),
+            max_count,
+        )
+    }
+
+    fn pack_ubo(
+        &self,
+        is_vs: bool,
+        frame: &ParticleFrameContext,
+        time_sec: f32,
+        tex_aspect: f32,
+        renderer_kind: RendererKind,
+        buf: &mut Vec<u8>,
+    ) {
+        let (uniforms, total_size) = if is_vs {
+            (self.vs_uniforms.as_slice(), self.vs_ubo_size)
+        } else {
+            (self.fs_uniforms.as_slice(), self.fs_ubo_size)
+        };
+        let textures = &self.textures;
+        let constants = &self.constants;
+        let len = (total_size as usize).max(16);
+        buf.clear();
+        buf.resize(len, 0);
+        let write_f32s = |dst: &mut [u8], off: usize, vals: &[f32]| {
+            let byte_len = vals.len() * 4;
+            if off + byte_len <= dst.len() {
+                for (i, &v) in vals.iter().enumerate() {
+                    dst[off + i * 4..off + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        };
+        let identity: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for u in uniforms {
+            let off = u.offset as usize;
+            if off >= buf.len() {
+                continue;
+            }
+            match u.name.as_str() {
+                "g_ModelViewProjectionMatrix" => write_f32s(buf, off, &frame.mvp),
+                "g_ModelMatrix" => write_f32s(buf, off, &frame.model),
+                "g_ModelMatrixInverse" => write_f32s(buf, off, &identity),
+                "g_ViewProjectionMatrix" => write_f32s(buf, off, &frame.vp),
+                "g_EyePosition" => write_f32s(buf, off, &frame.eye_position),
+                "g_OrientationRight" | "g_ViewRight" => write_f32s(buf, off, &frame.view_right),
+                "g_OrientationUp" | "g_ViewUp" => write_f32s(buf, off, &frame.view_up),
+                "g_OrientationForward" | "g_ViewForward" => {
+                    write_f32s(buf, off, &frame.view_forward)
+                }
+                "g_Time" => write_f32s(buf, off, &[time_sec]),
+                "g_RenderVar0" => {
+                    let v = match renderer_kind {
+                        RendererKind::SpriteTrail {
+                            length,
+                            min_length,
+                            max_length,
+                        } => [length, max_length, min_length, 0.0],
+                        RendererKind::Sprite => [0.0, 1.0, 0.0, 0.0],
+                    };
+                    write_f32s(buf, off, &v);
+                }
+                "g_RenderVar1" => write_f32s(buf, off, &[1.0, 1.0, 1.0, tex_aspect]),
+                name if name.starts_with("g_Texture") && name.ends_with("Resolution") => {
+                    let slot = name
+                        .trim_start_matches("g_Texture")
+                        .trim_end_matches("Resolution")
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    let res = textures
+                        .get(slot)
+                        .map_or([1.0, 1.0, 1.0, 1.0], |t| t.we_resolution_vec4());
+                    write_f32s(buf, off, &res);
+                }
+                _ => {
+                    let resolved = u
+                        .material_key
+                        .as_deref()
+                        .and_then(|mk| constants.get(mk))
+                        .or_else(|| constants.get(&u.name))
+                        .or_else(|| {
+                            u.name
+                                .strip_prefix("g_")
+                                .or_else(|| u.name.strip_prefix("u_"))
+                                .and_then(|s| {
+                                    let lc = s.to_ascii_lowercase();
+                                    constants
+                                        .iter()
+                                        .find(|(k, _)| k.to_ascii_lowercase() == lc)
+                                        .map(|(_, v)| v)
+                                })
+                        })
+                        .or(u.default_value.as_ref());
+                    if let Some(val) = resolved {
+                        match val {
+                            Value::Number(n) => {
+                                write_f32s(buf, off, &[n.as_f64().unwrap_or(0.0) as f32])
+                            }
+                            Value::Bool(b) => write_f32s(buf, off, &[if *b { 1.0 } else { 0.0 }]),
+                            Value::String(s) => {
+                                let nums: Vec<f32> = s
+                                    .split_whitespace()
+                                    .filter_map(|t| t.parse::<f32>().ok())
+                                    .collect();
+                                if !nums.is_empty() {
+                                    let max_f = (u.size as usize / 4).min(nums.len());
+                                    write_f32s(buf, off, &nums[..max_f]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Fast deterministic xorshift64 PRNG for repeatable particle simulation.
 #[derive(Debug, Clone)]
 struct FastRng(u64);
@@ -247,6 +781,8 @@ struct ParticleSimState {
     last_render_time: Option<f32>,
     rng: FastRng,
     scratch_instances: Vec<ParticleInstance>,
+    scratch_custom_verts: Vec<ParticleCustomVertex>,
+    scratch_ubo: Vec<u8>,
 }
 
 /// Prepared GPU + CPU particle system attached to a `SceneRenderer`.
@@ -301,6 +837,7 @@ pub struct ParticleLayer {
     bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     texture: Arc<GpuTexture>,
+    custom_shader: Option<ParticleCustomShader>,
 }
 
 impl ParticleLayer {
@@ -511,6 +1048,21 @@ impl ParticleLayer {
             });
 
         let blend = particle_blend_state(mat_pass.blending.as_deref());
+        let custom_shader = ParticleCustomShader::try_compile(
+            gpu,
+            assets,
+            &name,
+            &mat_pass,
+            user_props,
+            &texture,
+            fallback_white,
+            !sprite_uv_frames.is_empty(),
+            matches!(renderer_kind, RendererKind::SpriteTrail { .. }),
+            max_count,
+            target_format,
+            blend,
+            depth_stencil.clone(),
+        );
         let pipeline = Arc::new(gpu.device().create_render_pipeline(
             &wgpu::RenderPipelineDescriptor {
                 label: Some(&format!("we-particle-rp-{name}")),
@@ -599,6 +1151,12 @@ impl ParticleLayer {
                 last_render_time: None,
                 rng: FastRng::new(seed),
                 scratch_instances: Vec::with_capacity(max_count),
+                scratch_custom_verts: Vec::with_capacity(if custom_shader.is_some() {
+                    max_count * 6
+                } else {
+                    0
+                }),
+                scratch_ubo: Vec::with_capacity(256),
             }),
             bgl,
             pipeline,
@@ -606,10 +1164,12 @@ impl ParticleLayer {
             bind_group,
             instance_buffer,
             texture,
+            custom_shader,
         };
 
-        // Pre-warm continuous emitters (`rate > 0`) across one lifetime so rain/snow/fog is evenly
-        // populated at t=0; burst-only emitters (`rate == 0`) respect `starttime` directly.
+        // Pre-warm continuous emitters (`rate > 0`) respecting `starttime` (up to 60s so slow
+        // drifting clouds like dust motes reach steady-state spatial distribution); burst-only
+        // emitters (`rate == 0`) respect `starttime` directly.
         let has_continuous_emitter = layer.emitters.iter().any(|e| match e {
             EmitterKind::SphereRandom { rate, .. } | EmitterKind::BoxRandom { rate, .. } => {
                 *rate > 0.0
@@ -619,9 +1179,9 @@ impl ParticleLayer {
             def.starttime
                 .unwrap_or(0.0)
                 .max(avg_lifetime.clamp(0.5, 4.0))
-                .clamp(0.5, 12.0)
+                .clamp(0.5, 60.0)
         } else {
-            def.starttime.unwrap_or(0.0).clamp(0.0, 12.0)
+            def.starttime.unwrap_or(0.0).clamp(0.0, 60.0)
         };
         if prewarm > 0.0 {
             layer.advance_by(prewarm);
@@ -673,6 +1233,7 @@ impl ParticleLayer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let inst_name = name.clone();
         let inst = Self {
             name,
             origin: [0.0; 3],
@@ -715,6 +1276,8 @@ impl ParticleLayer {
                 last_render_time: Some(spawn_time),
                 rng: FastRng::new(seed),
                 scratch_instances: Vec::with_capacity(self.max_count.min(64)),
+                scratch_custom_verts: Vec::new(),
+                scratch_ubo: Vec::new(),
             }),
             bgl: Arc::clone(&self.bgl),
             pipeline: Arc::clone(&self.pipeline),
@@ -722,6 +1285,10 @@ impl ParticleLayer {
             bind_group,
             instance_buffer,
             texture: Arc::clone(&self.texture),
+            custom_shader: self
+                .custom_shader
+                .as_ref()
+                .map(|cs| cs.clone_for_spawn(gpu, &inst_name, self.max_count)),
         };
         inst.step_once(0.0);
         inst
@@ -729,7 +1296,12 @@ impl ParticleLayer {
 
     /// Advances the particle simulation to `time_sec` and uploads active instances to the GPU.
     /// Returns the number of live instances ready to draw.
-    pub fn update_and_upload(&self, gpu: &GpuContext, mvp: [f32; 16], time_sec: f32) -> u32 {
+    pub fn update_and_upload(
+        &self,
+        gpu: &GpuContext,
+        frame: &ParticleFrameContext,
+        time_sec: f32,
+    ) -> u32 {
         let dt_total = {
             let mut st = self.state.borrow_mut();
             let dt = match st.last_render_time {
@@ -750,8 +1322,84 @@ impl ParticleLayer {
             self.advance_by(dt_total);
         }
 
+        if let Some(ref custom) = self.custom_shader {
+            let mut st = self.state.borrow_mut();
+            let ParticleSimState {
+                particles,
+                scratch_custom_verts,
+                scratch_ubo,
+                ..
+            } = &mut *st;
+            if let Some(ref vs_ubo) = custom.vs_ubo {
+                custom.pack_ubo(
+                    true,
+                    frame,
+                    time_sec,
+                    self.tex_aspect,
+                    self.renderer_kind,
+                    scratch_ubo,
+                );
+                gpu.queue().write_buffer(vs_ubo, 0, scratch_ubo);
+            }
+            if let Some(ref fs_ubo) = custom.fs_ubo {
+                custom.pack_ubo(
+                    false,
+                    frame,
+                    time_sec,
+                    self.tex_aspect,
+                    self.renderer_kind,
+                    scratch_ubo,
+                );
+                gpu.queue().write_buffer(fs_ubo, 0, scratch_ubo);
+            }
+
+            scratch_custom_verts.clear();
+            const CORNERS: [[f32; 2]; 6] = [
+                [0.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0, 0.0],
+            ];
+            let layer_alpha = self.alpha * self.alpha_mult;
+            let mut live = 0usize;
+            for p in particles.iter() {
+                if live >= self.max_count || p.alpha <= 0.001 || p.size <= 1e-5 {
+                    continue;
+                }
+                let p_size = p.size * 0.5;
+                let age_frac = (p.age / p.lifetime.max(1e-4)).clamp(0.0, 1.0);
+                let col = [
+                    p.color[0] * self.color[0] * self.brightness,
+                    p.color[1] * self.color[1] * self.brightness,
+                    p.color[2] * self.color[2] * self.brightness,
+                    p.alpha * layer_alpha,
+                ];
+                let tc4_c1 = [p.vel[0], p.vel[1], p.vel[2], age_frac];
+                for c in CORNERS {
+                    scratch_custom_verts.push(ParticleCustomVertex {
+                        position: p.pos,
+                        tc4: [c[0], c[1], p.rot_z, p_size],
+                        color: col,
+                        tc2: [0.0, 0.0],
+                        tc4_c1,
+                    });
+                }
+                live += 1;
+            }
+            if live > 0 {
+                gpu.queue().write_buffer(
+                    &custom.vertex_buffer,
+                    0,
+                    ParticleCustomVertex::slice_as_bytes(scratch_custom_verts),
+                );
+            }
+            return live as u32;
+        }
+
         let ubo = ParticleUniforms {
-            mvp,
+            mvp: frame.mvp,
             tint: [
                 self.color[0] * self.brightness,
                 self.color[1] * self.brightness,
@@ -873,9 +1521,17 @@ impl ParticleLayer {
         count as u32
     }
 
-    /// Records the instanced draw call into an active render pass.
+    /// Records the instanced (or custom-shader) draw call into an active render pass.
     pub fn record_draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>, instance_count: u32) {
         if instance_count == 0 {
+            return;
+        }
+        if let Some(ref custom) = self.custom_shader {
+            rpass.set_pipeline(&custom.pipeline);
+            rpass.set_bind_group(0, &custom.vs_bind_group, &[]);
+            rpass.set_bind_group(1, &custom.fs_bind_group, &[]);
+            rpass.set_vertex_buffer(0, custom.vertex_buffer.slice(..));
+            rpass.draw(0..(instance_count * 6), 0..1);
             return;
         }
         rpass.set_pipeline(&self.pipeline);
@@ -885,9 +1541,13 @@ impl ParticleLayer {
     }
 
     fn advance_by(&self, mut total_dt: f32) {
-        const MAX_STEP: f32 = 1.0 / 30.0;
+        let max_step = if total_dt > 10.0 {
+            1.0 / 15.0
+        } else {
+            1.0 / 30.0
+        };
         while total_dt > 1e-5 {
-            let step = total_dt.min(MAX_STEP);
+            let step = total_dt.min(max_step);
             total_dt -= step;
             self.step_once(step * self.speed_mult.max(0.01));
         }

@@ -161,9 +161,11 @@ pub fn build_preload_shim_js(
     }};
   }}
 
+  let registeredPropertyListener = window.wallpaperPropertyListener;
+
   function deliverInitialProperties() {{
     if (state.initialDelivered) return;
-    const listener = window.wallpaperPropertyListener;
+    const listener = registeredPropertyListener;
     if (!listener || typeof listener !== "object") return;
     state.initialDelivered = true;
     try {{
@@ -177,6 +179,26 @@ pub fn build_preload_shim_js(
       console.error("[frame-web] initial wallpaperPropertyListener error:", err);
     }}
   }}
+
+  // Intercept late or module-scoped `window.wallpaperPropertyListener = ...` assignments so
+  // initial general + user properties are delivered reliably even if assigned after load.
+  try {{
+    Object.defineProperty(window, "wallpaperPropertyListener", {{
+      configurable: true,
+      enumerable: true,
+      get: function() {{
+        return registeredPropertyListener;
+      }},
+      set: function(value) {{
+        registeredPropertyListener = value;
+        if (value && typeof value === "object" && !state.initialDelivered) {{
+          if (document.readyState !== "loading") {{
+            Promise.resolve().then(deliverInitialProperties);
+          }}
+        }}
+      }},
+    }});
+  }} catch (_) {{}}
 
   document.addEventListener("DOMContentLoaded", deliverInitialProperties);
   window.addEventListener("load", deliverInitialProperties);
@@ -456,6 +478,7 @@ mod tests {
         assert!(shim.contains("wallpaperRegisterMediaPropertiesListener"));
         assert!(shim.contains("wallpaperRequestRandomFileForProperty"));
         assert!(shim.contains("PLAYBACK_PLAYING: 1"));
+        assert!(shim.contains(r#"Object.defineProperty(window, "wallpaperPropertyListener""#));
 
         let samples = [0.25f32; 128];
         let audio_js = build_audio_dispatch_js(&samples);

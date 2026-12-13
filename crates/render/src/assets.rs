@@ -193,6 +193,52 @@ impl SceneAssetSource {
         None
     }
 
+    /// Returns true if the wallpaper's own `.pkg` archive or loose scene directory provides
+    /// a custom `shaders/<name>.{vert,frag}` override (ignoring global WE stock `assets/shaders/`).
+    #[must_use]
+    pub fn has_project_shader(&self, shader_name: &str) -> bool {
+        let base = shader_name
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .trim_end_matches(".vert")
+            .trim_end_matches(".frag")
+            .to_string();
+        if base.is_empty() {
+            return false;
+        }
+        let candidates = [
+            format!("shaders/{base}"),
+            format!("shaders/effects/{base}"),
+            base,
+        ];
+        for prefix in candidates {
+            let v = format!("{prefix}.vert");
+            let f = format!("{prefix}.frag");
+            let in_pkg = self.pkg.as_ref().is_some_and(|p| {
+                let has_v = p.get_bytes(&v).is_some()
+                    || p.entries()
+                        .iter()
+                        .any(|e| e.normalized_path.eq_ignore_ascii_case(&v));
+                let has_f = p.get_bytes(&f).is_some()
+                    || p.entries()
+                        .iter()
+                        .any(|e| e.normalized_path.eq_ignore_ascii_case(&f));
+                has_v && has_f
+            });
+            if in_pkg {
+                return true;
+            }
+            if let Some(dir) = &self.scene_dir
+                && dir.join(&v).is_file()
+                && dir.join(&f).is_file()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolves a WE shader pair (`<name>.vert` and `<name>.frag`).
     ///
     /// Handles stock names like `"genericimage2"` (`shaders/genericimage2.{vert,frag}`),

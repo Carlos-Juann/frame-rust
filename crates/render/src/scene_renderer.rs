@@ -30,7 +30,7 @@ use serde_json::Value;
 use crate::assets::SceneAssetSource;
 use crate::context::GpuContext;
 use crate::error::{RenderError, Result, SurfaceAcquireFailure};
-use crate::particles::ParticleLayer;
+use crate::particles::{ParticleFrameContext, ParticleLayer};
 use crate::puppet::PuppetRig;
 use crate::text::TextQuadRenderer;
 use crate::texture::GpuTexture;
@@ -964,6 +964,10 @@ struct PreparedLayer {
     brightness: f32,
     alpha: Cell<f32>,
     fullscreen: bool,
+    /// True for `"sprite"` billboard objects (camera-facing world quad, e.g. `billboard4` sun flare).
+    is_billboard_sprite: bool,
+    /// True when `"camerarelative": true` offsets this layer's world origin by `eye_position`.
+    camera_relative: bool,
     /// True for non-fullscreen audio visualizer compose layers (e.g. `Simple_Audio_Bars`) that can
     /// be skipped cleanly when audio is silent.
     skip_when_silent: bool,
@@ -2762,6 +2766,8 @@ impl SceneRenderer {
                 brightness,
                 alpha: Cell::new(alpha),
                 fullscreen,
+                is_billboard_sprite: obj.sprite.is_some(),
+                camera_relative: obj.camerarelative.unwrap_or(false),
                 skip_when_silent,
                 capture_scene_into,
                 clear_rt_before_passes,
@@ -3380,6 +3386,41 @@ impl SceneRenderer {
             }
         };
 
+        let (view_right, view_up, view_forward) = if let Some((_, act_eye, act_center, act_up)) =
+            persp_cam_frame
+        {
+            let f_raw = [
+                act_center[0] - act_eye[0],
+                act_center[1] - act_eye[1],
+                act_center[2] - act_eye[2],
+            ];
+            let f_len = (f_raw[0] * f_raw[0] + f_raw[1] * f_raw[1] + f_raw[2] * f_raw[2]).sqrt();
+            let f = if f_len > 1e-6 {
+                [f_raw[0] / f_len, f_raw[1] / f_len, f_raw[2] / f_len]
+            } else {
+                [0.0, 0.0, -1.0]
+            };
+            let s_raw = [
+                f[1] * act_up[2] - f[2] * act_up[1],
+                f[2] * act_up[0] - f[0] * act_up[2],
+                f[0] * act_up[1] - f[1] * act_up[0],
+            ];
+            let s_len = (s_raw[0] * s_raw[0] + s_raw[1] * s_raw[1] + s_raw[2] * s_raw[2]).sqrt();
+            let s = if s_len > 1e-6 {
+                [s_raw[0] / s_len, s_raw[1] / s_len, s_raw[2] / s_len]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let u = [
+                s[1] * f[2] - s[2] * f[1],
+                s[2] * f[0] - s[0] * f[2],
+                s[0] * f[1] - s[1] * f[0],
+            ];
+            (s, u, f)
+        } else {
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
+        };
+
         // On-demand 3D shadow map pass (allocated ONLY when `Model3D` + a `castshadow: true` light exist).
         let mut shadow_matrix = Mat4::identity();
         if let Some(ref sm) = self.shadow_map
@@ -3532,6 +3573,9 @@ impl SceneRenderer {
                         normal_mat3,
                         vp: ref_vp,
                         eye_position: act_eye,
+                        view_right,
+                        view_up,
+                        view_forward,
                         color: m3d.color.get(),
                         brightness: m3d.brightness,
                         alpha: m3d_alpha,
@@ -3845,7 +3889,16 @@ impl SceneRenderer {
                         ),
                     );
                     let world_mvp = Mat4::mul(vp, local);
-                    let inst_count = pl.update_and_upload(gpu, world_mvp.0, time_sec);
+                    let p_ctx = ParticleFrameContext {
+                        mvp: world_mvp.0,
+                        model: local.0,
+                        vp: vp.0,
+                        eye_position,
+                        view_right,
+                        view_up,
+                        view_forward,
+                    };
+                    let inst_count = pl.update_and_upload(gpu, &p_ctx, time_sec);
                     (inst_count > 0).then_some(SceneOutputDraw::Particle {
                         layer: pl,
                         count: inst_count,
@@ -3882,6 +3935,9 @@ impl SceneRenderer {
                         normal_mat3,
                         vp,
                         eye_position,
+                        view_right,
+                        view_up,
+                        view_forward,
                         color: di.color,
                         brightness: 1.0,
                         alpha: di.alpha,
@@ -3971,7 +4027,16 @@ impl SceneRenderer {
                     );
                     let model = Mat4::mul(Mat4(pl.parent_transform), local);
                     let world_mvp = Mat4::mul(vp, model);
-                    let inst_count = pl.update_and_upload(gpu, world_mvp.0, time_sec);
+                    let p_ctx = ParticleFrameContext {
+                        mvp: world_mvp.0,
+                        model: model.0,
+                        vp: vp.0,
+                        eye_position,
+                        view_right,
+                        view_up,
+                        view_forward,
+                    };
+                    let inst_count = pl.update_and_upload(gpu, &p_ctx, time_sec);
                     if inst_count > 0 {
                         pending_draws.push(SceneOutputDraw::Particle {
                             layer: pl,
@@ -4073,6 +4138,9 @@ impl SceneRenderer {
                                 normal_mat3,
                                 vp,
                                 eye_position,
+                                view_right,
+                                view_up,
+                                view_forward,
                                 color,
                                 brightness: m3d.brightness,
                                 alpha,
@@ -4175,6 +4243,47 @@ impl SceneRenderer {
 
             let model = if layer.fullscreen {
                 Mat4::translate(cx, cy, 0.0)
+            } else if layer.is_billboard_sprite {
+                let bx = layer_origin[0]
+                    + if layer.camera_relative {
+                        eye_position[0]
+                    } else {
+                        0.0
+                    };
+                let by = layer_origin[1]
+                    + if layer.camera_relative {
+                        eye_position[1]
+                    } else {
+                        0.0
+                    };
+                let bz = layer_origin[2]
+                    + if layer.camera_relative {
+                        eye_position[2]
+                    } else {
+                        0.0
+                    };
+                let sx = layer_scale[0];
+                let sy = layer_scale[1];
+                let sz = layer_scale[2];
+                let billboard = Mat4([
+                    view_right[0] * sx,
+                    view_right[1] * sx,
+                    view_right[2] * sx,
+                    0.0,
+                    view_up[0] * sy,
+                    view_up[1] * sy,
+                    view_up[2] * sy,
+                    0.0,
+                    view_forward[0] * sz,
+                    view_forward[1] * sz,
+                    view_forward[2] * sz,
+                    0.0,
+                    bx,
+                    by,
+                    bz,
+                    1.0,
+                ]);
+                Mat4::mul(layer.parent_transform, billboard)
             } else {
                 let px = layer_origin[0] + parallax_dx * layer.parallax_depth[0];
                 let py = layer_origin[1] + parallax_dy * layer.parallax_depth[1];
@@ -4355,6 +4464,9 @@ impl SceneRenderer {
                         normal_mat3,
                         vp,
                         eye_position,
+                        view_right,
+                        view_up,
+                        view_forward,
                         color: layer_color,
                         brightness: layer.brightness,
                         alpha: layer_alpha,
@@ -7261,6 +7373,9 @@ struct UniformEvalContext<'a> {
     normal_mat3: [f32; 12],
     vp: Mat4,
     eye_position: [f32; 3],
+    view_right: [f32; 3],
+    view_up: [f32; 3],
+    view_forward: [f32; 3],
     color: [f32; 3],
     brightness: f32,
     alpha: f32,
@@ -7309,6 +7424,9 @@ fn pack_uniform_buffer_into(
             }
             "g_ShadowMatrix" => write_bytes(buf, off, ctx.shadow_matrix.as_bytes()),
             "g_EyePosition" => write_f32s(buf, off, &ctx.eye_position),
+            "g_ViewRight" | "g_OrientationRight" => write_f32s(buf, off, &ctx.view_right),
+            "g_ViewUp" | "g_OrientationUp" => write_f32s(buf, off, &ctx.view_up),
+            "g_ViewForward" | "g_OrientationForward" => write_f32s(buf, off, &ctx.view_forward),
             "g_LightAmbientColor" => write_f32s(buf, off, &ctx.ambient_color),
             "g_LightSkylightColor" => write_f32s(buf, off, &ctx.skylight_color),
             "g_FogDistanceColor" => write_f32s(buf, off, &ctx.fog_distance_color),
@@ -7750,6 +7868,7 @@ fn load_object_model_and_pass(
     let pass = model
         .as_ref()
         .and_then(|m| m.material.as_deref())
+        .or(obj.sprite.as_deref())
         .and_then(|p| assets.read_text(p))
         .and_then(|txt| MaterialDefinition::parse_str(&txt).ok())
         .and_then(|mat| mat.passes.into_iter().next())
@@ -7772,6 +7891,9 @@ fn resolve_layer_size(
         && sz[1] > 0.0
     {
         return sz;
+    }
+    if obj.sprite.is_some() {
+        return [1.0, 1.0];
     }
     if let Some(m) = model
         && let (Some(w), Some(h)) = (m.width, m.height)

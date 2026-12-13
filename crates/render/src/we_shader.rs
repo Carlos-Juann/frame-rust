@@ -965,7 +965,7 @@ fn rewrite_to_glsl_450(
     let mut uniforms = Vec::new();
     let mut samplers = Vec::new();
     let mut next_binding: u32 = 1;
-    let mut next_attr_loc: u32 = 7;
+    let mut next_attr_loc: u32 = 10;
     let mut next_varying_loc: u32 = 0;
     let mut local_varying_map: BTreeMap<String, u32> =
         varying_locations.cloned().unwrap_or_default();
@@ -1050,6 +1050,9 @@ fn rewrite_to_glsl_450(
                 "a_BlendWeights" => 4,
                 "a_TexCoordVec4" => 5,
                 "a_Tangent4" => 6,
+                "a_Color" => 7,
+                "a_TexCoordC2" => 8,
+                "a_TexCoordVec4C1" => 9,
                 _ => {
                     let l = next_attr_loc;
                     next_attr_loc += 1;
@@ -2154,5 +2157,43 @@ void main() {
             "uint modulo WGSL must parse cleanly:\n{}",
             fs_mod.wgsl
         );
+
+        // 4. Custom particle shader vertex/fragment attributes (`a_Color`, `a_TexCoordVec4`, `a_TexCoordC2`).
+        let part_vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec3 g_Color1; // {"material":"color1","default":"1 1 1"}
+uniform vec3 g_Color2; // {"material":"color2","default":"0 0 1"}
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+attribute vec2 a_TexCoordC2;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+varying float v_Blur;
+void main() {
+    v_Blur = smoothstep(-1.0, 1.0, a_Position.z);
+    v_TexCoord = a_TexCoordVec4.xy;
+    v_Color = vec4(mix(g_Color1, g_Color2, a_Color.r), a_Color.a * 0.5);
+    gl_Position = mul(vec4(a_Position + vec3(a_TexCoordC2, 0.0), 1.0), g_ModelViewProjectionMatrix);
+}
+"#;
+        let part_frag = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+varying float v_Blur;
+void main() {
+    float a = texSample2D(g_Texture0, v_TexCoord).r;
+    float blur = v_Blur * 0.4;
+    a = smoothstep(0.4 - blur, 0.5 + blur, a);
+    gl_FragColor = v_Color * a;
+}
+"#;
+        let (pvs, pfs) = translate_we_shader_pair(part_vert, part_frag, &BTreeMap::new(), |_| None)
+            .expect("custom particle shader pair translates cleanly");
+        assert!(pvs.wgsl.contains("@location(5)"));
+        assert!(pvs.wgsl.contains("@location(7)"));
+        assert!(pvs.wgsl.contains("@location(8)"));
+        assert!(pfs.wgsl.contains("@fragment"));
     }
 }

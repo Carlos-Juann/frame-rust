@@ -584,6 +584,12 @@ pub struct SceneObject {
     /// Whether this light or 3D model casts real-time shadows.
     #[serde(default)]
     pub castshadow: Option<bool>,
+    /// Direct material JSON path for a billboard sprite object (e.g. `"materials/sprites/sunsprite.json"`).
+    #[serde(default)]
+    pub sprite: Option<String>,
+    /// Whether this sprite/object's `origin` is offset relative to the active camera eye position.
+    #[serde(default)]
+    pub camerarelative: Option<bool>,
     /// Text font path (e.g. `"fonts/8bitOperatorPlus8-Regular.ttf"`).
     #[serde(default)]
     pub font: Option<String>,
@@ -647,7 +653,7 @@ impl SceneObject {
             SceneObjectKind::Camera
         } else if self.model.is_some() {
             SceneObjectKind::Model3D
-        } else if self.image.is_some() || self.solid == Some(true) {
+        } else if self.image.is_some() || self.sprite.is_some() || self.solid == Some(true) {
             SceneObjectKind::ImageOrModel
         } else {
             SceneObjectKind::Other
@@ -882,5 +888,28 @@ mod tests {
                 .resolve_value(&props),
             Some(Value::Bool(true))
         );
+    }
+
+    #[test]
+    fn classifies_camera_relative_sprite_object() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 9,
+                    "name": "sun",
+                    "camerarelative": true,
+                    "origin": "-1 0 1",
+                    "scale": "1 1 1",
+                    "sprite": "materials/sprites/sunsprite.json"
+                }
+            ]
+        }"#;
+        let doc = SceneDocument::parse_str(json).expect("parse sprite object");
+        assert_eq!(doc.objects[0].kind(), SceneObjectKind::ImageOrModel);
+        assert_eq!(
+            doc.objects[0].sprite.as_deref(),
+            Some("materials/sprites/sunsprite.json")
+        );
+        assert_eq!(doc.objects[0].camerarelative, Some(true));
     }
 }

@@ -1,9 +1,14 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Road to 95%+ Parity (Steps 1 & 2 Complete: Dynamic `createLayer`, Sound `.play()`, Auto-Start, EXE Icon, Text Auto-Expand, Media Foundation MP4 `.tex` & 3D Shadow Maps)** — Complete (`100/100` CI tests, `0` warnings)!
+- **Milestone: Full 28-Scene + Web Parity Audit (`v0.2.1-beta` -> 100% Zero-Fallback Parity)** — Complete! All 28 installed Scene wallpapers (16 WE presets + 12 Workshop scenes) render with `0` crashes, `0` skipped effects, and `0` fallback shaders.
 
 ## Completed
+- **Full 28-Scene + Web Parity Sweep (`ccb9aff` -> latest)**:
+  - Fixed legacy `project.json` type inference (`audiophile`, `techno`), WebView2 `WebContext` isolation + 30 Hz IPC pacing (`corsair_collection` freeze), on-demand Raw Input left-click capture + 3D cursor world-space scale (`dino_run` jump, `3477054430` cat head tracking), sampler `#define` aliases + `a_TexCoordVec4`/`a_Tangent4` locations + 3D opaque `"normal"` blend (`arsenal` 6/6 real WE PBR), unpacked scalar uniform arrays + HLSL `uint` `%` + `obj.color_blend_mode` + `LocalComposeCapture` + `nocull` mirrored 2D + `getTextureAnimation().setFrame` (`3299228616` 15/15 effects), and DX12 `desired_maximum_frame_latency = 2` (`neon_sunset` tear-free).
+  - Added first-class `sprite` billboard objects (`SceneObject.sprite` + `camerarelative` + `g_ViewRight/Up/Forward` + `billboard4`), eliminating the white square on `ricepod` (`11/11` WE shaders, `fallback=0`).
+  - Added native translated custom WE particle shaders (`ParticleCustomShader` via `we_shader` + `a_Color`/`a_TexCoordC2`/`a_TexCoordVec4C1` + `starttime` prewarm up to 60s), delivering crisp depth-blurred HDR bokeh on `shimmering_particles` (`dustmotes` & `small_motes_copy1`).
+  - Hardened `frame-web` preload shim with `Object.defineProperty(window, "wallpaperPropertyListener", ...)` trap so late/module listener assignments always receive initial general + user properties.
 - **Phase 0**: Workspace skeleton (10 crates + `xtask`), governance docs, license audit, and research docs.
 - **Phase 1**: Win32 RAII `frame-desktop-host` (24H2 Raised Desktop + classic WorkerW, multi-monitor, Per-Monitor V2 DPI, fullscreen + **maximized window** + battery + lock pause, async Raw Input cursor forwarding, Explorer restart recovery) + `frame-render` DX12 DirectComposition `LowPower` iGPU animated color MVP (`run-color`, verified live).
 - **Phase 2**: `frame-scene` `project.json` + Steam VDF loader, `frame-video` thin LGPL-safe `libloading` `libmpv` D3D11VA zero-copy player (`run-video`, `bench-video`, verified live at 60 FPS).
