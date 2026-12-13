@@ -577,6 +577,8 @@ struct PreparedLayer {
     skip_when_silent: bool,
     /// If `Some(rt)`, copy the current `scene_rt` into `rt` before executing this layer's passes.
     capture_scene_into: Option<Arc<GpuTexture>>,
+    /// If `Some(rt)`, clear `rt` to transparent before executing this non-fullscreen compose layer's passes.
+    clear_rt_before_passes: Option<Arc<GpuTexture>>,
     vertex_buffer: wgpu::Buffer,
     /// Optional `.mdl` puppet mesh vertex/index buffers and skeletal rig evaluator (Stage S5).
     puppet_vb: Option<wgpu::Buffer>,
@@ -1258,6 +1260,7 @@ impl SceneRenderer {
 
             let mut prepared_passes: Vec<CompiledPass> = Vec::new();
             let mut capture_scene_into: Option<Arc<GpuTexture>> = None;
+            let mut clear_rt_before_passes: Option<Arc<GpuTexture>> = None;
             let mut puppet_effect_output_rt: Option<Arc<GpuTexture>> = None;
 
             // If this is the very last visible drawable node and is an unconditional fullscreen
@@ -1357,7 +1360,11 @@ impl SceneRenderer {
                             // Single-pass compose layer: snapshot `scene_rt` -> `ping_a` before draw.
                             capture_scene_into = Some(Arc::clone(&ping_a));
                         }
-                    } else if !is_compose && !used_direct_input {
+                    } else if is_compose {
+                        // Local non-fullscreen compose layer (e.g., `Simple_Audio_Bars`): guarantee
+                        // `ping_a` (`g_Texture0` / `previous`) is transparent with exact `rt_w × rt_h`.
+                        clear_rt_before_passes = Some(Arc::clone(&ping_a));
+                    } else if !used_direct_input {
                         // Draw base layer (unskinned atlas quad) into `ping_a` first.
                         let base_pass = compile_material_pass(
                             gpu,
@@ -1543,6 +1550,7 @@ impl SceneRenderer {
                 fullscreen,
                 skip_when_silent,
                 capture_scene_into,
+                clear_rt_before_passes,
                 vertex_buffer,
                 puppet_vb,
                 puppet_ib,
@@ -1967,6 +1975,17 @@ impl SceneRenderer {
             };
 
             if layer.skip_when_silent && audio_snap.is_silent() {
+                // Keep any effect uniform scripts (e.g., fade-in/out opacity timers) ticking
+                // even while skipping the GPU draw during audio silence.
+                if let Some(se_cell) = &self.script_engine {
+                    let mut se = se_cell.borrow_mut();
+                    for cpass in &layer.passes {
+                        for (_, handle, cell) in &cpass.scripted_constants {
+                            let v = se.update_f32(*handle, cell.get());
+                            cell.set(v);
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -2073,6 +2092,32 @@ impl SceneRenderer {
                         depth_or_array_layers: 1,
                     },
                 );
+            }
+
+            // Local non-fullscreen compose layer clear: ensure `ping_a` (`previous`) is transparent.
+            if let Some(rt) = &layer.clear_rt_before_passes {
+                flush_scene_draws(
+                    &mut pending_draws,
+                    &mut encoder,
+                    &mut scene_cleared,
+                    self.clear_color,
+                );
+                let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-local-compose-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &rt.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
             }
 
             let normal_mat3 = model.normal_mat3_std140();
@@ -4075,7 +4120,8 @@ fn write_json_uniform(dst: &mut [u8], offset: usize, glsl_type: &str, val: &Valu
         }
         Value::String(s) => {
             let nums: Vec<f32> = s
-                .split_whitespace()
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
                 .filter_map(|p| p.parse::<f32>().ok())
                 .collect();
             if !nums.is_empty() {

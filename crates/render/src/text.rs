@@ -119,16 +119,21 @@ pub enum TextAlignV {
     Bottom,
 }
 
+/// Wallpaper Engine rasterizes `Text` layer `pointsize` at 300 DPI (`300 / 72 = 4.1667 px/pt`),
+/// empirically verified against WE editor-authored `size` bounds on `8bitOperatorPlus8-Regular.ttf`
+/// (`25 pt` -> `120 px`) and `RobotoMono-Regular.ttf` (`6 pt` -> `33 px`, `15 px/char`).
+const WE_TEXT_PX_PER_PT: f32 = 300.0 / 72.0;
+
 /// Configuration extracted from a `scene.json` `Text` object.
 #[derive(Debug, Clone)]
 pub struct TextLayerConfig {
     /// Initial UTF-8 text string.
     pub initial_text: String,
-    /// Logical text box width and height in scene pixels.
+    /// Editor-authored initial text box width and height in scene pixels.
     pub box_size: [f32; 2],
-    /// Optional texture bleed padding around `box_size`.
+    /// Optional texture bleed padding around the text quad (used by effects, never subtracted from text size).
     pub padding: f32,
-    /// Font size in typographic points (converted to px via `pt * 96/72`).
+    /// Font size in Wallpaper Engine points (converted to px via `pt * 300/72`).
     pub point_size: f32,
     /// Horizontal alignment.
     pub align_h: TextAlignH,
@@ -138,8 +143,12 @@ pub struct TextLayerConfig {
     pub opaque_background: bool,
     /// Background RGB color (`0..1`).
     pub bg_color: [f32; 3],
+    /// Optional wrap width (`limitwidth` + `maxwidth`).
+    pub max_width: Option<f32>,
     /// Optional row clamp (`limitrows` + `maxrows`).
     pub max_rows: Option<usize>,
+    /// Whether truncated rows append an ellipsis (`limituseellipsis`).
+    pub use_ellipsis: bool,
 }
 
 /// Pre-allocated GPU text rasterizer and quad draw pipeline for one `Text` scene object.
@@ -224,11 +233,17 @@ impl TextQuadRenderer {
             .and_then(|d| d.resolve_value(user_props))
             .and_then(|v| v.as_f64().map(|f| f as f32))
             .unwrap_or(1.0);
+        let max_width = if obj.limitwidth == Some(true) {
+            obj.maxwidth.filter(|w| *w > 0.0)
+        } else {
+            None
+        };
         let max_rows = if obj.limitrows == Some(true) {
             obj.maxrows.map(|r| r.max(1) as usize)
         } else {
             None
         };
+        let use_ellipsis = obj.limituseellipsis.unwrap_or(false);
 
         let config = TextLayerConfig {
             initial_text,
@@ -243,13 +258,30 @@ impl TextQuadRenderer {
                 (bg_color[1] * bg_bright).clamp(0.0, 1.0),
                 (bg_color[2] * bg_bright).clamp(0.0, 1.0),
             ],
+            max_width,
             max_rows,
+            use_ellipsis,
         };
 
-        // Allocate texture matching `box_size` (clamped to [16, 2048]) so layout coordinates match
-        // WE's authored `size` quad 1:1 in scene pixels.
-        let tex_width = (config.box_size[0].ceil() as u32).clamp(16, 2048);
-        let tex_height = (config.box_size[1].ceil() as u32).clamp(16, 2048);
+        // Size the backing texture to the maximum dynamic layout area (respecting `maxwidth` and
+        // `maxrows` so live SMTC song titles & artists never clip to placeholder `size`), while
+        // keeping 1:1 scene-pixel texel density.
+        let px_size = (config.point_size * WE_TEXT_PX_PER_PT).clamp(6.0, 1024.0);
+        let line_h = font
+            .horizontal_line_metrics(px_size)
+            .map_or(px_size * 1.25, |m| m.new_line_size.max(px_size));
+        let target_w = if let Some(mw) = config.max_width {
+            mw.max(config.box_size[0])
+        } else {
+            (config.box_size[0] * 1.25).max(px_size * 2.0)
+        };
+        let target_h = if let Some(mr) = config.max_rows {
+            (line_h * mr as f32 + 12.0).max(config.box_size[1])
+        } else {
+            config.box_size[1].max(line_h + 8.0)
+        };
+        let tex_width = (target_w.ceil() as u32).clamp(16, 2048);
+        let tex_height = (target_h.ceil() as u32).clamp(16, 1024);
 
         let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some(&format!("text-tex-{}", obj.name)),
@@ -294,32 +326,43 @@ impl TextQuadRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
-        // Centered quad in local pixel coordinates matching `box_size`.
-        let hw = config.box_size[0] * 0.5;
-        let hh = config.box_size[1] * 0.5;
+        // Anchor the 1:1 scene-pixel quad around `origin` according to `horizontalalign` / `verticalalign`
+        // (WE ortho has +Y pointing up, so `Bottom` grows upward from `origin.y`).
+        let qw = tex_width as f32;
+        let qh = tex_height as f32;
+        let (x0, x1) = match config.align_h {
+            TextAlignH::Left => (0.0, qw),
+            TextAlignH::Right => (-qw, 0.0),
+            TextAlignH::Center => (-qw * 0.5, qw * 0.5),
+        };
+        let (y0, y1) = match config.align_v {
+            TextAlignV::Bottom => (0.0, qh),
+            TextAlignV::Top => (-qh, 0.0),
+            TextAlignV::Center => (-qh * 0.5, qh * 0.5),
+        };
         let verts = [
             TextVertex {
-                pos: [-hw, -hh, 0.0],
+                pos: [x0, y0, 0.0],
                 uv: [0.0, 1.0],
             },
             TextVertex {
-                pos: [hw, -hh, 0.0],
+                pos: [x1, y0, 0.0],
                 uv: [1.0, 1.0],
             },
             TextVertex {
-                pos: [hw, hh, 0.0],
+                pos: [x1, y1, 0.0],
                 uv: [1.0, 0.0],
             },
             TextVertex {
-                pos: [-hw, -hh, 0.0],
+                pos: [x0, y0, 0.0],
                 uv: [0.0, 1.0],
             },
             TextVertex {
-                pos: [hw, hh, 0.0],
+                pos: [x1, y1, 0.0],
                 uv: [1.0, 0.0],
             },
             TextVertex {
-                pos: [-hw, hh, 0.0],
+                pos: [x0, y1, 0.0],
                 uv: [0.0, 0.0],
             },
         ];
@@ -588,14 +631,14 @@ pub fn rasterize_text_rgba(
         return;
     }
 
-    // Typographic points -> pixels at 96 DPI (WE's standard pointsize scaling).
-    let px_size = (cfg.point_size * (96.0 / 72.0)).clamp(6.0, 512.0);
-    let pad = cfg
-        .padding
-        .min((width as f32 * 0.25).max(0.0))
-        .min((height as f32 * 0.25).max(0.0));
-    let inner_w = (width as f32 - pad * 2.0).max(8.0);
-    let inner_h = (height as f32 - pad * 2.0).max(8.0);
+    // Wallpaper Engine rasterizes `pointsize` at 300 DPI (`pt * 300/72`).
+    let px_size = (cfg.point_size * WE_TEXT_PX_PER_PT).clamp(6.0, 1024.0);
+    let layout_w = cfg.max_width.unwrap_or(width as f32).min(width as f32);
+    let layout_x = match cfg.align_h {
+        TextAlignH::Left => 0.0,
+        TextAlignH::Right => (width as f32 - layout_w).max(0.0),
+        TextAlignH::Center => ((width as f32 - layout_w) * 0.5).max(0.0),
+    };
 
     let horizontal_align = match cfg.align_h {
         TextAlignH::Left => HorizontalAlign::Left,
@@ -608,28 +651,46 @@ pub fn rasterize_text_rgba(
         TextAlignV::Bottom => VerticalAlign::Bottom,
     };
 
-    let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
-    layout.reset(&LayoutSettings {
-        x: pad,
-        y: pad,
-        max_width: Some(inner_w),
-        max_height: Some(inner_h),
+    let settings = LayoutSettings {
+        x: layout_x,
+        y: 0.0,
+        max_width: Some(layout_w.max(8.0)),
+        max_height: Some(height as f32),
         horizontal_align,
         vertical_align,
         line_height: 1.0,
         wrap_style: WrapStyle::Word,
         wrap_hard_breaks: true,
-    });
+    };
 
     let fonts = [font];
-    // Respect `max_rows` by truncating explicit newlines when set.
-    let display_text: std::borrow::Cow<'_, str> = if let Some(max_r) = cfg.max_rows {
-        let limited: Vec<&str> = text.lines().take(max_r).collect();
-        std::borrow::Cow::Owned(limited.join("\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
-    layout.append(&fonts, &TextStyle::new(&display_text, px_size, 0));
+    let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
+    layout.reset(&settings);
+    layout.append(&fonts, &TextStyle::new(text, px_size, 0));
+
+    // Enforce `limitrows` / `maxrows` (and optional `"..."` ellipsis) on wrapped visual lines.
+    if let Some(max_r) = cfg.max_rows
+        && let Some(lines) = layout.lines()
+        && lines.len() > max_r
+    {
+        let end_glyph = lines[max_r - 1].glyph_end;
+        let glyphs = layout.glyphs();
+        let mut kept = String::new();
+        for g in glyphs.iter().take(end_glyph) {
+            kept.push(g.parent);
+        }
+        let mut trimmed = kept.trim_end().to_string();
+        if cfg.use_ellipsis {
+            if trimmed.chars().count() > 3 {
+                let target_chars = trimmed.chars().count() - 3;
+                trimmed = trimmed.chars().take(target_chars).collect();
+                trimmed = trimmed.trim_end().to_string();
+            }
+            trimmed.push_str("...");
+        }
+        layout.reset(&settings);
+        layout.append(&fonts, &TextStyle::new(&trimmed, px_size, 0));
+    }
 
     for glyph in layout.glyphs() {
         if glyph.width == 0 || glyph.height == 0 {

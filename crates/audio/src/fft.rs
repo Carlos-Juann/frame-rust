@@ -3,8 +3,9 @@
 
 use std::f32::consts::TAU;
 
-/// FFT window length (1024 samples ~= 21.3 ms @ 48 kHz -> ~46.9 Hz bin resolution).
-pub const FFT_SIZE: usize = 1024;
+/// FFT window length (2048 samples ~= 42.7 ms @ 48 kHz -> ~23.4 Hz bin resolution
+/// for crisp low-frequency bass bar separation across 64 bands).
+pub const FFT_SIZE: usize = 2048;
 /// Number of spectrum bands per stereo channel (`64` Left + `64` Right = `128` total).
 pub const BANDS_PER_CHANNEL: usize = 64;
 

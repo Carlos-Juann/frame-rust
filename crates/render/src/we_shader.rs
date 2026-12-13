@@ -831,6 +831,34 @@ vec3 mix(float a, vec3 b, vec3 t) { return mix(vec3(a), b, t); }
 vec3 mix(vec3 a, float b, vec3 t) { return mix(a, vec3(b), t); }
 vec4 mix(float a, vec4 b, float t) { return mix(vec4(a), b, t); }
 vec4 mix(vec4 a, float b, float t) { return mix(a, vec4(b), t); }
+
+float _we_smoothstep(float e0, float e1, float x) {
+    float d = e1 - e0;
+    if (abs(d) < 1e-6) {
+        return (e0 <= e1) ? step(e0, x) : (1.0 - step(e1, x));
+    }
+    float t = clamp((x - e0) / d, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+vec2 _we_smoothstep(vec2 e0, vec2 e1, vec2 x) {
+    return vec2(_we_smoothstep(e0.x, e1.x, x.x), _we_smoothstep(e0.y, e1.y, x.y));
+}
+vec2 _we_smoothstep(float e0, float e1, vec2 x) {
+    return vec2(_we_smoothstep(e0, e1, x.x), _we_smoothstep(e0, e1, x.y));
+}
+vec3 _we_smoothstep(vec3 e0, vec3 e1, vec3 x) {
+    return vec3(_we_smoothstep(e0.x, e1.x, x.x), _we_smoothstep(e0.y, e1.y, x.y), _we_smoothstep(e0.z, e1.z, x.z));
+}
+vec3 _we_smoothstep(float e0, float e1, vec3 x) {
+    return vec3(_we_smoothstep(e0, e1, x.x), _we_smoothstep(e0, e1, x.y), _we_smoothstep(e0, e1, x.z));
+}
+vec4 _we_smoothstep(vec4 e0, vec4 e1, vec4 x) {
+    return vec4(_we_smoothstep(e0.x, e1.x, x.x), _we_smoothstep(e0.y, e1.y, x.y), _we_smoothstep(e0.z, e1.z, x.z), _we_smoothstep(e0.w, e1.w, x.w));
+}
+vec4 _we_smoothstep(float e0, float e1, vec4 x) {
+    return vec4(_we_smoothstep(e0, e1, x.x), _we_smoothstep(e0, e1, x.y), _we_smoothstep(e0, e1, x.z), _we_smoothstep(e0, e1, x.w));
+}
+#define smoothstep _we_smoothstep
 "#;
 
 struct RewrittenGlsl {
@@ -1578,7 +1606,7 @@ varying vec2 v_TexCoord;
 
 void main() {
     vec4 c = texSample2D(g_Texture0, v_TexCoord);
-    c.rgb = lerp(c.rgb, CAST3(saturate(g_Brightness)), 0.1);
+    c.rgb = lerp(c.rgb, CAST3(saturate(g_Brightness)), smoothstep(0.5, 0.5, v_TexCoord.x));
     c.a *= g_UserAlpha;
     gl_FragColor = c;
 }

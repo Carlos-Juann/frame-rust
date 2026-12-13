@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use frame_audio::{SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
+use frame_audio::{
+    AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState,
+    SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture,
+};
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
     enable_per_monitor_dpi_awareness, trim_process_working_set,
@@ -39,6 +42,8 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         .unwrap_or(0.0);
     let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
     let high_perf = has_flag(args, "--high-perf");
+    let demo_audio = has_flag(args, "--demo-audio");
+    let demo_media = has_flag(args, "--demo-media");
 
     let cfg = GpuContextConfig {
         backend: GraphicsBackendPreference::Dx12WithVulkanFallback,
@@ -60,6 +65,33 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
+    if demo_audio {
+        let mut snap = AudioSpectrumSnapshot::SILENT;
+        for i in 0..64 {
+            let x = i as f32 / 63.0;
+            let wave = (0.85 * (-x * 1.4).exp() + 0.25 * (x * 14.0).sin().abs()).clamp(0.05, 1.0);
+            snap.left_64[i] = wave;
+            snap.right_64[i] = (wave * 0.92).clamp(0.05, 1.0);
+            snap.peak = snap.peak.max(wave);
+        }
+        renderer.set_audio_spectrum(snap);
+    }
+    if demo_media {
+        renderer.dispatch_media(&MediaMetadataSnapshot {
+            title: "Bohemian Rhapsody - Remastered 2011".to_string(),
+            artist: "Queen".to_string(),
+            sub_title: String::new(),
+            album_title: "A Night at the Opera".to_string(),
+            album_artist: "Queen".to_string(),
+            state: AudioMediaPlaybackState::Playing,
+        });
+        // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
+        let mut t = 0.0f32;
+        while t < time_sec {
+            let _ = renderer.render_to_rgba(&gpu, 64, 64, t, None);
+            t += 1.0 / 30.0;
+        }
+    }
     renderer
         .render_to_png(&gpu, width, height, time_sec, None, &out_path)
         .map_err(|e| e.to_string())?;
