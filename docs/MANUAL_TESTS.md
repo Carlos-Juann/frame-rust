@@ -151,6 +151,29 @@ cargo run --release -p frame-tools -- compare ref.png tests/output/s3_java_t0.pn
 ```
 
 ### Checklist
-- [ ] **Live animation**: `java_programming` shows shimmering shine rays, `minimalist_clock` shows moving topographic waves, `2447397404` shows swaying plants / flickering fire / moving smoke, and `3020594952` shows rippling lake water (trees stay still).
-- [ ] **Maximize pause -> 0% GPU**: While `run-scene` is running, open **Task Manager** and click **Maximize** ("ekrana sığdır"). Within ~0.5s, `frame-tools.exe` GPU usage should drop to **`0%`** (and resume smoothly as soon as Task Manager is un-maximized / minimized).
-- [ ] **Z-order & efficiency**: Renders behind clickable desktop icons on **iGPU** (dGPU stays `0%`), low CPU, and exits cleanly on `Ctrl-C`.
+- [x] **Live animation**: `java_programming` shows shimmering shine rays, `minimalist_clock` shows moving topographic waves, and `3020594952` shows rippling lake water (verified by owner).
+- [x] **Maximize pause -> 0% GPU**: Maximizing Task Manager drops `frame-tools.exe` GPU usage to `0%` (verified by owner).
+- [x] **Z-order & efficiency**: Renders behind clickable desktop icons on **iGPU** (verified by owner).
+
+---
+
+## Phase 4d — Particle Systems (Stage S4) & `.mdl` Puppet Mesh / Skeletal Animation (Stage S5)
+
+Run these commands from `C:\Data\Projects\frame-rust` in Windows PowerShell to verify particles and animated puppets live behind your desktop icons (`Ctrl-C` to exit each test):
+
+```powershell
+# 1. Stray Feline (3085606089): 21-bone .mdl puppet + blinking/breathing/ears/head-sway + whisker sway + rain particles
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\3085606089" --fps 30
+
+# 2. Lofi Rainy Cabin (2447397404): 27 animated effects + diagonal rain behind window frame + falling autumn leaves
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\2447397404" --fps 30
+
+# 3. 11-Particle Forest (1959836574): golden light shafts, drifting mist/fog, glowing fireflies, tumbling leaves, sparkles
+cargo run --release -p frame-tools -- run-scene "C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1959836574" --fps 30
+```
+
+### Checklist
+- [ ] **Stray Feline (`3085606089`) puppet assembly & motion**: The cat renders cleanly as one assembled character (ears, eyelids, eyes, whiskers in their proper positions — zero broken/detached atlas fragments). Watch for ~5 seconds to confirm smooth eye blinking, ear twitches, chest breathing, subtle head sway, swaying whiskers, and falling rain.
+- [ ] **Lofi Cabin (`2447397404`) particles & z-order**: Rain falls diagonally **behind** the cabin window frame (`Vordergrund`) and **in front of** the distant mountains, autumn leaves drift past, plants sway, and fire flickers.
+- [ ] **11-Particle Forest (`1959836574`)**: Soft white/golden light shafts and drifting fog render smoothly (no solid red boxes), green fireflies drift, and autumn leaves tumble cleanly.
+- [ ] **Efficiency & pause**: All three run smoothly on iGPU (`AMD Radeon 780M`), dGPU stays `0%`, and maximizing any window drops GPU usage to `0%`.

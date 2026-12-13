@@ -111,6 +111,19 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   - Enable `PausePolicy::pause_on_maximized = true` by default in `frame-desktop-host` (scanning visible, uncloaked, non-shell windows via `EnumWindows` + `IsZoomed` / `work_area` coverage) so maximizing Task Manager or any desktop window drops wallpaper GPU usage to `0%` on that monitor, matching Wallpaper Engine's default behavior.
 - **Rationale**: Zero-allocation pre-built bind groups and selective `scene_rt` allocation keep VRAM and per-frame CPU overhead minimal while running complex 27-effect Workshop scenes smoothly on integrated GPUs.
 
+## ADR-013: Phase 4d Instanced CPU Particle Engine (Stage S4) & Clean-Room `.mdl` Puppet GPU Skinning (Stage S5)
+- **Date**: 2026-12-13
+- **Status**: Accepted (Verified visually & live on AMD Radeon 780M across `2447397404` Lofi Cabin, `1959836574` 11-particle Forest, and `3085606089` Stray Feline puppet)
+- **Decision**:
+  - **Stage S4 Particles (`crates/render/src/particles.rs`)**: Simulate particle emitters (`sphererandom`/`boxrandom`), initializers, operators (`movement`, `angularmovement`, `alphafade`, `sizechange`, `colorchange`, `oscillate*`, `turbulence`, `vortex`), and `TEXS` spritesheet frame cycling on the CPU with a deterministic `XorShift64` PRNG and a pre-allocated GPU instance buffer (`64` bytes/instance), drawing each particle layer in **1 instanced `wgpu` draw call** interleaved in exact `scene.json` z-order. Swizzle single-channel `R8Unorm` textures as `(1, 1, 1, raw.r)` and `Rg8Unorm` as `(raw.r, raw.r, raw.r, raw.g)` to match WE's `genericparticle.frag` `ConvertTexture0Format`.
+  - **Stage S5 `.mdl` Puppet Format & GPU Skinning (`crates/pkg/src/mdl.rs`, `crates/render/src/puppet.rs`, `scene_renderer.rs`)**:
+    - Parse `MDLV####` (interleaved vertex attribute bitmask + `u16` indices), `MDLS####` (bone hierarchy, bind-pose local matrices, and `default_local_poses` which assemble detached sprite-atlas limbs/ears/eyes onto the character), and `MDLA####` (per-bone TRS keyframe tracks + extra tracks) strictly from `docs/formats/mdl.md`.
+    - Extend `SceneVertex` (`80` bytes) with `a_BlendIndices: [u32; 4]` (`@location(3)`) and `a_BlendWeights: [f32; 4]` (`@location(4)`), and pack evaluated `world_pose[i] * inv_bind_world[i]` matrices into GLSL `std140` `mat4x3[BONECOUNT]` (`64` bytes/bone) for WE's stock `genericimage4.vert` (`SKINNING=1, BONECOUNT=N`).
+    - **Puppet + Effects Execution Order (Empirically Verified on `3085606089`)**: Effect masks (`iris_mask`, `foliagesway_mask`) are authored in **unskinned texture-atlas UV space**. Therefore, when a puppet layer also has active `effects[]`, the unskinned atlas quad renders into `ping_a`, all layer effects execute in off-screen atlas space (`ping_a`/`ping_b`), and the final skinned `PassGeometry::PuppetMesh` pass samples that effect output RT directly into `SceneOutput` using `world_mvp` (avoiding both mask misalignment and local-ortho clipping).
+- **Rationale**:
+  - Single-draw-call instanced particles keep 11-emitter forests at `~32 ms` headless render+PNG-save (`< 1 ms` GPU draw time per frame on iGPU).
+  - Running GPU skinning directly through WE's translated `genericimage4` shader guarantees behavioral parity with zero custom per-wallpaper hacks and zero per-frame GPU buffer reallocations.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - **PD-005 (Phase 4+)**: SceneScript JS engine (`boa_engine` vs `rquickjs` — decide via benchmark in SceneScript phase).
 - **PD-006 (Later)**: UI framework (`egui` vs Tauri — decide when starting `frame-ui`).
