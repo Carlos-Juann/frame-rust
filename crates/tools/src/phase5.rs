@@ -440,7 +440,18 @@ fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
                 }
             }
         }
-        if path.join("scene.pkg").is_file() || path.join("scene.json").is_file() {
+        let has_any_pkg = std::fs::read_dir(path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let p = e.path();
+                p.is_file()
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pkg"))
+            });
+        if has_any_pkg || path.join("scene.json").is_file() {
             return Ok(WallpaperType::Scene);
         }
         if path.join("index.html").is_file() {

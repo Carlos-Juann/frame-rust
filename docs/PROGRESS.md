@@ -1,9 +1,15 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: `v1.0.2` Polish (Interactive WiX Setup Wizard MSI, Steam Workshop Default Discover Tab, Graphify Knowledge Graph)** — Complete!
+- **Milestone: `v1.0.3` Reliability & Update UX (Custom `.pkg` Template Scenes, MP4 `IMF2DBuffer` Pitch Fix, Audio-Bar Float Subscript, Worker Error Diagnostics, Native Update Modal + Live Download Progress Bar)** — Complete!
 
 ## Completed
+- **`v1.0.3` Reliability & Polish**:
+  - **Custom-Named `.pkg` Scene Support (`3852890802`)**: Updated `SceneAssetSource::open`, `phase5.rs`, `app.rs`, and `window.rs` to resolve `<project.file stem>.pkg` (e.g. `gifscene.pkg` for GIF template scenes) and any `*.pkg` archive in the wallpaper directory instead of hardcoding `scene.pkg`.
+  - **Media Foundation 2D Pitch Fix (`3843147764`)**: Upgraded `VideoTexturePlayer` (`crates/render/src/video_tex.rs`) to lock native `IMF2DBuffer::Lock2D` row pitch before `ConvertToContiguousBuffer` and re-query `MF_MT_DEFAULT_STRIDE` on `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED`, fixing horizontal smear on non-16-aligned embedded MP4 video textures (`3000×1800`).
+  - **HLSL Audio Bar Shader Parity**: Added `#elif ...;` trailing semicolon stripping and `float` array subscript casting (`left[i] -> left[int(i)]`) in `crates/render/src/we_shader.rs` (`simple_gradient_audio_bar` compiles cleanly, `0` skipped effects on `3843147764`).
+  - **Actionable Worker Error Diagnostics**: Redirected worker stderr to `%LOCALAPPDATA%\frame-rust\logs\worker-last.log` so `WallpaperSupervisor` logs and surfaces the exact failure reason in UI error toasts instead of a generic exit code.
+  - **Native Windows 11 Update Experience**: Added pulsing top-header **Update** pill (`#btn-header-update`), centered Fluent **Update Modal Dialog** (version diff, formatted release notes, file size), and real chunked WinHTTP streaming download progress (`percent`, downloaded/total MB, stage bar) pushed live over IPC.
 - **`v1.0.2` Installer & Discover UX**:
   - Upgraded `installer/frame-rust.wxs` with full native Windows Installer Setup Wizard (`WixToolset.UI.wixext` `WixUI_InstallDir` + MIT/Apache `installer/license.rtf` + `WixToolset.Util.wixext` Finish dialog `[x] Launch frame-rust` checkbox) across both local `scripts/build-release.ps1` and GitHub Actions `.github/workflows/release.yml`.
   - Made **Steam Workshop** the default active tab when opening **Discover** (keeping **Free Catalog** as secondary toggle) and added a 1-click **Downloads** (`steam://open/downloads`) button in the Workshop inspector.

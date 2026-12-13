@@ -40,6 +40,14 @@
         </nav>
 
         <div class="header-right-bar">
+          <button class="header-update-pill" id="btn-header-update" hidden title="A new frame-rust release is available — click to review and install">
+            <span class="update-pulse-dot" id="header-update-dot"></span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65">
+              <path d="M8 2.5V10.5M4.8 7.5L8 10.7L11.2 7.5M3 13.5H13" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="header-update-label">Update</span>
+          </button>
+
           <div class="live-pill" id="live-pill">
             <span class="status-dot is-stopped" id="status-dot"></span>
             <span class="live-title" id="live-title">Stopped</span>
@@ -101,16 +109,6 @@
         </div>
       </div>
     </header>
-
-    <!-- Non-intrusive Auto-Update Banner (shown only when a newer GitHub Release exists) -->
-    <div class="update-banner" id="update-banner" hidden>
-      <span class="update-banner-text" id="update-banner-text">Update available</span>
-      <div class="update-banner-actions">
-        <button class="win-btn-accent btn-sm" id="btn-update-install">Download &amp; Install</button>
-        <button class="win-btn btn-sm" id="btn-update-notes">Release Notes</button>
-        <button class="update-dismiss" id="btn-update-dismiss" title="Dismiss">&times;</button>
-      </div>
-    </div>
 
     <!-- Main Content Surface -->
     <div class="content-frame">
@@ -698,6 +696,56 @@
         <span id="footer-summary">Loading library…</span>
         <span class="toast" id="toast" hidden></span>
       </footer>
+    </div>
+  </div>
+
+  <!-- Native Windows 11 Update Modal Dialog (Version Diff, Release Notes, Live Download Progress Bar) -->
+  <div class="modal-backdrop" id="update-modal" hidden role="dialog" aria-modal="true" aria-labelledby="upd-modal-title">
+    <div class="upd-dialog">
+      <div class="upd-dialog-head">
+        <div class="upd-dialog-brand">
+          <img class="upd-dialog-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" />
+          <div>
+            <h2 class="upd-dialog-title" id="upd-modal-title">Update available</h2>
+            <div class="upd-version-row">
+              <span class="upd-ver-pill" id="upd-cur-ver">v1.0.2</span>
+              <span class="upd-ver-arrow">&rarr;</span>
+              <span class="upd-ver-pill is-new" id="upd-new-ver">v1.0.3</span>
+              <span class="upd-size-pill" id="upd-size-pill" hidden>5.8 MB</span>
+            </div>
+          </div>
+        </div>
+        <button class="upd-close-btn" id="btn-upd-close" title="Close">&times;</button>
+      </div>
+
+      <div class="upd-dialog-body">
+        <div class="upd-notes-label">What&rsquo;s new in this release</div>
+        <div class="upd-notes-box" id="upd-notes-box"></div>
+
+        <div class="upd-progress-card" id="upd-progress-card" hidden>
+          <div class="upd-progress-top">
+            <span class="upd-progress-stage" id="upd-progress-stage">Connecting to GitHub…</span>
+            <span class="upd-progress-pct" id="upd-progress-pct">0%</span>
+          </div>
+          <div class="upd-progress-track">
+            <div class="upd-progress-fill" id="upd-progress-fill"></div>
+          </div>
+          <div class="upd-progress-meta">
+            <span id="upd-progress-bytes">Preparing download…</span>
+            <span id="upd-progress-hint">Verified MSI installer</span>
+          </div>
+        </div>
+
+        <div class="upd-error-box" id="upd-error-box" hidden></div>
+      </div>
+
+      <div class="upd-dialog-foot">
+        <button class="link-btn" id="btn-update-notes">View on GitHub</button>
+        <div class="upd-foot-actions">
+          <button class="win-btn" id="btn-update-dismiss">Later</button>
+          <button class="win-btn-accent" id="btn-update-install">Download &amp; Install</button>
+        </div>
+      </div>
     </div>
   </div>
 

@@ -375,8 +375,8 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
     let f_img_s = encode_wide("*.png;*.jpg;*.jpeg;*.webp;*.bmp");
     let f_web_n = encode_wide("Web & Application (*.html, *.exe)");
     let f_web_s = encode_wide("*.html;*.htm;*.exe");
-    let f_scn_n = encode_wide("Wallpaper Engine Scene (project.json, scene.pkg)");
-    let f_scn_s = encode_wide("project.json;scene.pkg;scene.json");
+    let f_scn_n = encode_wide("Wallpaper Engine Scene (project.json, *.pkg)");
+    let f_scn_s = encode_wide("project.json;*.pkg;scene.json");
 
     let filters = [
         COMDLG_FILTERSPEC {

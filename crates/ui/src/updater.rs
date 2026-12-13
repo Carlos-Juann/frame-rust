@@ -5,13 +5,15 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WinHttpAddRequestHeaders, WinHttpCloseHandle,
-    WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption,
 };
 use windows::core::PCWSTR;
 
@@ -36,12 +38,30 @@ pub struct UpdateCheckResult {
     pub msi_url: Option<String>,
     /// Suggested filename for the `.msi` installer.
     pub msi_name: Option<String>,
+    /// Reported `.msi` asset size in bytes (from GitHub Releases metadata), if available.
+    pub msi_size_bytes: Option<u64>,
     /// GitHub Release HTML page URL.
     pub release_url: Option<String>,
     /// Short human-readable summary of release notes.
     pub release_notes: String,
     /// Non-empty when the network check failed.
     pub error: Option<String>,
+}
+
+/// Live streaming download/install progress event pushed to the Update Modal UI.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgress {
+    /// `"connecting"` | `"downloading"` | `"verifying"` | `"launching"` | `"error"`
+    pub stage: String,
+    /// Progress percentage (`0..=100`).
+    pub percent: u8,
+    /// Bytes downloaded so far.
+    pub downloaded_bytes: u64,
+    /// Total expected bytes (`0` if server omitted `Content-Length`).
+    pub total_bytes: u64,
+    /// Human-readable status text.
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +83,8 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: u64,
 }
 
 /// Parsed SemVer core + pre-release flag (`major.minor.patch[-pre]`).
@@ -130,6 +152,7 @@ pub fn check_for_updates() -> UpdateCheckResult {
             update_available: false,
             msi_url: None,
             msi_name: None,
+            msi_size_bytes: None,
             release_url: Some(format!(
                 "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
             )),
@@ -151,6 +174,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
                 update_available: false,
                 msi_url: None,
                 msi_name: None,
+                msi_size_bytes: None,
                 release_url: Some(format!(
                     "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
                 )),
@@ -167,6 +191,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
             update_available: false,
             msi_url: None,
             msi_name: None,
+            msi_size_bytes: None,
             release_url: Some(parsed.html_url),
             release_notes: String::new(),
             error: None,
@@ -205,6 +230,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
         update_available,
         msi_url: msi_asset.map(|a| a.browser_download_url.clone()),
         msi_name: msi_asset.map(|a| a.name.clone()),
+        msi_size_bytes: msi_asset.and_then(|a| (a.size > 0).then_some(a.size)),
         release_url: if parsed.html_url.is_empty() {
             Some(format!(
                 "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
@@ -220,11 +246,102 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
 /// Downloads a verified `.msi` installer from GitHub Releases into `%TEMP%\frame-rust-updates\`
 /// and launches the standard Windows Installer (`msiexec /i <path>`).
 pub fn download_and_launch_msi(msi_url: &str, msi_name: Option<&str>) -> Result<PathBuf, String> {
-    let (host, path) = parse_trusted_github_https_url(msi_url)?;
-    let bytes = winhttp_https_get_bytes(&host, &path, false)?;
+    download_and_launch_msi_with_progress(msi_url, msi_name, None, |_| {})
+}
+
+/// Streams a verified `.msi` installer from GitHub Releases while emitting live progress callbacks,
+/// verifies its Windows Installer header, saves it to `%TEMP%\frame-rust-updates\`, and launches
+/// the interactive Windows Installer Setup Wizard (`msiexec /i <path>`).
+pub fn download_and_launch_msi_with_progress<F>(
+    msi_url: &str,
+    msi_name: Option<&str>,
+    expected_size_bytes: Option<u64>,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    let expected_total = expected_size_bytes.unwrap_or(0);
+    on_progress(UpdateDownloadProgress {
+        stage: "connecting".to_string(),
+        percent: 0,
+        downloaded_bytes: 0,
+        total_bytes: expected_total,
+        message: "Connecting to GitHub Releases…".to_string(),
+    });
+
+    let (host, path) = match parse_trusted_github_https_url(msi_url) {
+        Ok(v) => v,
+        Err(err) => {
+            on_progress(UpdateDownloadProgress {
+                stage: "error".to_string(),
+                percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: expected_total,
+                message: err.clone(),
+            });
+            return Err(err);
+        }
+    };
+
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_pct: u8 = 255;
+    let bytes = match winhttp_https_get_bytes_streaming(
+        &host,
+        &path,
+        false,
+        expected_total,
+        |downloaded, total| {
+            let pct = downloaded
+                .saturating_mul(95)
+                .checked_div(total)
+                .map_or(0, |v| v.min(95) as u8);
+            if pct != last_pct || last_emit.elapsed() >= Duration::from_millis(60) {
+                last_pct = pct;
+                last_emit = Instant::now();
+                on_progress(UpdateDownloadProgress {
+                    stage: "downloading".to_string(),
+                    percent: pct.max(1),
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    message: "Downloading Windows installer…".to_string(),
+                });
+            }
+        },
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            on_progress(UpdateDownloadProgress {
+                stage: "error".to_string(),
+                percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: expected_total,
+                message: err.clone(),
+            });
+            return Err(err);
+        }
+    };
+
+    let final_total = bytes.len() as u64;
+    on_progress(UpdateDownloadProgress {
+        stage: "verifying".to_string(),
+        percent: 97,
+        downloaded_bytes: final_total,
+        total_bytes: final_total,
+        message: "Verifying Windows Installer package…".to_string(),
+    });
+
     // Verify Windows Installer OLE Compound File magic (`D0 CF 11 E0 A1 B1 1A E1`).
     if bytes.len() < 8 || bytes[..8] != [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
-        return Err("downloaded update file is not a valid Windows .msi installer".to_string());
+        let err = "downloaded update file is not a valid Windows .msi installer".to_string();
+        on_progress(UpdateDownloadProgress {
+            stage: "error".to_string(),
+            percent: 0,
+            downloaded_bytes: final_total,
+            total_bytes: final_total,
+            message: err.clone(),
+        });
+        return Err(err);
     }
 
     let safe_name = msi_name
@@ -237,6 +354,14 @@ pub fn download_and_launch_msi(msi_url: &str, msi_name: Option<&str>) -> Result<
     let dest = dir.join(safe_name);
     fs::write(&dest, &bytes)
         .map_err(|e| format!("failed to save installer `{}`: {e}", dest.display()))?;
+
+    on_progress(UpdateDownloadProgress {
+        stage: "launching".to_string(),
+        percent: 100,
+        downloaded_bytes: final_total,
+        total_bytes: final_total,
+        message: "Launching Setup Wizard…".to_string(),
+    });
 
     Command::new("msiexec.exe")
         .arg("/i")
@@ -288,6 +413,19 @@ fn encode_wide(s: &str) -> Vec<u16> {
 }
 
 fn winhttp_https_get_bytes(host: &str, path: &str, github_api: bool) -> Result<Vec<u8>, String> {
+    winhttp_https_get_bytes_streaming(host, path, github_api, 0, |_, _| {})
+}
+
+fn winhttp_https_get_bytes_streaming<F>(
+    host: &str,
+    path: &str,
+    github_api: bool,
+    fallback_total: u64,
+    mut on_chunk: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, u64),
+{
     let ua = encode_wide(concat!(
         "frame-rust/",
         env!("CARGO_PKG_VERSION"),
@@ -356,8 +494,36 @@ fn winhttp_https_get_bytes(host: &str, path: &str, github_api: bool) -> Result<V
             .map_err(|e| format!("HTTPS response failed: {e}"))?;
     }
 
-    let mut out = Vec::new();
+    // Query server-reported Content-Length for accurate progress percentages.
+    let mut content_len: u32 = 0;
+    let mut content_len_size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `content_len` is a valid 4-byte `u32` buffer matching `WINHTTP_QUERY_FLAG_NUMBER`.
+    let total_bytes = if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut content_len as *mut u32).cast()),
+            &mut content_len_size,
+            std::ptr::null_mut(),
+        )
+    }
+    .is_ok()
+        && content_len > 0
+    {
+        u64::from(content_len)
+    } else {
+        fallback_total
+    };
+
+    let mut out = if total_bytes > 0 && total_bytes <= 64 * 1024 * 1024 {
+        Vec::with_capacity(total_bytes as usize)
+    } else {
+        Vec::new()
+    };
     const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const CHUNK_CAP: usize = 32 * 1024;
+    let mut chunk = vec![0u8; CHUNK_CAP];
     loop {
         let mut avail: u32 = 0;
         // SAFETY: Valid request handle and writable `avail`.
@@ -368,20 +534,26 @@ fn winhttp_https_get_bytes(host: &str, path: &str, github_api: bool) -> Result<V
         if avail == 0 {
             break;
         }
-        if out.len().saturating_add(avail as usize) > MAX_BYTES {
+        let to_read = (avail as usize).min(CHUNK_CAP);
+        if out.len().saturating_add(to_read) > MAX_BYTES {
             return Err("downloaded update exceeded 64 MiB safety limit".to_string());
         }
-        let mut chunk = vec![0u8; avail as usize];
         let mut read: u32 = 0;
-        // SAFETY: Valid buffer slice for `avail` bytes.
+        // SAFETY: Valid buffer slice for `to_read` bytes.
         unsafe {
-            WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), avail, &mut read)
-                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast(),
+                to_read as u32,
+                &mut read,
+            )
+            .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
         }
         if read == 0 {
             break;
         }
         out.extend_from_slice(&chunk[..read as usize]);
+        on_chunk(out.len() as u64, total_bytes);
     }
     Ok(out)
 }
@@ -417,7 +589,8 @@ mod tests {
                 },
                 {
                     "name": "frame-rust-v1.1.0-win64-setup.msi",
-                    "browser_download_url": "https://github.com/aliumutidiz/frame-rust/releases/download/v1.1.0/frame-rust-v1.1.0-win64-setup.msi"
+                    "browser_download_url": "https://github.com/aliumutidiz/frame-rust/releases/download/v1.1.0/frame-rust-v1.1.0-win64-setup.msi",
+                    "size": 6098944
                 }
             ]
         }"###;
@@ -428,6 +601,7 @@ mod tests {
             res.msi_name.as_deref(),
             Some("frame-rust-v1.1.0-win64-setup.msi")
         );
+        assert_eq!(res.msi_size_bytes, Some(6_098_944));
         assert!(res.msi_url.as_deref().unwrap().ends_with(".msi"));
 
         let up_to_date = parse_github_release_json(sample, "1.1.0");

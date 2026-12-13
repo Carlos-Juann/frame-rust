@@ -469,7 +469,8 @@ fn preprocess_conditionals(source: &str, defines: &mut HashMap<String, i64>) -> 
         if let Some(rest) = trimmed.strip_prefix("#elif ") {
             if let Some(top) = stack.last_mut() {
                 if top.parent_active && !top.branch_taken {
-                    let cond = eval_pp_expr(rest, defines) != 0;
+                    let clean_expr = rest.trim().trim_end_matches(';').trim();
+                    let cond = eval_pp_expr(clean_expr, defines) != 0;
                     top.currently_active = cond;
                     if cond {
                         top.branch_taken = true;
@@ -1227,6 +1228,7 @@ fn rewrite_to_glsl_450(
         &final_combos,
     );
     rewritten_body = rewrite_narrowing_varying_assignments(&rewritten_body, &local_varying_types);
+    rewritten_body = rewrite_float_array_subscripts(&rewritten_body);
     if !unpacked_scalar_arrays.is_empty() {
         rewritten_body =
             inject_scalar_array_unpack_in_main(&rewritten_body, &unpacked_scalar_arrays);
@@ -1241,6 +1243,65 @@ fn rewrite_to_glsl_450(
         varying_types: local_varying_types,
         attribute_locations,
     }
+}
+
+/// Rewrites HLSL float array subscripts (e.g. `float i = floor(...); left[i]`) into integer
+/// subscripts (`left[int(i)]`) required by Vulkan GLSL 450 and `naga`.
+fn rewrite_float_array_subscripts(src: &str) -> String {
+    let mut float_vars: HashSet<String> = HashSet::new();
+    for line in src.lines() {
+        let t = line.trim();
+        let rest = t
+            .strip_prefix("float ")
+            .or_else(|| t.strip_prefix("const float "));
+        if let Some(rest) = rest {
+            let var: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let after = rest
+                .trim_start()
+                .strip_prefix(&var)
+                .unwrap_or("")
+                .trim_start();
+            if !var.is_empty() && (after.starts_with('=') || after.starts_with(';')) {
+                float_vars.insert(var);
+            }
+        }
+    }
+    if float_vars.is_empty() {
+        return src.to_string();
+    }
+
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'[' {
+            // Check that the character before `[` is an identifier/closing paren (not a declaration
+            // or start of line) and extract the simple identifier inside `[ ... ]`.
+            let prev_is_expr = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b')');
+            if prev_is_expr && let Some(close_rel) = src[i + 1..].find(']') {
+                let inner = src[i + 1..i + 1 + close_rel].trim();
+                if float_vars.contains(inner) {
+                    out.push_str("[int(");
+                    out.push_str(inner);
+                    out.push_str(")]");
+                    i += close_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Rewrites HLSL implicit narrowing assignments between declared varyings (e.g. `v_NoiseCoord = v_TexCoord;`
@@ -2268,6 +2329,36 @@ void main() {
             naga::front::wgsl::parse_str(&vs_narrow.wgsl).is_ok(),
             "narrowing varying WGSL must parse cleanly:\n{}",
             vs_narrow.wgsl
+        );
+
+        // 6. Trailing semicolon on `#elif` and HLSL float array subscript (`left[i]`).
+        let float_idx_frag = r#"
+uniform float g_AudioSpectrum32Left[32];
+varying vec2 v_TexCoord;
+void main() {
+#if AUDIOSAMPLES == 16
+    float v = 0.0;
+#elif AUDIOSAMPLES == 32;
+    float i = floor(v_TexCoord.x * 32.0);
+    float v = g_AudioSpectrum32Left[i];
+#endif
+    gl_FragColor = vec4(vec3(v), 1.0);
+}
+"#;
+        let mut combos = BTreeMap::new();
+        combos.insert("AUDIOSAMPLES".to_string(), 32);
+        let fs_fidx = translate_we_shader(
+            float_idx_frag,
+            WeShaderStage::Fragment,
+            &combos,
+            None,
+            |_| None,
+        )
+        .expect("float array subscript + #elif semicolon translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_fidx.wgsl).is_ok(),
+            "float subscript WGSL must parse cleanly:\n{}",
+            fs_fidx.wgsl
         );
     }
 }

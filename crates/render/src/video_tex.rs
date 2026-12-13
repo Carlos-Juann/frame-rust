@@ -8,17 +8,17 @@
 use std::cell::RefCell;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
-    MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFVideoFormat_RGB32,
+    IMF2DBuffer, IMFAttributes, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMFByteStreamOnStream,
+    MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFSTARTUP_LITE,
+    MFShutdown, MFStartup, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 
 /// RAII guard for COM + Media Foundation lifetime on the decoder's owning thread.
 struct MfLifetimeGuard {
@@ -156,7 +156,13 @@ impl VideoTexturePlayer {
             next_decode_time: frame_duration,
             rgba_scratch: Vec::new(),
         };
-        let _ = decode_next_frame_into(&mut state.reader, width, height, stride, &mut rgba_scratch);
+        let _ = decode_next_frame_into(
+            &mut state.reader,
+            width,
+            height,
+            &mut state.stride,
+            &mut rgba_scratch,
+        );
         let first_frame = rgba_scratch.clone();
         state.rgba_scratch = rgba_scratch;
 
@@ -194,9 +200,9 @@ impl VideoTexturePlayer {
         let fd = st.frame_duration;
         st.next_decode_time = (st.next_decode_time + fd).max(time_sec + fd * 0.5);
 
-        let stride = st.stride;
         let VideoTexState {
             reader,
+            stride,
             rgba_scratch,
             ..
         } = &mut *st;
@@ -228,11 +234,12 @@ fn decode_next_frame_into(
     reader: &mut IMFSourceReader,
     width: u32,
     height: u32,
-    stride: i32,
+    stride: &mut i32,
     out_rgba: &mut [u8],
 ) -> bool {
     let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    for attempt in 0..2 {
+    let mut rewound = false;
+    for _attempt in 0..6 {
         let mut flags = 0u32;
         let mut sample = None;
         // SAFETY: Synchronous `ReadSample` call with valid output pointers.
@@ -250,8 +257,20 @@ fn decode_next_frame_into(
         {
             return false;
         }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+            // Re-query the negotiated row stride when H.264/HEVC decoders update output alignment
+            // on the first sample (e.g., non-16-aligned widths like `3000px` padded to `3008px`).
+            // SAFETY: `reader` is a valid initialized `IMFSourceReader`.
+            if let Ok(cur_type) = unsafe { reader.GetCurrentMediaType(stream_idx) } {
+                // SAFETY: `cur_type` is a valid COM `IMFMediaType` queried above.
+                if let Ok(new_stride) = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
+                    *stride = new_stride as i32;
+                }
+            }
+        }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            if attempt == 0 {
+            if !rewound {
+                rewound = true;
                 let zero_pos = PROPVARIANT::from(0i64);
                 let guid_null = GUID::zeroed();
                 // SAFETY: Rewinds the stream to timestamp 0 for seamless looping.
@@ -264,6 +283,46 @@ fn decode_next_frame_into(
         let Some(sample) = sample else {
             continue;
         };
+        // Prefer `GetBufferByIndex(0)` -> `IMF2DBuffer::Lock2D` BEFORE `ConvertToContiguousBuffer`
+        // so Media Foundation gives us the exact native 2D surface pitch (including non-16-aligned
+        // widths like `3000px` padded to `3008px` or negative bottom-up RGB32 surfaces).
+        // SAFETY: `sample` is a valid COM `IMFSample` returned by `ReadSample`.
+        let first_buf = unsafe { sample.GetBufferByIndex(0) };
+        if let Ok(raw_buf) = first_buf
+            && let Ok(buf2d) = raw_buf.cast::<IMF2DBuffer>()
+        {
+            let mut scanline0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            // SAFETY: Locks 2D video buffer for read-only extraction; paired with `Unlock2D`.
+            if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() && !scanline0.is_null() {
+                let row_bytes = (width as usize) * 4;
+                let abs_pitch = pitch.unsigned_abs().max(row_bytes as u32) as usize;
+                let h = height as usize;
+                let w = width as usize;
+                for y in 0..h {
+                    // SAFETY: `scanline0` points to row 0; `pitch` (positive top-down or negative
+                    // bottom-up) advances by `y * pitch` bytes within the locked 2D surface.
+                    let row_ptr = unsafe { scanline0.offset((y as isize) * (pitch as isize)) };
+                    // SAFETY: Locked 2D video buffer row is valid for at least `row_bytes` bytes.
+                    let src_row =
+                        unsafe { std::slice::from_raw_parts(row_ptr, row_bytes.min(abs_pitch)) };
+                    let dst_off = y * row_bytes;
+                    for x in 0..w {
+                        let s = x * 4;
+                        let d = dst_off + s;
+                        out_rgba[d] = src_row[s + 2];
+                        out_rgba[d + 1] = src_row[s + 1];
+                        out_rgba[d + 2] = src_row[s];
+                        out_rgba[d + 3] = 255;
+                    }
+                }
+                // SAFETY: Paired with `Lock2D` above.
+                unsafe {
+                    let _ = buf2d.Unlock2D();
+                }
+                return true;
+            }
+        }
         // SAFETY: Flattens the decoded frame into a contiguous buffer for lock/copy.
         let Ok(buf) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
             return false;
@@ -277,7 +336,7 @@ fn decode_next_frame_into(
         let src_len = cur_len as usize;
         // SAFETY: `ptr` is valid for `src_len` bytes until `buf.Unlock()`.
         let src = unsafe { std::slice::from_raw_parts(ptr, src_len) };
-        copy_bgrx_to_rgba(src, width, height, stride, out_rgba);
+        copy_bgrx_to_rgba(src, width, height, *stride, out_rgba);
         // SAFETY: Releases the lock acquired above.
         unsafe {
             let _ = buf.Unlock();

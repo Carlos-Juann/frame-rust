@@ -280,10 +280,16 @@ impl WallpaperSupervisor {
                 Ok(Some(exit)) => {
                     slot.child = None;
                     if !exit.success() {
-                        self.last_error = Some(format!(
-                            "Worker ({}) exited with status {exit}",
-                            slot.monitor_key
-                        ));
+                        let detail = read_last_worker_error_line();
+                        let msg = detail.unwrap_or_else(|| {
+                            format!("Worker ({}) exited with status {exit}", slot.monitor_key)
+                        });
+                        tracing::error!(
+                            monitor = %slot.monitor_key,
+                            wallpaper = %slot.wallpaper_path.display(),
+                            "wallpaper worker failed: {msg}"
+                        );
+                        self.last_error = Some(msg);
                     }
                     changed = true;
                 }
@@ -404,9 +410,12 @@ impl WallpaperSupervisor {
         if let Some(we_assets) = &settings.we_assets_override {
             cmd.arg("--we-assets").arg(we_assets);
         }
+        let stderr_stdio = open_worker_stderr_log()
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr_stdio)
             .creation_flags(CREATE_NO_WINDOW);
 
         let child = cmd.spawn().map_err(|e| {
@@ -425,6 +434,37 @@ impl WallpaperSupervisor {
             terminate_slot(slot);
         }
     }
+}
+
+fn worker_stderr_log_path() -> PathBuf {
+    crate::logs_dir().join("worker-last.log")
+}
+
+fn open_worker_stderr_log() -> Option<std::fs::File> {
+    let dir = crate::logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(worker_stderr_log_path())
+        .ok()
+}
+
+fn read_last_worker_error_line() -> Option<String> {
+    let text = std::fs::read_to_string(worker_stderr_log_path()).ok()?;
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|line| {
+            let trimmed = line.strip_prefix("Error:").unwrap_or(line).trim();
+            if trimmed.len() > 160 {
+                format!("{}…", &trimmed[..157])
+            } else {
+                trimmed.to_string()
+            }
+        })
 }
 
 fn terminate_slot(slot: &mut WorkerSlot) {

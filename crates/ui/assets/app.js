@@ -66,7 +66,9 @@
     catalogSelectedId: null,
     discoverSource: "workshop",
     updateInfo: null,
-    updateDismissed: false,
+    updateModalOpen: false,
+    updateAutoPromptedVersion: null,
+    updateProgress: null,
 
     // Installed / Favorites Filter Results drawer state
     libFilters: {
@@ -188,7 +190,23 @@
       state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
     }
     if (snapshot.updateInfo !== undefined) {
+      const prevVer = state.updateInfo && state.updateInfo.latestVersion;
       state.updateInfo = snapshot.updateInfo;
+      if (
+        state.updateInfo
+        && state.updateInfo.updateAvailable
+        && state.updateInfo.latestVersion
+        && state.updateAutoPromptedVersion !== state.updateInfo.latestVersion
+      ) {
+        state.updateAutoPromptedVersion = state.updateInfo.latestVersion;
+        state.updateModalOpen = true;
+      } else if (
+        prevVer
+        && state.updateInfo
+        && !state.updateInfo.updateAvailable
+      ) {
+        state.updateModalOpen = false;
+      }
     }
 
     if (state.settings) {
@@ -237,6 +255,14 @@
       state.workshop.selectedId = state.workshop.items[0] ? state.workshop.items[0].id : null;
     }
     renderWorkshop();
+  };
+
+  window.__frameUpdateProgress = function (prog) {
+    state.updateProgress = prog || null;
+    if (prog && prog.stage && prog.stage !== "idle") {
+      state.updateModalOpen = true;
+    }
+    renderUpdateBanner();
   };
 
   function buildFilterDrawers() {
@@ -442,18 +468,127 @@
     updateFilterBadges();
   }
 
+  function renderUpdateNotesHtml(rawNotes) {
+    const lines = String(rawNotes || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith("**Full Changelog**"));
+    if (lines.length === 0) {
+      return "<ul><li>Performance improvements, compatibility fixes, and visual parity updates.</li></ul>";
+    }
+    const items = [];
+    for (const raw of lines) {
+      const cleaned = raw
+        .replace(/^#+\s*/, "")
+        .replace(/^[-*•]\s*/, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim();
+      if (!cleaned) continue;
+      items.push(cleaned);
+    }
+    const ul = document.createElement("ul");
+    for (const item of items.slice(0, 10)) {
+      const li = document.createElement("li");
+      li.textContent = item;
+      ul.appendChild(li);
+    }
+    return ul;
+  }
+
   function renderUpdateBanner() {
-    const banner = document.getElementById("update-banner");
-    const text = document.getElementById("update-banner-text");
-    const installBtn = document.getElementById("btn-update-install");
+    const headerBtn = document.getElementById("btn-header-update");
+    const headerLabel = document.getElementById("header-update-label");
+    const modal = document.getElementById("update-modal");
     const upd = state.updateInfo;
-    if (!upd || !upd.updateAvailable || state.updateDismissed) {
-      banner.hidden = true;
+    const prog = state.updateProgress;
+    const hasUpdate = Boolean(upd && upd.updateAvailable);
+
+    if (!hasUpdate) {
+      headerBtn.hidden = true;
+      modal.hidden = true;
       return;
     }
-    banner.hidden = false;
-    text.textContent = `frame-rust ${upd.latestVersion || "update"} is available (current: v${state.appVersion})`;
-    installBtn.textContent = upd.msiUrl ? "Download & Install (.msi)" : "Open Download Page";
+
+    const latestVer = upd.latestVersion || "New Version";
+    const isBusy = Boolean(
+      prog && (prog.stage === "connecting" || prog.stage === "downloading" || prog.stage === "verifying")
+    );
+    const isDone = Boolean(prog && prog.stage === "launching");
+    const isErr = Boolean(prog && prog.stage === "error");
+
+    headerBtn.hidden = false;
+    if (isBusy) {
+      headerLabel.textContent = prog.percent > 0 ? `Downloading ${prog.percent}%` : "Updating…";
+    } else if (isDone) {
+      headerLabel.textContent = "Installer Ready";
+    } else {
+      headerLabel.textContent = `Update ${latestVer}`;
+    }
+
+    modal.hidden = !state.updateModalOpen;
+    if (!state.updateModalOpen) return;
+
+    document.getElementById("upd-cur-ver").textContent = `v${state.appVersion}`;
+    document.getElementById("upd-new-ver").textContent = latestVer;
+    const sizeEl = document.getElementById("upd-size-pill");
+    if (upd.msiSizeBytes && upd.msiSizeBytes > 0) {
+      sizeEl.hidden = false;
+      sizeEl.textContent = formatBytes(upd.msiSizeBytes);
+    } else {
+      sizeEl.hidden = true;
+    }
+
+    const notesBox = document.getElementById("upd-notes-box");
+    notesBox.innerHTML = "";
+    const rendered = renderUpdateNotesHtml(upd.releaseNotes);
+    if (typeof rendered === "string") {
+      notesBox.innerHTML = rendered;
+    } else {
+      notesBox.appendChild(rendered);
+    }
+
+    const progCard = document.getElementById("upd-progress-card");
+    const errBox = document.getElementById("upd-error-box");
+    const installBtn = document.getElementById("btn-update-install");
+    const dismissBtn = document.getElementById("btn-update-dismiss");
+
+    if (isErr) {
+      progCard.hidden = true;
+      errBox.hidden = false;
+      errBox.textContent = prog.message || "Failed to download the update installer.";
+      installBtn.disabled = false;
+      installBtn.textContent = "Retry Download";
+      dismissBtn.textContent = "Later";
+    } else if (isBusy || isDone) {
+      errBox.hidden = true;
+      progCard.hidden = false;
+      const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+      const fill = document.getElementById("upd-progress-fill");
+      const isIndet = prog.stage === "connecting" || (prog.stage === "downloading" && !prog.totalBytes);
+      fill.classList.toggle("is-indeterminate", isIndet);
+      fill.style.width = `${pct}%`;
+
+      document.getElementById("upd-progress-stage").textContent = prog.message || "Downloading…";
+      document.getElementById("upd-progress-pct").textContent = isIndet ? "…" : `${pct}%`;
+      const bytesText = prog.totalBytes > 0
+        ? `${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)}`
+        : (prog.downloadedBytes > 0 ? `${formatBytes(prog.downloadedBytes)} downloaded` : "Connecting…");
+      document.getElementById("upd-progress-bytes").textContent = bytesText;
+      document.getElementById("upd-progress-hint").textContent = isDone
+        ? "Setup Wizard launched"
+        : (upd.msiName || "Verified MSI installer");
+
+      installBtn.disabled = true;
+      installBtn.textContent = isDone ? "Installer Launched" : `Downloading ${pct}%…`;
+      dismissBtn.textContent = isDone ? "Close" : "Hide";
+    } else {
+      errBox.hidden = true;
+      progCard.hidden = true;
+      installBtn.disabled = false;
+      installBtn.textContent = upd.msiUrl ? "Download & Install" : "Open Download Page";
+      dismissBtn.textContent = "Later";
+    }
   }
 
   function setDiscoverSource(src) {
@@ -1585,8 +1720,30 @@
       setDiscoverSource("free");
     });
 
+    document.getElementById("btn-header-update").addEventListener("click", () => {
+      state.updateModalOpen = true;
+      renderUpdateBanner();
+    });
+    document.getElementById("btn-upd-close").addEventListener("click", () => {
+      state.updateModalOpen = false;
+      renderUpdateBanner();
+    });
+    document.getElementById("update-modal").addEventListener("click", (e) => {
+      if (e.target && e.target.id === "update-modal") {
+        state.updateModalOpen = false;
+        renderUpdateBanner();
+      }
+    });
     document.getElementById("btn-update-install").addEventListener("click", () => {
       if (!state.updateInfo) return;
+      state.updateProgress = {
+        stage: "connecting",
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: state.updateInfo.msiSizeBytes || 0,
+        message: "Connecting to GitHub Releases…",
+      };
+      renderUpdateBanner();
       post({
         cmd: "installUpdate",
         msi_url: state.updateInfo.msiUrl || null,
@@ -1600,11 +1757,12 @@
       }
     });
     document.getElementById("btn-update-dismiss").addEventListener("click", () => {
-      state.updateDismissed = true;
+      state.updateModalOpen = false;
       renderUpdateBanner();
     });
     document.getElementById("btn-check-updates").addEventListener("click", () => {
-      state.updateDismissed = false;
+      state.updateAutoPromptedVersion = null;
+      state.updateProgress = null;
       post({ cmd: "checkForUpdates" });
     });
     document.getElementById("btn-open-logs").addEventListener("click", () => {

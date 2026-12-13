@@ -22,19 +22,18 @@ pub struct SceneAssetSource {
 }
 
 impl SceneAssetSource {
-    /// Opens a scene directory (containing `scene.pkg` and/or loose `scene.json`) or a direct `.pkg` file.
+    /// Opens a scene directory (containing `scene.pkg`, `<project.file>.pkg` such as `gifscene.pkg`,
+    /// or loose `scene.json`) or a direct `.pkg` file.
     ///
     /// Automatically detects the user's local Steam Wallpaper Engine `assets/` directory
     /// unless overridden by `we_assets_override`.
     pub fn open(scene_path: &Path, we_assets_override: Option<&Path>) -> Result<Self> {
         let mut pkg = None;
         let scene_dir = if scene_path.is_dir() {
-            let pkg_path = scene_path.join("scene.pkg");
-            if pkg_path.is_file() {
-                pkg = Some(
-                    PkgArchive::open(&pkg_path)
-                        .map_err(|e| RenderError::SceneAsset(format!("open scene.pkg: {e}")))?,
-                );
+            if let Some(pkg_path) = find_scene_pkg_in_dir(scene_path) {
+                pkg = Some(PkgArchive::open(&pkg_path).map_err(|e| {
+                    RenderError::SceneAsset(format!("open {}: {e}", pkg_path.display()))
+                })?);
             }
             Some(scene_path.to_path_buf())
         } else if scene_path
@@ -178,7 +177,24 @@ impl SceneAssetSource {
                 return Some(text);
             }
         }
-        self.read_text("scene.json")
+        if let Some(text) = self.read_text("scene.json") {
+            return Some(text);
+        }
+        // Fallback: if a custom-named .pkg (e.g. `gifscene.pkg`) contains a root-level scene `.json`
+        // (such as `gifscene.json`), load it when `project.json` was missing or didn't match.
+        if let Some(pkg) = &self.pkg {
+            for entry in pkg.entries() {
+                let p = entry.normalized_path.as_str();
+                if !p.contains('/')
+                    && p.to_ascii_lowercase().ends_with(".json")
+                    && !p.eq_ignore_ascii_case("project.json")
+                    && let Some(text) = self.read_text(p)
+                {
+                    return Some(text);
+                }
+            }
+        }
+        None
     }
 
     /// Resolves a shader `#include "..."` path against `shaders/` and top-level asset roots.
@@ -333,6 +349,45 @@ impl SceneAssetSource {
     }
 }
 
+/// Finds the `.pkg` archive inside a scene wallpaper directory.
+///
+/// Wallpaper Engine templates and custom scenes often name their package after `project.json`'s
+/// `"file"` entry (e.g. `"file": "gifscene.json"` -> `gifscene.pkg`) rather than `scene.pkg`.
+fn find_scene_pkg_in_dir(scene_dir: &Path) -> Option<PathBuf> {
+    if let Ok(proj) = frame_scene::WallpaperProject::load_from_dir(scene_dir) {
+        let trimmed = proj.file.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pkg")) {
+                let candidate = scene_dir.join(p);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            if let Some(stem) = p.file_stem() {
+                let mut pkg_name = stem.to_os_string();
+                pkg_name.push(".pkg");
+                let candidate = scene_dir.join(pkg_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let default_pkg = scene_dir.join("scene.pkg");
+    if default_pkg.is_file() {
+        return Some(default_pkg);
+    }
+    let mut pkgs: Vec<PathBuf> = fs::read_dir(scene_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pkg")))
+        .collect();
+    pkgs.sort();
+    pkgs.into_iter().next()
+}
+
 /// Normalizes a virtual scene path to forward slashes and rejects directory traversal (`..`).
 pub(crate) fn normalize_virtual_path(path: &str) -> Option<String> {
     let replaced = path.trim().replace('\\', "/");
@@ -387,5 +442,25 @@ mod tests {
         assert_eq!(bytes, b"TEXDATA");
         assert!(src.read_bytes("../secret.txt").is_none());
         assert!(src.read_bytes("C:/Windows/win.ini").is_none());
+    }
+
+    #[test]
+    fn opens_custom_named_pkg_matching_project_json_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("frame_rust_gifscene_{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("project.json"),
+            r#"{"title":"Cable Car","type":"scene","file":"gifscene.json"}"#,
+        )
+        .unwrap();
+        let pkg_bytes = build_synthetic_pkg("PKGV0002", &[("gifscene.json", br#"{"objects":[]}"#)]);
+        fs::write(dir.join("gifscene.pkg"), pkg_bytes).unwrap();
+
+        let src = SceneAssetSource::open(&dir, None).expect("open custom gifscene.pkg");
+        assert_eq!(src.read_scene_json().as_deref(), Some(r#"{"objects":[]}"#));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -29,7 +29,8 @@ use crate::protocol::{
 };
 use crate::supervisor::WallpaperSupervisor;
 use crate::updater::{
-    CURRENT_VERSION, UpdateCheckResult, check_for_updates, download_and_launch_msi,
+    CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
+    download_and_launch_msi_with_progress,
 };
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
@@ -216,6 +217,15 @@ impl UiSession {
             format!("window.__frameReceiveWorkshop && window.__frameReceiveWorkshop({json});");
         let _ = self.webview.evaluate_script(&script);
     }
+
+    fn push_update_progress(&self, progress: &UpdateDownloadProgress) {
+        let Ok(json) = serde_json::to_string(progress) else {
+            return;
+        };
+        let script =
+            format!("window.__frameUpdateProgress && window.__frameUpdateProgress({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
 }
 
 /// Top-level `frame-ui` desktop manager controller.
@@ -234,6 +244,8 @@ pub struct UiApp {
     workshop_rx: Receiver<WorkshopPageResult>,
     update_tx: Sender<UpdateCheckResult>,
     update_rx: Receiver<UpdateCheckResult>,
+    update_progress_tx: Sender<UpdateDownloadProgress>,
+    update_progress_rx: Receiver<UpdateDownloadProgress>,
     install_update_tx: Sender<Result<PathBuf, String>>,
     install_update_rx: Receiver<Result<PathBuf, String>>,
     latest_update: Option<UpdateCheckResult>,
@@ -264,6 +276,7 @@ impl UiApp {
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (update_progress_tx, update_progress_rx) = mpsc::channel();
         let (install_update_tx, install_update_rx) = mpsc::channel();
         let ws_dir = detect_workshop_dir(settings.we_assets_override.as_deref());
         let we_installed = ws_dir.is_some()
@@ -288,6 +301,8 @@ impl UiApp {
             workshop_rx,
             update_tx,
             update_rx,
+            update_progress_tx,
+            update_progress_rx,
             install_update_tx,
             install_update_rx,
             latest_update: None,
@@ -425,6 +440,15 @@ impl UiApp {
                     self.push_state_to_ui(notify_toast);
                 }
             }
+            let mut latest_prog: Option<UpdateDownloadProgress> = None;
+            while let Ok(p) = self.update_progress_rx.try_recv() {
+                latest_prog = Some(p);
+            }
+            if let Some(prog) = latest_prog
+                && let Some(ref session) = self.session
+            {
+                session.push_update_progress(&prog);
+            }
             while let Ok(dl_res) = self.install_update_rx.try_recv() {
                 let toast = match dl_res {
                     Ok(msi_path) => UiToast {
@@ -504,7 +528,15 @@ impl UiApp {
             // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
-                self.push_state_to_ui(None);
+                let err_toast = self
+                    .supervisor
+                    .status(&self.settings)
+                    .last_error
+                    .map(|msg| UiToast {
+                        kind: "error".into(),
+                        message: format!("Wallpaper failed: {msg}"),
+                    });
+                self.push_state_to_ui(err_toast);
             } else if last_telemetry.elapsed() >= Duration::from_secs(2) {
                 last_telemetry = Instant::now();
                 if let Some(ref session) = self.session
@@ -968,8 +1000,10 @@ impl UiApp {
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| {
                                 n.eq_ignore_ascii_case("project.json")
-                                    || n.eq_ignore_ascii_case("scene.pkg")
                                     || n.eq_ignore_ascii_case("scene.json")
+                                    || chosen
+                                        .extension()
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
                             })
                         {
                             chosen
@@ -1115,12 +1149,17 @@ impl UiApp {
             } => {
                 if let Some(url) = msi_url {
                     let tx = self.install_update_tx.clone();
-                    self.push_state_to_ui(Some(UiToast {
-                        kind: "info".into(),
-                        message: "Downloading Windows installer (.msi)…".into(),
-                    }));
+                    let ptx = self.update_progress_tx.clone();
+                    let expected_size = self.latest_update.as_ref().and_then(|u| u.msi_size_bytes);
                     std::thread::spawn(move || {
-                        let res = download_and_launch_msi(&url, msi_name.as_deref());
+                        let res = download_and_launch_msi_with_progress(
+                            &url,
+                            msi_name.as_deref(),
+                            expected_size,
+                            |prog| {
+                                let _ = ptx.send(prog);
+                            },
+                        );
                         let _ = tx.send(res);
                     });
                 } else if let Some(url) = release_url {
