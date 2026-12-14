@@ -26,7 +26,7 @@ Project license (confirmed by owner): **`MIT OR Apache-2.0`**. Every crate added
 |---|---|---|---|---|
 | Win32 / COM / WinRT | `windows` | `0.101.0` | `MIT OR Apache-2.0` | Permissive; covers Progman/WorkerW, DPI, WASAPI loopback, and WinRT SMTC (`Media_Control`). |
 | GPU & Shader Translation | `wgpu`, `naga` | `31.0.1` | `MIT OR Apache-2.0` | Permissive; DX12 DirectComposition + Vulkan fallback + GLSL 450 -> WGSL. |
-| Video Playback (Phase 2) | `libloading` + thin FFI loader against `libmpv-2.dll` | `0.8.x` | `ISC` (loader) / **LGPL-2.1+** (dynamic DLL) | **LGPL-safe dynamic loading**: `frame-video` contains zero GPL/LGPL Rust code and dynamically loads the user's LGPL-only `libmpv-2.dll` at runtime (never bundled in git). |
+| Video Playback (Phase 2) | `libloading` + thin FFI loader against LGPL `libmpv-2.dll` (`zhongfly/mpv-winbuild` `mpv-dev-lgpl-x86_64-*`, `-Dgpl=false`) | `0.9.x` | `ISC` (loader) / **LGPL-2.1+** (dynamic DLL) | **LGPL-safe dynamic loading & bundling**: `frame-video` contains zero GPL/LGPL Rust code and dynamically loads `bin/libmpv-2.dll` at runtime. Release installers/ZIPs bundle only the LGPL-2.1 (`-Dgpl=false`) build fetched during release packaging (never committed to git), alongside `THIRD_PARTY_NOTICES.txt` documenting upstream source and user DLL replacement per LGPL-2.1. |
 | WebView2 Host (Phase 3) | `wry` | `0.58.2` | `Apache-2.0 OR MIT` | Permissive; uses OS-provided WebView2 Runtime on Windows 10/11. |
 | SceneScript JS Engine (Phase 4e) | `rquickjs` (QuickJS-NG) | `0.15.0` | `MIT` | Permissive; selected over `boa_engine` via `PD-005` benchmark (`0.35 µs/call`, 4 crates). |
 | Text Rasterization (Phase 4e) | `fontdue` | `0.9.5` | `MIT OR Apache-2.0 OR Zlib` | Permissive pure-Rust TTF/OTF rasterizer. |

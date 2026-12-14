@@ -9,5 +9,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tga", "tiff", "hdr"] }
 lz4_flex = "0.14.2"

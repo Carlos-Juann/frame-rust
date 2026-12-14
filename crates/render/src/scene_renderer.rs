@@ -1549,15 +1549,23 @@ impl SceneRenderer {
 
         let has_dynamic_layer_scripts = scene_has_dynamic_layer_scripts(&doc);
 
-        // Identify the last visible drawable object index so a trailing fullscreen compose layer
-        // can target `PassTarget::FinalSwapchain` directly and skip the extra `scene_blit` pass.
+        // Index objects by ID so parent-child transform and visibility chains can be resolved cleanly.
+        let obj_by_id: HashMap<u64, &SceneObject> = doc
+            .objects
+            .iter()
+            .filter_map(|o| o.id.map(|id| (id, o)))
+            .collect();
+
+        // Identify the last visible drawable object index so a trailing unconditional fullscreen
+        // compose layer can target `PassTarget::FinalSwapchain` directly and skip `scene_blit`.
         let last_drawable_idx = doc.objects.iter().enumerate().rev().find_map(|(i, obj)| {
             let vis = has_dynamic_layer_scripts
-                || obj
+                || (obj
                     .visible
                     .as_ref()
                     .and_then(|d| dynamic_to_bool(d, &user_props))
-                    .unwrap_or(true);
+                    .unwrap_or(true)
+                    && is_ancestor_visible(obj.parent, &obj_by_id, &user_props));
             if !vis {
                 return None;
             }
@@ -1574,13 +1582,6 @@ impl SceneRenderer {
         });
 
         let mut rt_pool = RenderTargetPool::default();
-
-        // Index objects by ID so parent-child transform chains can be resolved cleanly.
-        let obj_by_id: HashMap<u64, &SceneObject> = doc
-            .objects
-            .iter()
-            .filter_map(|o| o.id.map(|id| (id, o)))
-            .collect();
 
         let fallback_white = Arc::new(GpuTexture::solid_rgba(
             gpu,
@@ -2618,8 +2619,12 @@ impl SceneRenderer {
             // If this is the very last visible drawable node and is an unconditional fullscreen
             // compose layer (and scene bloom does not need to sample final `scene_rt`), target
             // `PassTarget::FinalSwapchain` directly to eliminate `scene_blit`!
+            // Never bypass `scene_blit` if this layer (or an ancestor) starts invisible or can
+            // be toggled invisible at runtime via dynamic layer scripts!
             let direct_swapchain_final = scene_rt.is_some()
                 && !active_bloom
+                && initial_visible
+                && !has_dynamic_layer_scripts
                 && last_drawable_idx == Some(idx)
                 && is_fullscreen_compose
                 && !has_puppet

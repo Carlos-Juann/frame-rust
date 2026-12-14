@@ -95,57 +95,96 @@ impl WallpaperType {
 }
 
 /// Deserialized representation of Wallpaper Engine's `project.json`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WallpaperProject {
     /// Display title of the wallpaper.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub title: String,
     /// Optional human-readable description.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub description: Option<String>,
     /// Relative path to the entry file (`scene.json`, `index.html`, `video.mp4`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub file: String,
     /// Raw `type` string from `project.json` (use [`Self::wallpaper_type`] for typed matching).
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "crate::flex::string_or_default"
+    )]
     pub raw_type: String,
     /// Optional relative path to preview thumbnail (`preview.jpg` / `preview.gif`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub preview: Option<String>,
     /// Optional content rating (`Everyone`, `Questionable`, `Mature`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub contentrating: Option<String>,
     /// Optional tags.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_string_or_single")]
     pub tags: Vec<String>,
     /// Optional Steam Workshop ID (serialized as string or number in some projects).
     #[serde(default)]
     pub workshopid: Option<Value>,
+    /// Optional preset target folder/file (for `"type": "preset"` wallpapers).
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub preset: Option<String>,
     /// General capabilities and user-customizable properties.
     #[serde(default)]
     pub general: ProjectGeneral,
     /// Legacy top-level properties fallback (some older docs place `properties` at root).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
     pub properties: HashMap<String, ProjectProperty>,
 }
 
 impl WallpaperProject {
-    /// Loads and parses `<dir>/project.json`.
+    /// Loads and parses `<dir>/project.json` (with JSONC comment/trailing-comma tolerance).
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join("project.json");
         let content = fs::read_to_string(&path).map_err(|source| ProjectError::Io {
             path: path.clone(),
             source,
         })?;
-        serde_json::from_str(&content).map_err(|source| ProjectError::Parse {
+        let clean = crate::jsonc::sanitize_jsonc(&content);
+        serde_json::from_str(&clean).map_err(|source| ProjectError::Parse {
             path: Some(path),
             source,
         })
     }
 
-    /// Parses a `project.json` string directly.
+    /// Loads `<dir>/project.json` or falls back to inspecting the directory's files
+    /// (`*.pkg` / `scene.json` -> Scene, `index.html` -> Web, video/image -> Video, `*.exe` -> Application)
+    /// when `project.json` is missing, malformed, or omits `file`.
+    #[must_use]
+    pub fn load_or_infer_from_dir(dir: &Path) -> Option<Self> {
+        if let Ok(mut proj) = Self::load_from_dir(dir) {
+            if proj.file.trim().is_empty()
+                && let Some((inferred_type, inferred_file)) = infer_dir_entry(dir)
+            {
+                proj.file = inferred_file;
+                if proj.raw_type.trim().is_empty() {
+                    proj.raw_type = inferred_type.to_string();
+                }
+            }
+            return Some(proj);
+        }
+        let (inferred_type, inferred_file) = infer_dir_entry(dir)?;
+        let title = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Wallpaper")
+            .to_string();
+        Some(Self {
+            title,
+            file: inferred_file,
+            raw_type: inferred_type.to_string(),
+            ..Self::default()
+        })
+    }
+
+    /// Parses a `project.json` string directly (with JSONC tolerance).
     pub fn parse_str(json: &str) -> Result<Self> {
-        serde_json::from_str(json).map_err(|source| ProjectError::Parse { path: None, source })
+        let clean = crate::jsonc::sanitize_jsonc(json);
+        serde_json::from_str(&clean).map_err(|source| ProjectError::Parse { path: None, source })
     }
 
     /// Returns the typed [`WallpaperType`] parsed case-insensitively, inferring from `file`
@@ -204,13 +243,13 @@ impl WallpaperProject {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProjectGeneral {
     /// Whether the wallpaper requests desktop audio spectrum data.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::bool_or_default")]
     pub supportsaudioprocessing: bool,
     /// Whether the wallpaper requests Windows media session metadata.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::bool_or_default")]
     pub supportsmultimedia: bool,
     /// User-customizable properties keyed by identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
     pub properties: HashMap<String, ProjectProperty>,
 }
 
@@ -218,28 +257,32 @@ pub struct ProjectGeneral {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProjectProperty {
     /// Display ordering integer.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::i32_or_default")]
     pub order: i32,
     /// Display label or localization key.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub text: String,
     /// Property widget type (`bool`, `color`, `slider`, `combo`, `textinput`, `text`, `file`, `directory`, `scenetexture`).
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "crate::flex::string_or_default"
+    )]
     pub property_type: String,
     /// Default value (type depends on `property_type`).
     #[serde(default)]
     pub value: Value,
     /// Optional visibility condition expression.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub condition: Option<String>,
     /// Optional numeric minimum (for `slider`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f64")]
     pub min: Option<f64>,
     /// Optional numeric maximum (for `slider`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f64")]
     pub max: Option<f64>,
     /// Optional combo dropdown options.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub options: Vec<ComboOption>,
 }
 
@@ -247,9 +290,70 @@ pub struct ProjectProperty {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ComboOption {
     /// User-visible label.
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub label: String,
     /// Underlying property value.
+    #[serde(default)]
     pub value: Value,
+}
+
+/// Inspects a wallpaper directory when `project.json` is missing/broken or omits `"file"`,
+/// returning `(type_str, entry_filename)`.
+fn infer_dir_entry(dir: &Path) -> Option<(&'static str, String)> {
+    let entries: Vec<String> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    if let Some(pkg) = entries
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case("scene.pkg"))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|n| n.to_ascii_lowercase().ends_with(".pkg"))
+        })
+    {
+        return Some(("scene", pkg.clone()));
+    }
+    if let Some(scene) = entries
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case("scene.json"))
+    {
+        return Some(("scene", scene.clone()));
+    }
+    if let Some(html) = entries
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case("index.html") || n.eq_ignore_ascii_case("index.htm"))
+        .or_else(|| {
+            entries.iter().find(|n| {
+                let low = n.to_ascii_lowercase();
+                low.ends_with(".html") || low.ends_with(".htm")
+            })
+        })
+    {
+        return Some(("web", html.clone()));
+    }
+    if let Some(vid) = entries.iter().find(|n| {
+        let low = n.to_ascii_lowercase();
+        !low.starts_with("preview.")
+            && [
+                ".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".wmv", ".gif", ".png", ".jpg",
+                ".jpeg", ".webp",
+            ]
+            .iter()
+            .any(|ext| low.ends_with(ext))
+    }) {
+        return Some(("video", vid.clone()));
+    }
+    if let Some(exe) = entries
+        .iter()
+        .find(|n| n.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return Some(("application", exe.clone()));
+    }
+    None
 }
 
 #[cfg(test)]

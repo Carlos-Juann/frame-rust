@@ -9,25 +9,25 @@ use serde_json::Value;
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelDefinition {
     /// Relative path to `materials/*.json`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub material: Option<String>,
     /// Optional `.mdl` puppet mesh path.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub puppet: Option<String>,
     /// Auto-size flag from texture dimensions.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub autosize: Option<bool>,
     /// Explicit model width.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f64")]
     pub width: Option<f64>,
     /// Explicit model height.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f64")]
     pub height: Option<f64>,
     /// Fullscreen model quad flag (e.g. `models/cloudsbg.json`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub fullscreen: Option<bool>,
     /// Optional cropping/padding flags.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub cropoffset: Option<String>,
     /// All unmodeled JSON fields (never silently discarded).
     #[serde(flatten)]
@@ -35,9 +35,10 @@ pub struct ModelDefinition {
 }
 
 impl ModelDefinition {
-    /// Parses a model JSON document from a string slice.
+    /// Parses a model JSON document from a string slice (with JSONC tolerance).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let clean = crate::jsonc::sanitize_jsonc(json);
+        serde_json::from_str(&clean)
     }
 
     /// Appends every unknown field path under `prefix` into `out`.
@@ -52,7 +53,7 @@ impl ModelDefinition {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MaterialDefinition {
     /// Ordered render passes for this material.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub passes: Vec<MaterialPass>,
     /// All unmodeled top-level fields.
     #[serde(flatten)]
@@ -60,14 +61,10 @@ pub struct MaterialDefinition {
 }
 
 impl MaterialDefinition {
-    /// Parses a material JSON document from a string slice (tolerating WE `//` line comments).
+    /// Parses a material JSON document from a string slice (tolerating JSONC comments & trailing commas).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        if json.contains("//") {
-            let cleaned = strip_json_line_comments(json);
-            serde_json::from_str(&cleaned)
-        } else {
-            serde_json::from_str(json)
-        }
+        let cleaned = crate::jsonc::sanitize_jsonc(json);
+        serde_json::from_str(&cleaned)
     }
 
     /// Appends every unknown field path under `prefix` into `out`.
@@ -85,34 +82,34 @@ impl MaterialDefinition {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MaterialPass {
     /// Blend mode (`normal`, `additive`, `translucent`, `multiply`, `screen`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub blending: Option<String>,
     /// Face culling mode (`nocull`, `normal`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub cullmode: Option<String>,
     /// Depth test mode (`disabled`, `enabled`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub depthtest: Option<String>,
     /// Depth write mode (`disabled`, `enabled`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub depthwrite: Option<String>,
     /// Shader base name (e.g. `"genericimage2"`, `"effects/waterwaves"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub shader: Option<String>,
     /// Bound texture slots (`textures[0]` = `g_Texture0`, etc.; `None` for empty slots).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_opt_string")]
     pub textures: Vec<Option<String>>,
     /// Shader preprocessor combo toggles (`#define NAME VALUE`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::btreemap_lenient")]
     pub combos: BTreeMap<String, Value>,
     /// Uniform constant overrides.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::btreemap_lenient")]
     pub constantshadervalues: BTreeMap<String, Value>,
     /// Mapping from shader material key -> `project.json` user property key.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::btreemap_lenient")]
     pub usershadervalues: BTreeMap<String, String>,
     /// Optional render target output name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub target: Option<String>,
     /// All unmodeled pass fields.
     #[serde(flatten)]
@@ -128,60 +125,26 @@ impl MaterialPass {
     }
 }
 
-/// Strips `//` line comments outside quoted JSON strings (used in a few stock WE materials like
-/// `fantasticcar/materials/glass.json`).
-fn strip_json_line_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for line in input.lines() {
-        let mut in_str = false;
-        let mut escaped = false;
-        let bytes = line.as_bytes();
-        let mut cut = line.len();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-            } else if b == b'"' {
-                in_str = true;
-            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                cut = i;
-                break;
-            }
-            i += 1;
-        }
-        out.push_str(&line[..cut]);
-        out.push('\n');
-    }
-    out
-}
-
 /// Parsed `effects/<name>/effect.json` multi-pass shader effect graph.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EffectDefinition {
     /// Format version integer.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub version: Option<u32>,
     /// Display name or localization key.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub name: Option<String>,
     /// Ordered effect shader passes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub passes: Vec<EffectPassSpec>,
     /// Named offscreen render targets (`_rt_*`) allocated for this effect.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub fbos: Vec<EffectFboSpec>,
     /// Optional replacement key.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub replacementkey: Option<String>,
     /// Optional dependency paths.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_string_or_single")]
     pub dependencies: Vec<String>,
     /// All unmodeled effect fields.
     #[serde(flatten)]
@@ -189,9 +152,10 @@ pub struct EffectDefinition {
 }
 
 impl EffectDefinition {
-    /// Parses an `effect.json` string.
+    /// Parses an `effect.json` string (with JSONC tolerance).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let clean = crate::jsonc::sanitize_jsonc(json);
+        serde_json::from_str(&clean)
     }
 }
 
@@ -199,28 +163,28 @@ impl EffectDefinition {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EffectPassSpec {
     /// Path to `materials/effects/*.json`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub material: Option<String>,
     /// Optional named FBO output target (e.g. `"_rt_HalfCompoBuffer1"`); `None` writes to layer output.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub target: Option<String>,
     /// Explicit texture slot bindings (`previous` or named `_rt_*` FBOs).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub bind: Vec<EffectPassBind>,
     /// Optional combo overrides.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::btreemap_lenient")]
     pub combos: BTreeMap<String, Value>,
     /// Optional uniform constant overrides.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::btreemap_lenient")]
     pub constantshadervalues: BTreeMap<String, Value>,
     /// Optional texture overrides.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_opt_string")]
     pub textures: Vec<Option<String>>,
     /// Optional command (`copy` etc.).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub command: Option<String>,
     /// Optional source FBO for `command: "copy"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub source: Option<String>,
     /// All unmodeled pass fields.
     #[serde(flatten)]
@@ -231,10 +195,10 @@ pub struct EffectPassSpec {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EffectPassBind {
     /// Source texture/FBO name (`"previous"` or `"_rt_..."`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub name: String,
     /// Target sampler slot index (`0` -> `g_Texture0`, `1` -> `g_Texture1`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::usize_or_default")]
     pub index: usize,
 }
 
@@ -242,10 +206,10 @@ pub struct EffectPassBind {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EffectFboSpec {
     /// Logical FBO name (e.g. `"_rt_HalfCompoBuffer1"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub name: String,
     /// Resolution divisor relative to layer size (`2` = half width & height, `4` = quarter, `1` = full).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub scale: Option<f32>,
     /// Pixel format hint (e.g. `"rgba_backbuffer"`, `"rgba8888"`, `"rgba16161616f"`).
     #[serde(default)]

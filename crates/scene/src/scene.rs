@@ -192,7 +192,9 @@ pub struct SceneDocument {
     #[serde(default)]
     pub general: SceneGeneral,
     /// Ordered scene object nodes (layers, particles, lights, text, sound).
-    #[serde(default, deserialize_with = "crate::flex::vec_or_null")]
+    /// Deserialized element-by-element so a single malformed or future-schema node
+    /// is skipped rather than failing the entire scene.
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub objects: Vec<SceneObject>,
     /// Optional scene format version integer.
     #[serde(default, deserialize_with = "crate::flex::opt_u32")]
@@ -203,9 +205,10 @@ pub struct SceneDocument {
 }
 
 impl SceneDocument {
-    /// Parses a `scene.json` string (stripping any leading UTF-8 BOM).
+    /// Parses a `scene.json` string (tolerating UTF-8 BOM, JSONC comments, and trailing commas).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        serde_json::from_str(json.trim_start_matches('\u{feff}'))
+        let clean = crate::jsonc::sanitize_jsonc(json);
+        serde_json::from_str(&clean)
     }
 
     /// Traverses the entire parsed scene and returns every unrecognized JSON field path.
@@ -228,16 +231,16 @@ impl SceneDocument {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SceneCamera {
     /// Look-at target `"x y z"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub center: Option<String>,
     /// Camera eye position `"x y z"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub eye: Option<String>,
     /// Up vector `"x y z"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub up: Option<String>,
     /// Optional list of animated 3D camera path JSON files (e.g. `["scripts/camera_00.json"]`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_string_or_single")]
     pub paths: Vec<String>,
     /// Any unmodeled camera fields.
     #[serde(flatten)]
@@ -295,10 +298,10 @@ impl SceneCamera {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct OrthogonalProjection {
     /// Logical scene canvas width.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::u32_or_default")]
     pub width: u32,
     /// Logical scene canvas height.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::u32_or_default")]
     pub height: u32,
     /// Any unmodeled projection fields.
     #[serde(flatten)]

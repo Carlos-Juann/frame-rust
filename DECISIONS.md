@@ -259,5 +259,18 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   3. **Keyed Card DOM Reconciliation (`crates/ui/assets/app.js`)**:
      - Maintained a `Map<wp.key, HTMLElement>` (`libraryCardCache`) in `renderGrid()` so existing cards and their `<img>` elements are reordered/updated in place without tearing down the grid or scrambling thumbnails when live Workshop downloads trigger a library refresh.
 
+### ADR-023 — LGPL-2.1 `libmpv-2.dll` Installer Bundling & Proactive Zero-Worker-Error Engine Hardening
+- **Date**: 2026-12-14
+- **Status**: Accepted (Owner approved Option A) & Verified via CI + 34/34 Mass Scene Audit
+- **Decision**:
+  1. **Bundle Official LGPL-2.1 `libmpv-2.dll` in Release Installers & ZIPs (`Option A`)**:
+     - Fetch `mpv-dev-lgpl-x86_64-*.7z` (strictly `-Dgpl=false` non-v3 x64 build from `zhongfly/mpv-winbuild`) during release packaging (`scripts/build-release.ps1` and `.github/workflows/release.yml`, never committed to git) and install it to `bin/libmpv-2.dll` alongside `bin/frame-tools.exe` and `THIRD_PARTY_NOTICES.txt`.
+     - Preserves `frame-rust`'s `MIT OR Apache-2.0` license under LGPL-2.1 Sections 4/6 via dynamic `libloading` loading, upstream source attribution, and full user DLL replaceability (with automatic fallback to built-in `MediaWallpaperView` if removed).
+  2. **Universal JSONC + `flex` Tolerant Models & Per-Object Isolation (`crates/scene`)**:
+     - Standardized every WE JSON parser (`project.json`, `scene.json`, models, materials, effects, particles) on string-aware `sanitize_jsonc` (UTF-8 BOM, `//`, `/* */`, trailing commas) + tolerant `flex` deserializers + element-by-element `vec_lenient` on `scene.json` `objects[]` so a single malformed or future-schema field/object never causes `worker error`.
+     - Added `WallpaperProject::load_or_infer_from_dir` and `WallpaperType::Preset` target resolution for missing/broken `project.json` folders and preset wallpapers.
+  3. **Expanded Embedded `.tex` Codecs & HLSL Compatibility**:
+     - Enabled `bmp`, `tga`, `tiff`, `hdr` in `frame-pkg`'s pure-Rust `image` features, added HLSL vector/matrix type aliases (`float2/3/4`, `half2/3/4`, `static const`), `int = step/floor/...(...)`, and `int/float *= bool_var` in `we_shader.rs`, and guarded `PassTarget::FinalSwapchain` against hidden/script-toggleable trailing compose layers.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - None currently open (`PD-001` through `PD-006` are all resolved).

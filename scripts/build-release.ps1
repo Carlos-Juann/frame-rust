@@ -16,10 +16,26 @@ $stage = "dist\stage"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path "$stage\bin" | Out-Null
 
+$mpvDll = "third_party\mpv\libmpv-2.dll"
+if (-not (Test-Path $mpvDll)) {
+    Write-Host "Fetching official LGPL-2.1 libmpv-2.dll from zhongfly/mpv-winbuild..."
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers @{ "User-Agent" = "frame-rust-build" }
+    $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d+.*\.7z$' } | Select-Object -First 1
+    if (-not $asset) { throw "Could not find LGPL x86_64 libmpv asset in zhongfly/mpv-winbuild latest release" }
+    New-Item -ItemType Directory -Force -Path "third_party\mpv" | Out-Null
+    $archive = "third_party\mpv\$($asset.name)"
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+    7z e $archive "libmpv-2.dll" -o"third_party\mpv" -y | Out-Null
+    if (-not (Test-Path $mpvDll)) { throw "Failed to extract libmpv-2.dll from $archive" }
+    Remove-Item -Force $archive
+}
+
 Copy-Item "$TargetDir\release\frame-ui.exe" "$stage\frame-rust.exe"
 Copy-Item "$TargetDir\release\frame-tools.exe" "$stage\bin\frame-tools.exe"
+Copy-Item $mpvDll "$stage\bin\libmpv-2.dll"
 Copy-Item "LICENSE-MIT" "$stage\LICENSE-MIT"
 Copy-Item "LICENSE-APACHE" "$stage\LICENSE-APACHE"
+Copy-Item "THIRD_PARTY_NOTICES.txt" "$stage\THIRD_PARTY_NOTICES.txt"
 
 $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
 $msiOut = "dist\frame-rust-$Tag-win64-setup.msi"

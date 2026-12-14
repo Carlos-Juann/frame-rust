@@ -25,10 +25,24 @@ use frame_render::{
     AnimatedColorPipeline, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
     GraphicsBackendPreference, MonitorSurface,
 };
-use frame_scene::{WallpaperProject, WallpaperType};
+use frame_scene::WallpaperProject;
 use frame_video::{MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode};
 
 fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unexpected panic");
+        eprintln!("Worker panic at {loc}: {msg}");
+    }));
+
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
 
@@ -630,17 +644,53 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
 fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), String> {
     let path = Path::new(raw_path);
     if path.is_dir() {
-        let project = WallpaperProject::load_from_dir(path).map_err(|e| e.to_string())?;
-        if project.wallpaper_type() != WallpaperType::Video {
-            return Err(format!(
-                "`{}` has type `{}` (expected `video`)",
-                path.display(),
-                project.raw_type
-            ));
-        }
+        let project = WallpaperProject::load_or_infer_from_dir(path).ok_or_else(|| {
+            format!(
+                "no video or image file found in `{}` (and project.json is missing/unreadable)",
+                path.display()
+            )
+        })?;
         let media_path = project
             .resolve_entry_path(path)
-            .map_err(|e| e.to_string())?;
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::fs::read_dir(path)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.is_file()
+                            && !p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("preview."))
+                            && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "mp4"
+                                        | "webm"
+                                        | "mkv"
+                                        | "mov"
+                                        | "avi"
+                                        | "m4v"
+                                        | "wmv"
+                                        | "gif"
+                                        | "png"
+                                        | "jpg"
+                                        | "jpeg"
+                                        | "webp"
+                                )
+                            })
+                    })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "video entry `{}` not found inside `{}`",
+                    project.file,
+                    path.display()
+                )
+            })?;
         Ok((media_path, Some(project.title)))
     } else {
         Ok((path.to_path_buf(), None))

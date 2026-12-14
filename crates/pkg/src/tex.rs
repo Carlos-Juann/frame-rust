@@ -453,9 +453,18 @@ impl TexFile {
             .ok_or(PkgError::MissingImageData("image contains zero mipmaps"))?;
 
         // Handle embedded FreeImage codecs (`TEXB0003`/`TEXB0004` with free_image_format >= 0)
-        // or payloads beginning with standard PNG/JPEG/GIF/WebP magic bytes.
+        // or payloads beginning with standard PNG/JPEG/GIF/WebP/BMP/TIFF/HDR magic bytes.
         if self.free_image_format >= 0 || looks_like_encoded_image(&mip.data) {
             let dyn_img = image::load_from_memory(&mip.data)
+                .or_else(|first_err| {
+                    // TGA (`FIF_TARGA = 17`) has no leading magic header, so `load_from_memory`
+                    // requires an explicit format hint.
+                    if self.free_image_format == 17 {
+                        image::load_from_memory_with_format(&mip.data, image::ImageFormat::Tga)
+                    } else {
+                        Err(first_err)
+                    }
+                })
                 .map_err(|e| PkgError::ImageCodec(format!("embedded codec decode failed: {e}")))?;
             let rgba = dyn_img.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -665,6 +674,11 @@ fn looks_like_encoded_image(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
         || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(b"II*\x00")
+        || bytes.starts_with(b"MM\x00*")
+        || bytes.starts_with(b"#?RADIANCE")
+        || bytes.starts_with(b"#?RGBE")
 }
 
 /// Helper to build a synthetic `TEXV0005` + `TEXI0001` + `TEXB0003` binary buffer for unit tests.

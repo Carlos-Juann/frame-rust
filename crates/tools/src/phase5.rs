@@ -296,7 +296,9 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             })?,
     };
 
-    let wp_type = detect_wallpaper_type(&resolved_path)?;
+    // If the resolved directory is a Wallpaper Engine `"type": "preset"` referencing another
+    // wallpaper (by Workshop ID or relative path), follow it to the target wallpaper directory.
+    let (resolved_path, wp_type) = resolve_preset_and_type(&resolved_path, &settings)?;
 
     // Merge CLI flags over persistent settings.
     let fps = parse_opt_u64_flag(flag_args, "--fps")
@@ -421,50 +423,73 @@ fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBu
     ))
 }
 
-fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
-    if path.is_dir() {
-        let project_json = path.join("project.json");
-        if project_json.is_file() {
-            match WallpaperProject::load_from_dir(path) {
-                Ok(proj) => {
-                    let ty = proj.wallpaper_type();
-                    if !matches!(ty, WallpaperType::Other(_)) {
-                        return Ok(ty);
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Warning: failed to parse `{}` ({err}); falling back to directory heuristics",
-                        project_json.display()
-                    );
+fn resolve_preset_and_type(
+    path: &Path,
+    settings: &AppSettings,
+) -> Result<(PathBuf, WallpaperType), String> {
+    let ty = detect_wallpaper_type(path)?;
+    if ty != WallpaperType::Preset || !path.is_dir() {
+        return Ok((path.to_path_buf(), ty));
+    }
+    if let Ok(proj) = WallpaperProject::load_from_dir(path) {
+        let target_hint = proj
+            .preset
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!proj.file.trim().is_empty()).then_some(proj.file.as_str()));
+        if let Some(hint) = target_hint {
+            let trimmed = hint.trim();
+            let direct = PathBuf::from(trimmed);
+            if direct.exists() {
+                let target_dir = if direct.is_file() {
+                    direct.parent().unwrap_or(&direct).to_path_buf()
+                } else {
+                    direct
+                };
+                if let Ok(t) = detect_wallpaper_type(&target_dir)
+                    && t != WallpaperType::Preset
+                {
+                    return Ok((target_dir, t));
                 }
             }
+            // Try matching a workshop ID or relative sibling directory inside workshop/431960.
+            let candidate_id = Path::new(trimmed)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(trimmed);
+            if let Ok(resolved) = resolve_wallpaper_query(candidate_id, settings)
+                && resolved != path
+                && let Ok(t) = detect_wallpaper_type(&resolved)
+                && t != WallpaperType::Preset
+            {
+                return Ok((resolved, t));
+            }
         }
-        let has_any_pkg = std::fs::read_dir(path)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| {
-                let p = e.path();
-                p.is_file()
-                    && p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pkg"))
-            });
-        if has_any_pkg || path.join("scene.json").is_file() {
-            return Ok(WallpaperType::Scene);
+    }
+    // Fallback: inspect files directly inside the preset directory itself.
+    if let Some(inferred) = WallpaperProject::load_or_infer_from_dir(path) {
+        let inferred_ty = inferred.wallpaper_type();
+        if !matches!(inferred_ty, WallpaperType::Preset | WallpaperType::Other(_)) {
+            return Ok((path.to_path_buf(), inferred_ty));
         }
-        if path.join("index.html").is_file() {
-            return Ok(WallpaperType::Web);
-        }
-        if project_json.is_file() {
-            return Err(format!(
-                "cannot detect wallpaper type in directory `{}` (project.json has no recognized `type` or `file` extension)",
-                path.display()
-            ));
+    }
+    Err(format!(
+        "preset wallpaper `{}` references a base wallpaper that is not installed locally",
+        path.display()
+    ))
+}
+
+fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
+    if path.is_dir() {
+        if let Some(proj) = WallpaperProject::load_or_infer_from_dir(path) {
+            let ty = proj.wallpaper_type();
+            if !matches!(ty, WallpaperType::Other(_)) {
+                return Ok(ty);
+            }
         }
         return Err(format!(
-            "cannot detect wallpaper type in directory `{}` (missing project.json)",
+            "cannot detect wallpaper type in directory `{}` (no scene/web/video/application files found)",
             path.display()
         ));
     }

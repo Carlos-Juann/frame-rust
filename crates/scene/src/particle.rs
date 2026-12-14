@@ -12,40 +12,40 @@ use crate::scene::parse_vec3_str;
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ParticleDefinition {
     /// Material JSON path (e.g. `"materials/presets/rainperspective.json"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub material: Option<String>,
     /// Maximum live particle count.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub maxcount: Option<u32>,
     /// Pre-warm time in seconds simulated at startup.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub starttime: Option<f32>,
     /// Spritesheet animation speed multiplier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub sequencemultiplier: Option<f32>,
     /// Spritesheet playback mode (`"sequence"`, `"randomframe"`, etc.).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub animationmode: Option<String>,
     /// Bitflags (e.g. `4` = world/perspective hints).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub flags: Option<u32>,
     /// Particle spawn emitters.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub emitter: Vec<ParticleEntry>,
     /// Per-particle initializers executed on spawn.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub initializer: Vec<ParticleEntry>,
     /// Per-frame simulation operators.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub operator: Vec<ParticleEntry>,
     /// Visual renderers (`sprite`, `spritetrail`, `rope`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub renderer: Vec<ParticleEntry>,
     /// Optional control points (`id` 0..7).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::vec_lenient")]
     pub controlpoint: Vec<ParticleControlPoint>,
     /// Optional child sub-emitters.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_vec_lenient")]
     pub children: Option<Vec<ParticleChild>>,
     /// Any unmodeled top-level particle fields.
     #[serde(flatten)]
@@ -53,9 +53,10 @@ pub struct ParticleDefinition {
 }
 
 impl ParticleDefinition {
-    /// Parses a `particles/*.json` preset string.
+    /// Parses a `particles/*.json` preset string (with JSONC tolerance).
     pub fn parse_str(json: &str) -> std::result::Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let clean = crate::jsonc::sanitize_jsonc(json);
+        serde_json::from_str(&clean)
     }
 }
 
@@ -63,10 +64,10 @@ impl ParticleDefinition {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ParticleEntry {
     /// Optional numeric ID.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u64")]
     pub id: Option<u64>,
     /// Entry kind name (e.g. `"sphererandom"`, `"lifetimerandom"`, `"movement"`, `"spritetrail"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub name: String,
     /// Remaining key-value parameters specific to this entry kind.
     #[serde(flatten)]
@@ -107,13 +108,13 @@ impl ParticleEntry {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ParticleControlPoint {
     /// Control point slot ID.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::u32_or_default")]
     pub id: u32,
     /// Bitflags.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::u32_or_default")]
     pub flags: u32,
     /// Local offset `"x y z"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub offset: Option<String>,
 }
 
@@ -121,16 +122,16 @@ pub struct ParticleControlPoint {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ParticleChild {
     /// Optional ID.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u64")]
     pub id: Option<u64>,
     /// Path to child `particles/*.json`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::string_or_default")]
     pub name: String,
     /// Attachment type (`"eventfollow"`, `"static"`, ...).
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "crate::flex::opt_string")]
     pub child_type: Option<String>,
     /// Maximum child particle count.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub maxcount: Option<u32>,
 }
 

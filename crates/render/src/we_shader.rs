@@ -874,6 +874,24 @@ const WE_GLSL_450_PRELUDE: &str = r#"#version 450
 #define CAST3(x) vec3(x)
 #define CAST4(x) vec4(x)
 #define CAST3X3(x) mat3(x)
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define half2 vec2
+#define half3 vec3
+#define half4 vec4
+#define int2 ivec2
+#define int3 ivec3
+#define int4 ivec4
+#define uint2 uvec2
+#define uint3 uvec3
+#define uint4 uvec4
+#define bool2 bvec2
+#define bool3 bvec3
+#define bool4 bvec4
+#define float2x2 mat2
+#define float3x3 mat3
+#define float4x4 mat4
 #define frac fract
 #define lerp mix
 #define saturate(x) clamp((x), 0.0, 1.0)
@@ -1610,6 +1628,9 @@ fn parse_simple_decl(rest: &str) -> Option<(String, String, Option<String>)> {
 fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
     let mut vec3_helpers: Vec<String> = Vec::new();
     let mut existing_vec4_helpers: HashSet<String> = HashSet::new();
+    let mut bool_vars: HashSet<String> = HashSet::new();
+    let mut int_vars: HashSet<String> = HashSet::new();
+    let mut uint_vars: HashSet<String> = HashSet::new();
     let mut out = String::with_capacity(src.len() + 256);
 
     for raw_line in src.lines() {
@@ -1617,6 +1638,9 @@ fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
             Some(idx) => (&raw_line[..idx], &raw_line[idx..]),
             None => (raw_line, ""),
         };
+
+        // Track local `bool`, `int`, and `uint` variable names for HLSL implicit bool-multiply casts.
+        collect_local_scalar_decls(code, &mut bool_vars, &mut int_vars, &mut uint_vars);
 
         // Detect `vec3 <fn>(vec3 <param>)` and existing `vec3 <fn>(vec4 <param>)` definitions.
         let trimmed = code.trim();
@@ -1654,8 +1678,11 @@ fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
         }
 
         let mut line = rewrite_bool_arith_in_line(code);
+        line = rewrite_static_const_in_line(&line);
+        line = rewrite_bool_var_mul_assign_in_line(&line, &bool_vars, &int_vars, &uint_vars);
         line = rewrite_combo_ternary_in_line(&line, combos);
         line = rewrite_float_texture_init(&line);
+        line = rewrite_int_float_builtin_init(&line);
         line = rewrite_int_for_loop_float_bounds(&line);
         line = rewrite_uint_modulo_in_line(&line);
         out.push_str(&line);
@@ -1664,6 +1691,113 @@ fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
     }
 
     out
+}
+
+/// Collects local `bool`, `int`, and `uint` variable names declared on a line
+/// (supporting comma-separated and semicolon-separated declarations like `int a = 0, b = 1;`).
+fn collect_local_scalar_decls(
+    code: &str,
+    bool_vars: &mut HashSet<String>,
+    int_vars: &mut HashSet<String>,
+    uint_vars: &mut HashSet<String>,
+) {
+    for stmt in code.split(';') {
+        let s = stmt.trim();
+        let (target_set, rest) = if let Some(r) = s.strip_prefix("bool ") {
+            (&mut *bool_vars, r)
+        } else if let Some(r) = s.strip_prefix("int ") {
+            (&mut *int_vars, r)
+        } else if let Some(r) = s.strip_prefix("uint ") {
+            (&mut *uint_vars, r)
+        } else {
+            continue;
+        };
+        if rest.contains('(') && !rest.contains('=') {
+            // Skip function declarations/definitions like `bool foo(...)`.
+            continue;
+        }
+        // Split top-level comma-separated declarators (depth 0).
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        let bytes = rest.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    if let Some(name) = extract_decl_ident(&rest[start..idx]) {
+                        target_set.insert(name);
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = extract_decl_ident(&rest[start..]) {
+            target_set.insert(name);
+        }
+    }
+}
+
+fn extract_decl_ident(part: &str) -> Option<String> {
+    let lhs = part.split('=').next()?.trim();
+    let ident = lhs
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()?;
+    if !ident.is_empty()
+        && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.as_bytes()[0] == b'_')
+    {
+        Some(ident.to_string())
+    } else {
+        None
+    }
+}
+
+/// Rewrites HLSL implicit boolean multiplication assignments like `barLeft *= isLeftChannel;`
+/// into strict GLSL 450 `barLeft *= int(isLeftChannel);` (or `uint(...)` / `float(...)`).
+fn rewrite_bool_var_mul_assign_in_line(
+    code: &str,
+    bool_vars: &HashSet<String>,
+    int_vars: &HashSet<String>,
+    uint_vars: &HashSet<String>,
+) -> String {
+    if bool_vars.is_empty() || !code.contains("*=") {
+        return code.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for raw_stmt in code.split(';') {
+        if let Some((lhs_raw, rhs_raw)) = raw_stmt.split_once("*=") {
+            let rhs_trim = rhs_raw.trim();
+            if bool_vars.contains(rhs_trim) {
+                let lhs_ident = lhs_raw
+                    .trim()
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                let cast = if int_vars.contains(lhs_ident) {
+                    "int"
+                } else if uint_vars.contains(lhs_ident) {
+                    "uint"
+                } else {
+                    "float"
+                };
+                parts.push(format!("{lhs_raw}*= {cast}({rhs_trim})"));
+                continue;
+            }
+        }
+        parts.push(raw_stmt.to_string());
+    }
+    parts.join(";")
+}
+
+/// Rewrites HLSL `static const ...` declarations into GLSL `const ...`.
+fn rewrite_static_const_in_line(code: &str) -> String {
+    let trimmed = code.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("static const ") {
+        let indent = &code[..code.len() - trimmed.len()];
+        return format!("{indent}const {rest}");
+    }
+    code.to_string()
 }
 
 /// Rewrites HLSL-style `for (int i = u_FloatUniform; i < u_OtherFloat; ...)` loop headers
@@ -1763,6 +1897,49 @@ fn rewrite_combo_ternary_in_line(code: &str, combos: &BTreeMap<String, i64>) -> 
         }
     }
     out
+}
+
+/// Rewrites HLSL implicit float-to-int initializers such as `int barLeft = step(a, b);`
+/// or `int idx = floor(x);` into strict GLSL 450 `int barLeft = int(step(a, b));`.
+fn rewrite_int_float_builtin_init(code: &str) -> String {
+    let trimmed = code.trim();
+    let is_int = trimmed.starts_with("int ");
+    let is_uint = trimmed.starts_with("uint ");
+    if (!is_int && !is_uint) || !trimmed.ends_with(");") {
+        return code.to_string();
+    }
+    let Some(eq_idx) = code.find('=') else {
+        return code.to_string();
+    };
+    let rhs = code[eq_idx + 1..].trim();
+    let is_float_builtin = [
+        "step(",
+        "smoothstep(",
+        "floor(",
+        "ceil(",
+        "round(",
+        "trunc(",
+        "fract(",
+        "frac(",
+        "saturate(",
+        "mix(",
+        "lerp(",
+    ]
+    .iter()
+    .any(|prefix| rhs.starts_with(prefix));
+    if !is_float_builtin {
+        return code.to_string();
+    }
+    let Some(semi_idx) = code.rfind(';') else {
+        return code.to_string();
+    };
+    let cast = if is_uint { "uint" } else { "int" };
+    let expr = code[eq_idx + 1..semi_idx].trim();
+    format!(
+        "{} = {cast}({expr});{}",
+        code[..eq_idx].trim_end(),
+        &code[semi_idx + 1..]
+    )
 }
 
 /// Rewrites `float <ident> = <vec-producing call>(...);` (with no swizzle) -> `... .r;` / `.x;`,
@@ -2478,6 +2655,56 @@ void main() {
             naga::front::wgsl::parse_str(&fs_fxaa.wgsl).is_ok(),
             "FXAA WGSL must parse cleanly:\n{}",
             fs_fxaa.wgsl
+        );
+
+        // 8. HLSL type aliases (`float2/3/4`, `half3`, `float2x2`) + `static const`.
+        let hlsl_alias_frag = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+static const float GAIN = 1.25;
+void main() {
+    float2 uv = v_TexCoord;
+    half3 tint = half3(1.0, 0.9, 0.8);
+    float4 col = texSample2D(g_Texture0, uv);
+    gl_FragColor = float4(col.rgb * tint * GAIN, col.a);
+}
+"#;
+        let fs_alias = translate_we_shader(
+            hlsl_alias_frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("HLSL floatN/halfN aliases + static const translate cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_alias.wgsl).is_ok(),
+            "HLSL alias WGSL must parse cleanly:\n{}",
+            fs_alias.wgsl
+        );
+
+        // 9. HLSL `int x = step(...)` implicit float->int init + `int *= bool` multiplication.
+        let int_bool_frag = r#"
+varying vec2 v_TexCoord;
+void main() {
+    bool isLeft = v_TexCoord.x < 0.5;
+    int bar = step(v_TexCoord.y, 0.5);
+    bar *= isLeft;
+    gl_FragColor = vec4(vec3(float(bar)), 1.0);
+}
+"#;
+        let fs_ib = translate_we_shader(
+            int_bool_frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("HLSL int=step() + int*=bool translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_ib.wgsl).is_ok(),
+            "int=step() + int*=bool WGSL must parse cleanly:\n{}",
+            fs_ib.wgsl
         );
     }
 }

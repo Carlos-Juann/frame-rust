@@ -40,12 +40,16 @@
       <Component Id="LicenseFiles" Guid="C42E9F14-7B51-4A83-9E32-8A4B1C5D2E03">
         <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
         <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
+        <File Id="ThirdPartyNotices" Source="$(var.StageDir)\THIRD_PARTY_NOTICES.txt" />
       </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="WorkerFiles" Directory="BINFOLDER">
       <Component Id="WorkerExecutable" Guid="D53F1A25-8C62-4B94-AF43-9B5C2D6E3F04">
         <File Id="FrameToolsExe" Source="$(var.StageDir)\bin\frame-tools.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LibMpvRuntime" Guid="E14A7C39-2B85-4D6E-91F2-7C8A3E5B4D09">
+        <File Id="LibMpvDll" Source="$(var.StageDir)\bin\libmpv-2.dll" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

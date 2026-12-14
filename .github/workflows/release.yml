@@ -34,6 +34,20 @@ jobs:
       - name: Build release binaries
         run: cargo build --release -p frame-ui -p frame-tools
 
+      - name: Fetch LGPL-2.1 libmpv-2.dll (zhongfly/mpv-winbuild)
+        shell: pwsh
+        run: |
+          $headers = @{ "User-Agent" = "frame-rust-ci" }
+          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d+.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find LGPL x86_64 libmpv asset" }
+          New-Item -ItemType Directory -Force -Path third_party/mpv | Out-Null
+          $archive = "third_party/mpv/$($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z e $archive "libmpv-2.dll" -o"third_party/mpv" -y
+          if (-not (Test-Path "third_party/mpv/libmpv-2.dll")) { throw "Failed to extract libmpv-2.dll" }
+
       - name: Stage release files, build MSI installer, and package portable ZIP
         shell: pwsh
         run: |
@@ -42,8 +56,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/stage/bin | Out-Null
           Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
           Copy-Item target/release/frame-tools.exe dist/stage/bin/frame-tools.exe
+          Copy-Item third_party/mpv/libmpv-2.dll dist/stage/bin/libmpv-2.dll
           Copy-Item LICENSE-MIT dist/stage/LICENSE-MIT
           Copy-Item LICENSE-APACHE dist/stage/LICENSE-APACHE
+          Copy-Item THIRD_PARTY_NOTICES.txt dist/stage/THIRD_PARTY_NOTICES.txt
 
           $msiOut = "dist/frame-rust-$tag-win64-setup.msi"
           wix build installer/frame-rust.wxs `

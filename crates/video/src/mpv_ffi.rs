@@ -128,6 +128,8 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
     {
         paths.push(dir.join("libmpv-2.dll"));
         paths.push(dir.join("mpv-2.dll"));
+        paths.push(dir.join("bin").join("libmpv-2.dll"));
+        paths.push(dir.join("bin").join("mpv-2.dll"));
     }
     paths.push(PathBuf::from("third_party/mpv/libmpv-2.dll"));
     paths.push(PathBuf::from("third_party/mpv/mpv-2.dll"));
