@@ -32,7 +32,8 @@ use crate::protocol::{
     PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
 };
 use crate::sources::{
-    ExternalSourcePageResult, download_external_wallpaper, fetch_external_source_page,
+    ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_with_progress,
+    fetch_external_source_page,
 };
 use crate::supervisor::WallpaperSupervisor;
 use crate::updater::{
@@ -265,6 +266,16 @@ impl UiSession {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    fn push_external_download_progress(&self, progress: &ExternalDownloadProgress) {
+        let Ok(json) = serde_json::to_string(progress) else {
+            return;
+        };
+        let script = format!(
+            "window.__frameExternalDownloadProgress && window.__frameExternalDownloadProgress({json});"
+        );
+        let _ = self.webview.evaluate_script(&script);
+    }
+
     fn push_external_download_done(&self, id: &str, ok: bool) {
         let Ok(id_json) = serde_json::to_string(id) else {
             return;
@@ -308,8 +319,11 @@ pub struct UiApp {
     workshop_rx: Receiver<WorkshopPageResult>,
     external_tx: Sender<ExternalSourcePageResult>,
     external_rx: Receiver<ExternalSourcePageResult>,
+    external_dl_prog_tx: Sender<ExternalDownloadProgress>,
+    external_dl_prog_rx: Receiver<ExternalDownloadProgress>,
     external_dl_tx: Sender<ExternalDownloadOutcome>,
     external_dl_rx: Receiver<ExternalDownloadOutcome>,
+    active_external_downloads: usize,
     update_tx: Sender<UpdateCheckResult>,
     update_rx: Receiver<UpdateCheckResult>,
     update_progress_tx: Sender<UpdateDownloadProgress>,
@@ -345,6 +359,7 @@ impl UiApp {
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
         let (external_tx, external_rx) = mpsc::channel();
+        let (external_dl_prog_tx, external_dl_prog_rx) = mpsc::channel();
         let (external_dl_tx, external_dl_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let (update_progress_tx, update_progress_rx) = mpsc::channel();
@@ -372,8 +387,11 @@ impl UiApp {
             workshop_rx,
             external_tx,
             external_rx,
+            external_dl_prog_tx,
+            external_dl_prog_rx,
             external_dl_tx,
             external_dl_rx,
+            active_external_downloads: 0,
             update_tx,
             update_rx,
             update_progress_tx,
@@ -507,7 +525,20 @@ impl UiApp {
                     session.push_external_page(&ext_res);
                 }
             }
+            let mut latest_ext_prog: std::collections::HashMap<String, ExternalDownloadProgress> =
+                std::collections::HashMap::new();
+            while let Ok(p) = self.external_dl_prog_rx.try_recv() {
+                latest_ext_prog.insert(p.id.clone(), p);
+            }
+            if !latest_ext_prog.is_empty()
+                && let Some(ref session) = self.session
+            {
+                for prog in latest_ext_prog.values() {
+                    session.push_external_download_progress(prog);
+                }
+            }
             while let Ok(outcome) = self.external_dl_rx.try_recv() {
+                self.active_external_downloads = self.active_external_downloads.saturating_sub(1);
                 let (ok, toast) = match outcome.result {
                     Ok(dir) => {
                         self.rescan_library();
@@ -694,6 +725,8 @@ impl UiApp {
             // wallpaper hotswaps so the retiring worker exits within ~25 ms of frame 1.
             let timeout_ms = if self.supervisor.has_retiring() {
                 25
+            } else if self.active_external_downloads > 0 {
+                50
             } else {
                 250
             };
@@ -1242,14 +1275,14 @@ impl UiApp {
             }
             UiRequest::DownloadExternalWallpaper { item, apply } => {
                 let tx = self.external_dl_tx.clone();
+                let ptx = self.external_dl_prog_tx.clone();
                 let id = item.id.clone();
                 let title = item.title.clone();
-                self.push_state_to_ui(Some(UiToast {
-                    kind: "info".into(),
-                    message: format!("Downloading {title}…"),
-                }));
+                self.active_external_downloads = self.active_external_downloads.saturating_add(1);
                 std::thread::spawn(move || {
-                    let result = download_external_wallpaper(&item);
+                    let result = download_external_wallpaper_with_progress(&item, |prog| {
+                        let _ = ptx.send(prog);
+                    });
                     let _ = tx.send(ExternalDownloadOutcome {
                         id,
                         title,

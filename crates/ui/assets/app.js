@@ -176,6 +176,7 @@
       wikimedia: makeExternalSourceState(),
     },
     downloadingExternalIds: new Set(),
+    externalDownloadProgress: new Map(),
 
     // Installed / Favorites Filter Results drawer state
     libFilters: {
@@ -395,8 +396,20 @@
     }
   };
 
+  window.__frameExternalDownloadProgress = function (prog) {
+    if (!prog || !prog.id) return;
+    state.downloadingExternalIds.add(prog.id);
+    state.externalDownloadProgress.set(prog.id, prog);
+    if (isExternalDiscoverSource(state.discoverSource)) {
+      renderExternalDownloadProgress(state.discoverSource);
+    }
+  };
+
   window.__frameExternalDownloadDone = function (id, ok) {
-    if (id) state.downloadingExternalIds.delete(id);
+    if (id) {
+      state.downloadingExternalIds.delete(id);
+      state.externalDownloadProgress.delete(id);
+    }
     if (ok && id) {
       for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
         const it = state.external[srcKey].items.find((x) => x.id === id);
@@ -1029,14 +1042,58 @@
 
     subBtn.disabled = isDownloading;
     if (isDownloading) {
-      subBtn.textContent = "Downloading…";
-      hint.textContent = "Downloading media into your local library — it will apply automatically once ready.";
+      const prog = state.externalDownloadProgress.get(item.id);
+      subBtn.textContent = prog && prog.percent > 0 && prog.stage === "downloading"
+        ? `Downloading ${prog.percent}%…`
+        : "Downloading…";
+      hint.textContent = "Saving to your local library — it will apply on your desktop automatically once ready.";
     } else if (item.installed) {
       subBtn.textContent = "Apply Installed Wallpaper";
       hint.textContent = "Saved locally in your Installed library — works offline with zero re-downloading.";
     } else {
       subBtn.textContent = "Download & Apply";
       hint.textContent = `Free 1-click download from ${meta.label} (${item.license || "Open License"}) — no Steam or API key needed.`;
+    }
+    renderExternalDownloadProgress(src);
+  }
+
+  function renderExternalDownloadProgress(src) {
+    const box = document.getElementById("ws-dl-progress");
+    if (!box) return;
+    const ext = state.external[src];
+    const item = ext && ext.items.find((i) => i.id === ext.selectedId);
+    const active = Boolean(item && state.downloadingExternalIds.has(item.id));
+    box.hidden = !active;
+    if (!active) return;
+
+    const prog = state.externalDownloadProgress.get(item.id) || {
+      stage: "connecting",
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: item.fileSizeBytes || 0,
+      message: "Connecting…",
+    };
+    const isIndet = prog.stage === "connecting" || (prog.stage === "downloading" && !prog.totalBytes);
+    const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+
+    document.getElementById("ws-dl-stage").textContent = prog.message || "Downloading…";
+    document.getElementById("ws-dl-pct").textContent = isIndet ? "…" : `${pct}%`;
+    const fill = document.getElementById("ws-dl-fill");
+    fill.classList.toggle("is-indeterminate", isIndet);
+    fill.style.width = `${pct}%`;
+
+    const bytesText = prog.stage === "saving"
+      ? "Writing project metadata & launching…"
+      : prog.totalBytes > 0
+        ? `${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)}`
+        : (prog.downloadedBytes > 0 ? `${formatBytes(prog.downloadedBytes)} downloaded` : "Establishing secure connection…");
+    document.getElementById("ws-dl-bytes").textContent = bytesText;
+
+    const subBtn = document.getElementById("ws-btn-subscribe");
+    if (subBtn && subBtn.disabled) {
+      subBtn.textContent = prog.stage === "saving"
+        ? "Applying…"
+        : (!isIndet && pct > 0 ? `Downloading ${pct}%…` : "Downloading…");
     }
   }
 
@@ -1057,6 +1114,14 @@
       }
     }
     state.downloadingExternalIds.add(item.id);
+    state.externalDownloadProgress.set(item.id, {
+      id: item.id,
+      stage: "connecting",
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: item.fileSizeBytes || 0,
+      message: item.source === "nasa" ? "Resolving NASA HD video stream…" : "Connecting to media server…",
+    });
     if (isExternalDiscoverSource(state.discoverSource)) {
       renderExternalInspector(state.discoverSource);
     }
@@ -1155,6 +1220,8 @@
     const browserBtn = document.getElementById("ws-btn-browser");
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
+    const dlProg = document.getElementById("ws-dl-progress");
+    if (dlProg) dlProg.hidden = true;
     subBtn.disabled = false;
     browserBtn.hidden = true;
     if (dlBtn) dlBtn.hidden = true;
@@ -1644,6 +1711,8 @@
     const browserBtn = document.getElementById("ws-btn-browser");
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
+    const dlProg = document.getElementById("ws-dl-progress");
+    if (dlProg) dlProg.hidden = true;
     subBtn.disabled = false;
     browserBtn.hidden = false;
     browserBtn.textContent = "Browser";
@@ -1700,6 +1769,11 @@
 
   function closeImportMenu() {
     document.getElementById("import-menu").hidden = true;
+    const btn = document.getElementById("btn-import");
+    if (btn) {
+      btn.classList.remove("is-open", "is-active");
+      btn.setAttribute("aria-expanded", "false");
+    }
   }
 
   function renderInspector() {
@@ -2399,7 +2473,12 @@
       e.stopPropagation();
       closeContextMenu();
       const menu = document.getElementById("import-menu");
-      menu.hidden = !menu.hidden;
+      const btn = document.getElementById("btn-import");
+      const willOpen = menu.hidden;
+      menu.hidden = !willOpen;
+      btn.classList.toggle("is-open", willOpen);
+      btn.classList.toggle("is-active", willOpen);
+      btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
     });
     document.getElementById("btn-import-file").addEventListener("click", () => {
       closeImportMenu();
@@ -2408,6 +2487,10 @@
     document.getElementById("btn-import-folder").addEventListener("click", () => {
       closeImportMenu();
       post({ cmd: "importWallpaperFolder" });
+    });
+    document.getElementById("btn-import-library-dir").addEventListener("click", () => {
+      closeImportMenu();
+      post({ cmd: "browseFolder", target: "extraDir" });
     });
 
     document.getElementById("ctx-menu").addEventListener("click", (e) => {

@@ -215,24 +215,109 @@ html, body {
 
 .import-wrap { position: relative; }
 
+.import-caret {
+  opacity: 0.72;
+  transition: transform 140ms ease;
+}
+#btn-import.is-open .import-caret {
+  transform: rotate(180deg);
+}
+
 .import-menu {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 7px);
   right: 0;
   z-index: 9999;
-  min-width: 290px;
-  padding: 4px;
-  background: rgba(36, 40, 48, 0.97);
-  backdrop-filter: blur(24px);
-  border: 1px solid var(--stroke-strong);
-  border-radius: 6px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  width: 312px;
+  padding: 6px;
+  background: #22262e;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-top-color: rgba(255, 255, 255, 0.2);
+  border-radius: 9px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.64);
   display: flex;
   flex-direction: column;
   gap: 2px;
+  transform-origin: top right;
+  animation: flyout-in 115ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes flyout-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .import-menu[hidden] { display: none; }
+
+.import-menu-head {
+  padding: 5px 9px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+}
+
+.import-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+.import-item:hover {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.07);
+}
+.import-item:active {
+  background: rgba(255, 255, 255, 0.04);
+}
+.import-item-ico {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  background: #2b313c;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.import-item:hover .import-item-ico {
+  background: color-mix(in srgb, var(--accent) 18%, #2b313c);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.import-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.import-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.import-item-sub {
+  font-size: 11.2px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.import-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--stroke-subtle);
+}
 
 /* Main Content Frame */
 .content-frame {
@@ -1223,6 +1308,82 @@ html, body {
 .ws-guide-dismiss {
   flex: 0 0 auto;
   align-self: center;
+}
+
+/* External Wallpaper Live Download Progress Card (Discover Inspector) */
+.ws-dl-progress {
+  margin-top: 10px;
+  padding: 10px 11px;
+  border-radius: 6px;
+  background: #171a20;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ws-dl-progress[hidden] { display: none; }
+.ws-dl-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ws-dl-stage-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ws-dl-spinner {
+  flex: 0 0 13px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--accent);
+  animation: ws-spin 0.72s linear infinite;
+}
+@keyframes ws-spin {
+  to { transform: rotate(360deg); }
+}
+.ws-dl-stage {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-dl-pct {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.ws-dl-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+.ws-dl-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover));
+  transition: width 90ms linear;
+}
+.ws-dl-fill.is-indeterminate {
+  width: 36% !important;
+  animation: upd-indeterminate 1.15s ease-in-out infinite;
+}
+.ws-dl-meta {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
 }
 
 .discover-free-note {

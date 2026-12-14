@@ -14,15 +14,17 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::PCWSTR;
 
@@ -95,6 +97,24 @@ pub struct ExternalWallpaperItem {
     pub installed: bool,
 }
 
+/// Live chunked download progress event pushed to `frame-ui` while fetching an external wallpaper.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalDownloadProgress {
+    /// External wallpaper item ID (e.g. `"wh-21j38m"`).
+    pub id: String,
+    /// Stage identifier: `"connecting"`, `"downloading"`, or `"saving"`.
+    pub stage: String,
+    /// Completion percentage (`0..=100`).
+    pub percent: u8,
+    /// Bytes downloaded so far.
+    pub downloaded_bytes: u64,
+    /// Expected total bytes when reported by `Content-Length` (`0` if unknown).
+    pub total_bytes: u64,
+    /// Human-readable status text.
+    pub message: String,
+}
+
 /// Page response pushed back to `frame-ui` after a background fetch.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,6 +173,17 @@ pub fn fetch_external_source_page(
 /// Downloads an external free wallpaper into `%LOCALAPPDATA%\frame-rust\downloads\<slug>\`,
 /// generating a valid `project.json` + local `preview.jpg`, and returns the installed folder path.
 pub fn download_external_wallpaper(item: &ExternalWallpaperItem) -> Result<PathBuf, String> {
+    download_external_wallpaper_with_progress(item, |_| {})
+}
+
+/// Same as [`download_external_wallpaper`], streaming live byte-level progress callbacks for UI animation.
+pub fn download_external_wallpaper_with_progress<F>(
+    item: &ExternalWallpaperItem,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ExternalDownloadProgress),
+{
     let slug = sanitize_folder_slug(&item.id);
     if slug.is_empty() {
         return Err("Invalid external wallpaper identifier".to_string());
@@ -160,6 +191,19 @@ pub fn download_external_wallpaper(item: &ExternalWallpaperItem) -> Result<PathB
     let dir = external_downloads_dir().join(&slug);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create download folder `{}`: {e}", dir.display()))?;
+
+    on_progress(ExternalDownloadProgress {
+        id: item.id.clone(),
+        stage: "connecting".to_string(),
+        percent: 0,
+        downloaded_bytes: 0,
+        total_bytes: item.file_size_bytes,
+        message: if item.source == "nasa" {
+            "Resolving NASA HD video stream…".to_string()
+        } else {
+            "Connecting to media server…".to_string()
+        },
+    });
 
     let media_url = if item.source == "nasa" {
         resolve_nasa_mp4_url(&item.download_url)?
@@ -174,12 +218,55 @@ pub fn download_external_wallpaper(item: &ExternalWallpaperItem) -> Result<PathB
 
     if !media_path.is_file() {
         let tmp_path = dir.join(format!("{media_filename}.tmp"));
-        download_url_to_file(&media_url, &tmp_path, MAX_WALLPAPER_DOWNLOAD_BYTES)?;
+        let item_id = item.id.clone();
+        let fallback_total = item.file_size_bytes;
+        let mut last_emit = Instant::now();
+        let mut last_pct: u8 = 255;
+        download_url_to_file_with_progress(
+            &media_url,
+            &tmp_path,
+            MAX_WALLPAPER_DOWNLOAD_BYTES,
+            |downloaded, header_total| {
+                let total = if header_total > 0 {
+                    header_total
+                } else {
+                    fallback_total
+                };
+                let pct = downloaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .map_or(0, |p| p.min(99) as u8);
+                if last_pct == 255
+                    || pct >= last_pct.saturating_add(2)
+                    || last_emit.elapsed().as_millis() >= 60
+                {
+                    last_pct = pct;
+                    last_emit = Instant::now();
+                    on_progress(ExternalDownloadProgress {
+                        id: item_id.clone(),
+                        stage: "downloading".to_string(),
+                        percent: pct,
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        message: "Downloading wallpaper…".to_string(),
+                    });
+                }
+            },
+        )?;
         if media_path.exists() {
             let _ = fs::remove_file(&media_path);
         }
         fs::rename(&tmp_path, &media_path).map_err(|e| format!("Failed to save download: {e}"))?;
     }
+
+    on_progress(ExternalDownloadProgress {
+        id: item.id.clone(),
+        stage: "saving".to_string(),
+        percent: 100,
+        downloaded_bytes: item.file_size_bytes,
+        total_bytes: item.file_size_bytes,
+        message: "Finalizing & launching wallpaper…".to_string(),
+    });
 
     // Save a local preview image so the Installed grid renders offline and instantaneously.
     let preview_name = if !item.preview_url.is_empty()
@@ -548,17 +635,17 @@ fn fetch_wikimedia_page(
         let cat = WIKIMEDIA_DEFAULT_CATEGORIES[idx];
         (
             format!(
-                "/w/api.php?action=query&generator=categorymembers&gcmtitle={}&gcmtype=file&gcmlimit=40&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=480&format=json",
+                "/w/api.php?action=query&generator=categorymembers&gcmtitle={}&gcmtype=file&gcmlimit=16&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiextmetadatafilter=LicenseShortName|Artist|ImageDescription&iiurlwidth=360&format=json",
                 url_encode_component(cat)
             ),
             Some(WIKIMEDIA_DEFAULT_CATEGORIES.len() as u32),
         )
     } else {
-        let offset = (page - 1) * 24;
+        let offset = (page - 1) * 16;
         let full_q = format!("filetype:video {trimmed}");
         (
             format!(
-                "/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={}&gsrlimit=24&gsroffset={offset}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=480&format=json",
+                "/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={}&gsrlimit=16&gsroffset={offset}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiextmetadatafilter=LicenseShortName|Artist|ImageDescription&iiurlwidth=360&format=json",
                 url_encode_component(&full_q)
             ),
             None,
@@ -738,7 +825,7 @@ impl Drop for WinHttpHandle {
 
 fn http_get_bytes(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(64 * 1024);
-    http_get_stream(host, path, max_bytes, |chunk| {
+    http_get_stream(host, path, max_bytes, |chunk, _| {
         out.extend_from_slice(chunk);
         Ok(())
     })?;
@@ -746,13 +833,29 @@ fn http_get_bytes(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>, S
 }
 
 fn download_url_to_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
+    download_url_to_file_with_progress(url, dest, max_bytes, |_, _| {})
+}
+
+fn download_url_to_file_with_progress<P>(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    mut on_progress: P,
+) -> Result<(), String>
+where
+    P: FnMut(u64, u64),
+{
     validate_allowed_download_url(url)?;
     let (host, path) = split_https_url(url)?;
     let mut file = fs::File::create(dest)
         .map_err(|e| format!("Failed to create `{}`: {e}", dest.display()))?;
-    http_get_stream(&host, &path, max_bytes, |chunk| {
+    let mut downloaded: u64 = 0;
+    http_get_stream(&host, &path, max_bytes, |chunk, total_bytes| {
         file.write_all(chunk)
-            .map_err(|e| format!("Failed writing download chunk: {e}"))
+            .map_err(|e| format!("Failed writing download chunk: {e}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        on_progress(downloaded, total_bytes);
+        Ok(())
     })?;
     file.flush()
         .map_err(|e| format!("Failed flushing downloaded file: {e}"))
@@ -765,7 +868,7 @@ fn http_get_stream<F>(
     mut on_chunk: F,
 ) -> Result<(), String>
 where
-    F: FnMut(&[u8]) -> Result<(), String>,
+    F: FnMut(&[u8], u64) -> Result<(), String>,
 {
     // Try automatic proxy first; if Windows AutoProxy / VPN triggers a transport error before
     // any bytes are delivered, fall back cleanly to direct (`NO_PROXY`).
@@ -775,9 +878,9 @@ where
         path,
         max_bytes,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        |chunk| {
+        |chunk, total| {
             delivered_any = true;
-            on_chunk(chunk)
+            on_chunk(chunk, total)
         },
     );
     match first {
@@ -802,7 +905,7 @@ fn http_get_stream_once<F>(
     mut on_chunk: F,
 ) -> Result<(), String>
 where
-    F: FnMut(&[u8]) -> Result<(), String>,
+    F: FnMut(&[u8], u64) -> Result<(), String>,
 {
     let ua_w = encode_wide(USER_AGENT);
     let host_w = encode_wide(host);
@@ -880,6 +983,23 @@ where
             return Err(format!("{host} returned HTTP {status}"));
         }
 
+        let mut content_len: u32 = 0;
+        let mut content_len_size = std::mem::size_of::<u32>() as u32;
+        let total_expected_bytes: u64 = if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(std::ptr::from_mut(&mut content_len).cast()),
+            &mut content_len_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            u64::from(content_len)
+        } else {
+            0
+        };
+
         let mut total_read = 0usize;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -903,7 +1023,7 @@ where
                     max_bytes / (1024 * 1024)
                 ));
             }
-            on_chunk(&buf[..got as usize])?;
+            on_chunk(&buf[..got as usize], total_expected_bytes)?;
         }
         Ok(())
     }

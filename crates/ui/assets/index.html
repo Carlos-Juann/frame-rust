@@ -78,15 +78,54 @@
 
           <div class="utility-tabs">
             <div class="import-wrap">
-              <button class="util-tab" id="btn-import" title="Import external video, image, web, app, or scene wallpaper">
+              <button class="util-tab" id="btn-import" aria-haspopup="menu" aria-expanded="false" title="Add local video, image, web, app, or scene wallpapers">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55">
                   <path d="M8 3.2V12.8M3.2 8H12.8" stroke-linecap="round"/>
                 </svg>
                 <span>Import</span>
+                <svg class="import-caret" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M3 4.5L6 7.5L9 4.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
               </button>
               <div class="import-menu" id="import-menu" hidden role="menu">
-                <button class="ctx-item" id="btn-import-file" role="menuitem">Import Wallpaper File… (Video / Image / Web / App)</button>
-                <button class="ctx-item" id="btn-import-folder" role="menuitem">Import Wallpaper Folder…</button>
+                <div class="import-menu-head">Add Local Wallpaper</div>
+                <button class="import-item" id="btn-import-file" role="menuitem">
+                  <span class="import-item-ico" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                      <path d="M3.5 2.2H9.2L12.5 5.5V13.8H3.5V2.2Z" stroke-linejoin="round"/>
+                      <path d="M9 2.4V5.7H12.3"/>
+                      <polygon points="6.8,7.6 10.2,9.5 6.8,11.4" fill="currentColor" stroke="none"/>
+                    </svg>
+                  </span>
+                  <span class="import-item-text">
+                    <span class="import-item-title">Import Media File</span>
+                    <span class="import-item-sub">MP4, MKV, WebM, GIF, PNG, JPG, HTML, EXE</span>
+                  </span>
+                </button>
+                <button class="import-item" id="btn-import-folder" role="menuitem">
+                  <span class="import-item-ico" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                      <path d="M2 3.8H6.3L7.8 5.3H14V12.6H2V3.8Z" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                  <span class="import-item-text">
+                    <span class="import-item-title">Import Project Folder</span>
+                    <span class="import-item-sub">Wallpaper folder with project.json or scene.pkg</span>
+                  </span>
+                </button>
+                <div class="import-menu-sep"></div>
+                <button class="import-item" id="btn-import-library-dir" role="menuitem">
+                  <span class="import-item-ico" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                      <path d="M2 4.2H6L7.4 5.6H14V12.2H2V4.2Z" stroke-linejoin="round"/>
+                      <path d="M8 7.3V10.7M6.3 9H9.7" stroke-linecap="round"/>
+                    </svg>
+                  </span>
+                  <span class="import-item-text">
+                    <span class="import-item-title">Link Library Directory…</span>
+                    <span class="import-item-sub">Auto-scan an extra wallpaper folder on startup</span>
+                  </span>
+                </button>
               </div>
             </div>
 
@@ -437,6 +476,19 @@
                 <button class="win-btn-accent" id="ws-btn-subscribe">Subscribe in Steam</button>
                 <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser">Browser</button>
                 <button class="win-btn" id="ws-btn-steam-downloads" title="Open Steam Downloads queue if Steam paused Workshop downloads">Downloads</button>
+              </div>
+              <div class="ws-dl-progress" id="ws-dl-progress" hidden>
+                <div class="ws-dl-top">
+                  <span class="ws-dl-stage-wrap">
+                    <span class="ws-dl-spinner" aria-hidden="true"></span>
+                    <span class="ws-dl-stage" id="ws-dl-stage">Connecting…</span>
+                  </span>
+                  <span class="ws-dl-pct" id="ws-dl-pct">0%</span>
+                </div>
+                <div class="ws-dl-track">
+                  <div class="ws-dl-fill" id="ws-dl-fill"></div>
+                </div>
+                <div class="ws-dl-meta" id="ws-dl-bytes">Preparing download…</div>
               </div>
               <p class="ws-hint" id="ws-insp-hint">
                 Installs instantly into your local library with zero external account required.
