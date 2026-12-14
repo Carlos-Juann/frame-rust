@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::CatalogItem;
+use crate::sources::{ExternalSourceQuery, ExternalWallpaperItem};
 use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
 use crate::window::WindowsAccentPalette;
@@ -74,8 +75,29 @@ pub enum UiRequest {
     },
     /// Update global `AppSettings` and reload active wallpaper if needed.
     SaveSettings {
+        /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
+        #[serde(default)]
+        quality_preset: Option<String>,
         /// Target FPS (`1..=240`).
         target_fps: u32,
+        /// Off-screen render resolution scale percentage (`50`, `75`, or `100`).
+        #[serde(default)]
+        render_scale_percent: Option<u8>,
+        /// Particle density percentage (`25..=100`).
+        #[serde(default)]
+        particle_density_percent: Option<u8>,
+        /// Enable scene post-processing bloom.
+        #[serde(default)]
+        bloom_enabled: Option<bool>,
+        /// Real-time 3D shadow map quality (`"off"`, `"medium"`, `"high"`).
+        #[serde(default)]
+        shadow_quality: Option<String>,
+        /// Enable planar 3D reflections.
+        #[serde(default)]
+        reflections_enabled: Option<bool>,
+        /// Enable half-res 3D SSAO.
+        #[serde(default)]
+        ssao_enabled: Option<bool>,
         /// Master volume (`0..=100`).
         master_volume: u8,
         /// Global mute flag.
@@ -105,6 +127,66 @@ pub enum UiRequest {
         we_assets_override: Option<String>,
         /// Extra custom library directories.
         extra_library_dirs: Vec<String>,
+    },
+    /// Persist choices from the first-run onboarding wizard and mark onboarding complete.
+    CompleteOnboarding {
+        /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
+        #[serde(default)]
+        quality_preset: Option<String>,
+        /// Target FPS (`1..=240`).
+        #[serde(default)]
+        target_fps: Option<u32>,
+        /// Off-screen render resolution scale percentage (`50`, `75`, or `100`).
+        #[serde(default)]
+        render_scale_percent: Option<u8>,
+        /// Particle density percentage (`25..=100`).
+        #[serde(default)]
+        particle_density_percent: Option<u8>,
+        /// Enable scene post-processing bloom.
+        #[serde(default)]
+        bloom_enabled: Option<bool>,
+        /// Real-time 3D shadow map quality (`"off"`, `"medium"`, `"high"`).
+        #[serde(default)]
+        shadow_quality: Option<String>,
+        /// Enable planar 3D reflections.
+        #[serde(default)]
+        reflections_enabled: Option<bool>,
+        /// Enable half-res 3D SSAO.
+        #[serde(default)]
+        ssao_enabled: Option<bool>,
+        /// Pause on fullscreen apps.
+        #[serde(default)]
+        pause_on_fullscreen: Option<bool>,
+        /// Pause on maximized windows.
+        #[serde(default)]
+        pause_on_maximized: Option<bool>,
+        /// Pause on Windows Battery Saver.
+        #[serde(default)]
+        pause_on_battery_saver: Option<bool>,
+        /// Prefer discrete/high-performance GPU.
+        #[serde(default)]
+        high_perf_gpu: Option<bool>,
+        /// Close window to system tray instead of exiting.
+        #[serde(default)]
+        close_to_tray: Option<bool>,
+        /// Start `frame-ui --minimized` automatically when signing into Windows.
+        #[serde(default)]
+        start_with_windows: Option<bool>,
+    },
+    /// Permanently dismiss the Steam Workshop first-visit informational banner.
+    DismissWorkshopNotice,
+    /// Fetch a page of wallpapers from a keyless external free provider (`wallhaven`, `nasa`, `wikimedia`).
+    FetchExternalSource {
+        /// Provider, search, sort, resolution, filter, and page parameters.
+        query: ExternalSourceQuery,
+    },
+    /// Download (and optionally apply) a wallpaper from a keyless external free provider.
+    DownloadExternalWallpaper {
+        /// Selected item metadata.
+        item: ExternalWallpaperItem,
+        /// Immediately apply on the desktop after download completes.
+        #[serde(default)]
+        apply: bool,
     },
     /// Toggle a wallpaper's favorite flag (`★`).
     ToggleFavorite {
@@ -326,8 +408,22 @@ pub struct UiComboOption {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
+    /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
+    pub quality_preset: String,
     /// Target FPS (`1..=240`).
     pub target_fps: u32,
+    /// Off-screen render resolution scale percentage (`50`, `75`, or `100`).
+    pub render_scale_percent: u8,
+    /// Particle density / count percentage (`25..=100`).
+    pub particle_density_percent: u8,
+    /// Enable scene post-processing bloom.
+    pub bloom_enabled: bool,
+    /// Real-time 3D shadow map quality (`"off"`, `"medium"`, or `"high"`).
+    pub shadow_quality: String,
+    /// Enable planar 3D reflections.
+    pub reflections_enabled: bool,
+    /// Enable on-demand half-res 3D SSAO.
+    pub ssao_enabled: bool,
     /// Master volume (`0..=100`).
     pub master_volume: u8,
     /// Global mute toggle.
@@ -346,6 +442,10 @@ pub struct UiSettingsDto {
     pub start_with_windows: bool,
     /// Automatically check GitHub Releases for newer versions on startup.
     pub check_for_updates: bool,
+    /// Whether the user has completed or skipped the first-run setup wizard.
+    pub onboarding_completed: bool,
+    /// Whether the user has dismissed the Steam Workshop first-visit info guide.
+    pub workshop_notice_dismissed: bool,
     /// Automatic playlist rotation interval in minutes (`0` = Off).
     pub playlist_interval_minutes: u32,
     /// Rotate only Favorite wallpapers.
@@ -361,7 +461,14 @@ pub struct UiSettingsDto {
 impl From<&AppSettings> for UiSettingsDto {
     fn from(s: &AppSettings) -> Self {
         Self {
+            quality_preset: s.quality_preset.clone(),
             target_fps: s.target_fps,
+            render_scale_percent: s.render_scale_percent,
+            particle_density_percent: s.particle_density_percent,
+            bloom_enabled: s.bloom_enabled,
+            shadow_quality: s.shadow_quality.clone(),
+            reflections_enabled: s.reflections_enabled,
+            ssao_enabled: s.ssao_enabled,
             master_volume: s.master_volume,
             muted: s.muted,
             pause_on_fullscreen: s.pause_on_fullscreen,
@@ -371,6 +478,8 @@ impl From<&AppSettings> for UiSettingsDto {
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
             check_for_updates: s.check_for_updates,
+            onboarding_completed: s.onboarding_completed,
+            workshop_notice_dismissed: s.workshop_notice_dismissed,
             playlist_interval_minutes: s.playlist_interval_minutes,
             playlist_favorites_only: s.playlist_favorites_only,
             playlist_shuffle: s.playlist_shuffle,
@@ -887,6 +996,21 @@ mod tests {
 
         let req2: UiRequest = serde_json::from_str(r#"{"cmd":"togglePause"}"#).unwrap();
         assert!(matches!(req2, UiRequest::TogglePause));
+
+        let req3: UiRequest = serde_json::from_str(
+            r#"{"cmd":"completeOnboarding","quality_preset":"medium","target_fps":24,"render_scale_percent":75,"particle_density_percent":75,"bloom_enabled":true,"shadow_quality":"medium","reflections_enabled":false,"ssao_enabled":false,"pause_on_fullscreen":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(req3, UiRequest::CompleteOnboarding { .. }));
+
+        let req4: UiRequest = serde_json::from_str(r#"{"cmd":"dismissWorkshopNotice"}"#).unwrap();
+        assert!(matches!(req4, UiRequest::DismissWorkshopNotice));
+
+        let req5: UiRequest = serde_json::from_str(
+            r#"{"cmd":"fetchExternalSource","query":{"source":"wallhaven","search":"cyberpunk","sort":"toplist","resolution":"3840x2160","hideAnime":true,"page":1}}"#,
+        )
+        .unwrap();
+        assert!(matches!(req5, UiRequest::FetchExternalSource { .. }));
     }
 
     #[test]

@@ -31,6 +31,9 @@ use crate::ipc::{
 use crate::protocol::{
     PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
 };
+use crate::sources::{
+    ExternalSourcePageResult, download_external_wallpaper, fetch_external_source_page,
+};
 use crate::supervisor::WallpaperSupervisor;
 use crate::updater::{
     CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
@@ -253,6 +256,25 @@ impl UiSession {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    fn push_external_page(&self, page: &ExternalSourcePageResult) {
+        let Ok(json) = serde_json::to_string(page) else {
+            return;
+        };
+        let script =
+            format!("window.__frameReceiveExternal && window.__frameReceiveExternal({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn push_external_download_done(&self, id: &str, ok: bool) {
+        let Ok(id_json) = serde_json::to_string(id) else {
+            return;
+        };
+        let script = format!(
+            "window.__frameExternalDownloadDone && window.__frameExternalDownloadDone({id_json}, {ok});"
+        );
+        let _ = self.webview.evaluate_script(&script);
+    }
+
     fn push_update_progress(&self, progress: &UpdateDownloadProgress) {
         let Ok(json) = serde_json::to_string(progress) else {
             return;
@@ -261,6 +283,13 @@ impl UiSession {
             format!("window.__frameUpdateProgress && window.__frameUpdateProgress({json});");
         let _ = self.webview.evaluate_script(&script);
     }
+}
+
+struct ExternalDownloadOutcome {
+    id: String,
+    title: String,
+    apply: bool,
+    result: Result<PathBuf, String>,
 }
 
 /// Top-level `frame-ui` desktop manager controller.
@@ -277,6 +306,10 @@ pub struct UiApp {
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
     workshop_tx: Sender<WorkshopPageResult>,
     workshop_rx: Receiver<WorkshopPageResult>,
+    external_tx: Sender<ExternalSourcePageResult>,
+    external_rx: Receiver<ExternalSourcePageResult>,
+    external_dl_tx: Sender<ExternalDownloadOutcome>,
+    external_dl_rx: Receiver<ExternalDownloadOutcome>,
     update_tx: Sender<UpdateCheckResult>,
     update_rx: Receiver<UpdateCheckResult>,
     update_progress_tx: Sender<UpdateDownloadProgress>,
@@ -311,6 +344,8 @@ impl UiApp {
         let tray = SystemTrayIcon::new_with_ui_and_icon("frame-rust", Some(TRAY_LOGO_PNG)).ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
+        let (external_tx, external_rx) = mpsc::channel();
+        let (external_dl_tx, external_dl_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let (update_progress_tx, update_progress_rx) = mpsc::channel();
         let (install_update_tx, install_update_rx) = mpsc::channel();
@@ -335,6 +370,10 @@ impl UiApp {
             ipc_inbox,
             workshop_tx,
             workshop_rx,
+            external_tx,
+            external_rx,
+            external_dl_tx,
+            external_dl_rx,
             update_tx,
             update_rx,
             update_progress_tx,
@@ -451,11 +490,64 @@ impl UiApp {
                 self.handle_tray(cmd);
             }
 
-            // 4. Drain completed background Steam Workshop, update check, and MSI download results.
+            // 4. Drain completed background Steam Workshop, external free sources, update check, and MSI download results.
             while let Ok(page_res) = self.workshop_rx.try_recv() {
                 if let Some(ref session) = self.session {
                     session.push_workshop_page(&page_res);
                 }
+            }
+            while let Ok(ext_res) = self.external_rx.try_recv() {
+                if let Some(ref session) = self.session {
+                    session.push_external_page(&ext_res);
+                }
+            }
+            while let Ok(outcome) = self.external_dl_rx.try_recv() {
+                let (ok, toast) = match outcome.result {
+                    Ok(dir) => {
+                        self.rescan_library();
+                        let toast = if outcome.apply {
+                            self.settings.set_monitor_wallpaper("default", dir.clone());
+                            let _ = self.settings.save(&self.config_path);
+                            match self.supervisor.apply(
+                                dir,
+                                Some(outcome.title.clone()),
+                                &self.settings,
+                            ) {
+                                Ok(()) => {
+                                    self.sync_tray_tooltip();
+                                    UiToast {
+                                        kind: "ok".into(),
+                                        message: format!("Downloaded & applied {}", outcome.title),
+                                    }
+                                }
+                                Err(err) => UiToast {
+                                    kind: "error".into(),
+                                    message: format!(
+                                        "Downloaded {}, launch failed: {err}",
+                                        outcome.title
+                                    ),
+                                },
+                            }
+                        } else {
+                            UiToast {
+                                kind: "ok".into(),
+                                message: format!("Downloaded {} into Installed", outcome.title),
+                            }
+                        };
+                        (true, toast)
+                    }
+                    Err(err) => (
+                        false,
+                        UiToast {
+                            kind: "error".into(),
+                            message: err,
+                        },
+                    ),
+                };
+                if let Some(ref session) = self.session {
+                    session.push_external_download_done(&outcome.id, ok);
+                }
+                self.push_state_to_ui(Some(toast));
             }
             while let Ok(upd) = self.update_rx.try_recv() {
                 let notify_toast = if let Some(ref err) = upd.error {
@@ -926,7 +1018,14 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             UiRequest::SaveSettings {
+                quality_preset,
                 target_fps,
+                render_scale_percent,
+                particle_density_percent,
+                bloom_enabled,
+                shadow_quality,
+                reflections_enabled,
+                ssao_enabled,
                 master_volume,
                 muted,
                 pause_on_fullscreen,
@@ -945,7 +1044,28 @@ impl UiApp {
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
 
+                if let Some(preset) = quality_preset {
+                    self.settings.quality_preset = preset;
+                }
                 self.settings.target_fps = target_fps.clamp(1, 240);
+                if let Some(scale) = render_scale_percent {
+                    self.settings.render_scale_percent = scale;
+                }
+                if let Some(pd) = particle_density_percent {
+                    self.settings.particle_density_percent = pd;
+                }
+                if let Some(bloom) = bloom_enabled {
+                    self.settings.bloom_enabled = bloom;
+                }
+                if let Some(sq) = shadow_quality {
+                    self.settings.shadow_quality = sq;
+                }
+                if let Some(refl) = reflections_enabled {
+                    self.settings.reflections_enabled = refl;
+                }
+                if let Some(ssao) = ssao_enabled {
+                    self.settings.ssao_enabled = ssao;
+                }
                 self.settings.master_volume = master_volume.min(100);
                 self.settings.muted = muted;
                 self.settings.pause_on_fullscreen = pause_on_fullscreen;
@@ -986,6 +1106,7 @@ impl UiApp {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .collect();
+                self.settings.sanitize();
 
                 let save_res = self.settings.save(&self.config_path);
                 if old_extra != self.settings.extra_library_dirs
@@ -1007,6 +1128,123 @@ impl UiApp {
                     }),
                 };
                 self.push_state_to_ui(toast);
+            }
+            UiRequest::CompleteOnboarding {
+                quality_preset,
+                target_fps,
+                render_scale_percent,
+                particle_density_percent,
+                bloom_enabled,
+                shadow_quality,
+                reflections_enabled,
+                ssao_enabled,
+                pause_on_fullscreen,
+                pause_on_maximized,
+                pause_on_battery_saver,
+                high_perf_gpu,
+                close_to_tray,
+                start_with_windows,
+            } => {
+                if let Some(preset) = quality_preset {
+                    self.settings.quality_preset = preset;
+                }
+                if let Some(fps) = target_fps {
+                    self.settings.target_fps = fps.clamp(1, 240);
+                }
+                if let Some(scale) = render_scale_percent {
+                    self.settings.render_scale_percent = scale;
+                }
+                if let Some(pd) = particle_density_percent {
+                    self.settings.particle_density_percent = pd;
+                }
+                if let Some(bloom) = bloom_enabled {
+                    self.settings.bloom_enabled = bloom;
+                }
+                if let Some(sq) = shadow_quality {
+                    self.settings.shadow_quality = sq;
+                }
+                if let Some(refl) = reflections_enabled {
+                    self.settings.reflections_enabled = refl;
+                }
+                if let Some(ssao) = ssao_enabled {
+                    self.settings.ssao_enabled = ssao;
+                }
+                if let Some(v) = pause_on_fullscreen {
+                    self.settings.pause_on_fullscreen = v;
+                }
+                if let Some(v) = pause_on_maximized {
+                    self.settings.pause_on_maximized = v;
+                }
+                if let Some(v) = pause_on_battery_saver {
+                    self.settings.pause_on_battery_saver = v;
+                }
+                if let Some(v) = high_perf_gpu {
+                    self.settings.high_perf_gpu = v;
+                }
+                if let Some(v) = close_to_tray {
+                    self.settings.close_to_tray = v;
+                }
+                let mut autostart_err: Option<String> = None;
+                if let Some(sw) = start_with_windows
+                    && sw != self.settings.start_with_windows
+                {
+                    match crate::autostart::set_autostart_enabled(sw) {
+                        Ok(()) => self.settings.start_with_windows = sw,
+                        Err(err) => autostart_err = Some(err),
+                    }
+                }
+                self.settings.onboarding_completed = true;
+                self.settings.sanitize();
+                let save_res = self.settings.save(&self.config_path);
+                let _ = self.supervisor.reload(&self.settings);
+                self.sync_tray_tooltip();
+
+                let toast = match (autostart_err, save_res) {
+                    (Some(e), _) | (_, Err(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (None, Ok(())) => Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!(
+                            "Setup complete — {} quality @ {} FPS",
+                            self.settings.quality_preset, self.settings.target_fps
+                        ),
+                    }),
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::DismissWorkshopNotice => {
+                self.settings.workshop_notice_dismissed = true;
+                let _ = self.settings.save(&self.config_path);
+                self.push_state_to_ui(None);
+            }
+            UiRequest::FetchExternalSource { query } => {
+                let tx = self.external_tx.clone();
+                let installed_ids: BTreeSet<String> =
+                    self.library.iter().map(|w| w.id.clone()).collect();
+                std::thread::spawn(move || {
+                    let result = fetch_external_source_page(&query, &installed_ids);
+                    let _ = tx.send(result);
+                });
+            }
+            UiRequest::DownloadExternalWallpaper { item, apply } => {
+                let tx = self.external_dl_tx.clone();
+                let id = item.id.clone();
+                let title = item.title.clone();
+                self.push_state_to_ui(Some(UiToast {
+                    kind: "info".into(),
+                    message: format!("Downloading {title}…"),
+                }));
+                std::thread::spawn(move || {
+                    let result = download_external_wallpaper(&item);
+                    let _ = tx.send(ExternalDownloadOutcome {
+                        id,
+                        title,
+                        apply,
+                        result,
+                    });
+                });
             }
             UiRequest::ToggleFavorite { path } => {
                 let wp_path = PathBuf::from(&path);

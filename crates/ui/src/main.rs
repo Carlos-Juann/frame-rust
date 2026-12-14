@@ -13,7 +13,7 @@ use frame_ui::{UiApp, UiAppConfig};
 fn attach_parent_console_if_cli(args: &[String]) {
     if args
         .iter()
-        .any(|a| a == "--help" || a == "-h" || a == "--probe-workshop")
+        .any(|a| a == "--help" || a == "-h" || a == "--probe-workshop" || a == "--probe-sources")
     {
         // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` only attaches to an already-existing
         // parent terminal when CLI flags are explicitly passed; it never creates a new CMD window.
@@ -90,6 +90,53 @@ fn main() {
                 "  [{}] {} ({}, subs={})",
                 item.id, item.title, item.wallpaper_type, item.subscriptions
             );
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-sources") {
+        let mut failed = false;
+        for src in ["wallhaven", "nasa", "wikimedia"] {
+            let q = frame_ui::sources::ExternalSourceQuery {
+                source: src.to_string(),
+                search: String::new(),
+                sort: if src == "wallhaven" {
+                    "toplist".to_string()
+                } else {
+                    String::new()
+                },
+                resolution: String::new(),
+                hide_anime: false,
+                page: 1,
+            };
+            let res = frame_ui::sources::fetch_external_source_page(
+                &q,
+                &std::collections::BTreeSet::new(),
+            );
+            if let Some(err) = res.error {
+                eprintln!("[FAIL] {src}: {err}");
+                failed = true;
+            } else {
+                println!(
+                    "[OK]   {src}: page={}/{} total={} fetched={}",
+                    res.page,
+                    res.total_pages,
+                    res.total_count,
+                    res.items.len()
+                );
+                for it in res.items.iter().take(2) {
+                    println!(
+                        "       - [{}] {} ({}, {}, {})",
+                        it.id,
+                        it.title,
+                        it.wallpaper_type,
+                        it.resolution.as_deref().unwrap_or("-"),
+                        it.license
+                    );
+                }
+            }
+        }
+        if failed {
+            std::process::exit(1);
         }
         return;
     }

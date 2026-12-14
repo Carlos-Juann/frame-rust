@@ -336,3 +336,19 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] **Universal 3D Camera Angle (`3477054430` — *Cat with headphones on the roof*)**: Open `3477054430` and confirm the framing matches real Wallpaper Engine 1:1 (cat + glowing Moon positioned on the right third at `X ≈ 80%`, glowing apartment blocks and diagonal red roof on the left).
 - [ ] **Interactive `Dino Run` Jump + Properties**: Open `Dino Run`, **left-click anywhere on your empty desktop** -> verify the pixel dinosaur immediately switches to its jump pose and leaps cleanly into the air (and lands back smoothly), follows your cursor horizontally, and switching **Dino** (`Vita / Doux / Mort / Tard`) or **Level** (`Mountains / Glacier / Country / Industrial / Mario`) in **Properties** switches the live character and background!
 - [ ] **Hide Anime Filter (`Installed` & `Discover`)**: Open **Filter Results** on **Installed** -> tick **Hide Anime** -> anime-tagged wallpapers disappear immediately; open **Discover** -> tick **Hide Anime** -> Steam Workshop refreshes with `&excludedtags[]=Anime` so zero anime wallpapers appear in search/trending results.
+
+---
+
+## First-Run Onboarding Wizard, Quality Engine & Multi-Source Free Discover
+
+```powershell
+# Launch UI (rebuild release if testing release binaries):
+cargo build --release -p frame-tools -p frame-ui
+.\target\release\frame-ui.exe
+```
+
+### Checklist
+- [ ] **First-Run Setup Wizard**: Opens automatically on first launch (or via **Settings → Run Setup Wizard**). Verify Step 1 (Low/Medium/High/Ultra presets + 15/24/30/60 FPS pills), Step 2 (Pause & Startup toggles), Step 3 (Library & Steam WE detection summary), and that choices persist into `settings.json`.
+- [ ] **Quality Settings (End-to-End)**: In **Settings → Graphics Quality & Performance**, switch presets (`Low / Medium / High / Ultra`) and individual knobs (`Render resolution 50/75/100%`, `Particle density 50/75/100%`, `Bloom`, `3D shadows`, `Reflections`, `SSAO`), click **Save & Apply**, and confirm the active Scene wallpaper reloads cleanly with lower/higher GPU footprint.
+- [ ] **Steam Workshop InfoBar**: Open **Discover → Steam Workshop** and verify the first-visit Windows 11 InfoBar clearly explains how Steam Workshop + original Wallpaper Engine ownership work, dismisses permanently via **Got it**, and re-opens via `?`.
+- [ ] **Keyless Free Discover Sources**: Test **Wallhaven (4K)** (search, sort, 4K+ filter, Hide Anime), **NASA Live** (Public Domain space timelapses), **Wikimedia Loops** (CC0 / Public Domain / CC-BY videos), and **Free Catalog**; click **Download & Apply** on an item and verify it downloads into `%LOCALAPPDATA%\frame-rust\downloads\`, appears in **Installed**, and plays on the desktop.

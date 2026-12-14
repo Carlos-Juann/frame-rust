@@ -190,18 +190,19 @@ pub fn scan_wallpaper_library(
         }
     }
 
-    // Automatically scan frame-rust's built-in Free Catalog install root (`%LOCALAPPDATA%\frame-rust\catalog`).
+    // Automatically scan frame-rust's built-in Free Catalog (`catalog`) and external downloads (`downloads`) roots.
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-        let catalog_dir = PathBuf::from(local_appdata)
-            .join("frame-rust")
-            .join("catalog");
-        if catalog_dir.is_dir() {
-            scan_root_dir(
-                &catalog_dir,
-                WallpaperSource::CustomFolder,
-                &mut seen_dirs,
-                &mut result,
-            );
+        let app_root = PathBuf::from(local_appdata).join("frame-rust");
+        for sub in ["catalog", "downloads"] {
+            let dir = app_root.join(sub);
+            if dir.is_dir() {
+                scan_root_dir(
+                    &dir,
+                    WallpaperSource::CustomFolder,
+                    &mut seen_dirs,
+                    &mut result,
+                );
+            }
         }
     }
 

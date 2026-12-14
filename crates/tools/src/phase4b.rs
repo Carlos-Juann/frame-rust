@@ -18,7 +18,7 @@ use frame_desktop_host::{
 };
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
-    SceneAssetSource, SceneMonitorSurface, SceneRenderer, compare_png_files,
+    SceneAssetSource, SceneMonitorSurface, SceneQualityConfig, SceneRenderer, compare_png_files,
 };
 
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
@@ -275,17 +275,24 @@ impl SceneRenderBundle {
 
         let mut assets =
             SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
+        let mut quality = SceneQualityConfig::default();
         if let Ok(settings) =
             frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
         {
+            quality = SceneQualityConfig::from_settings(&settings);
             let overrides = settings.property_overrides_for_path(scene_path);
             if !overrides.is_empty() {
                 assets = assets.with_user_property_overrides(overrides);
             }
         }
-        let renderer =
-            SceneRenderer::load_for_viewport(&gpu, &assets, target_format, Some((max_w, max_h)))
-                .map_err(|e| e.to_string())?;
+        let renderer = SceneRenderer::load_for_viewport_with_quality(
+            &gpu,
+            &assets,
+            target_format,
+            Some((max_w, max_h)),
+            quality,
+        )
+        .map_err(|e| e.to_string())?;
         drop(assets);
         trim_process_working_set();
 

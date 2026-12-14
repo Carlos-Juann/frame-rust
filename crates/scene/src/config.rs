@@ -41,8 +41,22 @@ pub struct MonitorWallpaperAssignment {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
+    /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
+    pub quality_preset: String,
     /// Target live wallpaper framerate (`1..=240`, default `30`).
     pub target_fps: u32,
+    /// Off-screen render resolution scale percentage (`50`, `75`, or `100`, default `100`).
+    pub render_scale_percent: u8,
+    /// Particle density / count percentage (`25..=100`, default `100`).
+    pub particle_density_percent: u8,
+    /// Enable scene post-processing bloom (`general.bloom`, default `true`).
+    pub bloom_enabled: bool,
+    /// Real-time 3D shadow map quality (`"off"`, `"medium"`, or `"high"`, default `"high"`).
+    pub shadow_quality: String,
+    /// Enable planar 3D floor reflections (`_rt_Reflection`, default `true`).
+    pub reflections_enabled: bool,
+    /// Enable on-demand half-res 3D screen-space ambient occlusion (`SCENESSAO`, default `true`).
+    pub ssao_enabled: bool,
     /// Master volume percentage (`0..=100`, default `100`).
     pub master_volume: u8,
     /// Global audio mute toggle (default `false`).
@@ -61,6 +75,10 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
     pub check_for_updates: bool,
+    /// Whether the user has completed or skipped the first-run setup wizard.
+    pub onboarding_completed: bool,
+    /// Whether the user has dismissed the Steam Workshop first-visit info guide.
+    pub workshop_notice_dismissed: bool,
     /// Automatic playlist wallpaper rotation interval in minutes (`0` = disabled).
     pub playlist_interval_minutes: u32,
     /// Rotate only through Favorite wallpapers when playlist auto-cycle is enabled.
@@ -95,7 +113,14 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             version: SETTINGS_SCHEMA_VERSION,
+            quality_preset: "high".to_string(),
             target_fps: 30,
+            render_scale_percent: 100,
+            particle_density_percent: 100,
+            bloom_enabled: true,
+            shadow_quality: "high".to_string(),
+            reflections_enabled: true,
+            ssao_enabled: true,
             master_volume: 100,
             muted: false,
             pause_on_fullscreen: true,
@@ -105,6 +130,8 @@ impl Default for AppSettings {
             close_to_tray: true,
             start_with_windows: false,
             check_for_updates: true,
+            onboarding_completed: false,
+            workshop_notice_dismissed: false,
             playlist_interval_minutes: 0,
             playlist_favorites_only: false,
             playlist_shuffle: true,
@@ -325,8 +352,21 @@ impl AppSettings {
         self.imported_wallpapers.len() != before
     }
 
-    fn sanitize(&mut self) {
+    /// Clamps numeric fields and normalizes quality/shadow strings into valid ranges.
+    pub fn sanitize(&mut self) {
         self.target_fps = self.target_fps.clamp(1, 240);
+        self.render_scale_percent = self.render_scale_percent.clamp(50, 100);
+        self.particle_density_percent = self.particle_density_percent.clamp(25, 100);
+        let qp = self.quality_preset.to_ascii_lowercase();
+        self.quality_preset = match qp.as_str() {
+            "low" | "medium" | "high" | "ultra" | "custom" => qp,
+            _ => "high".to_string(),
+        };
+        let sq = self.shadow_quality.to_ascii_lowercase();
+        self.shadow_quality = match sq.as_str() {
+            "off" | "medium" | "high" => sq,
+            _ => "high".to_string(),
+        };
         self.master_volume = self.master_volume.min(100);
         for ov in self.wallpaper_audio.values_mut() {
             if let Some(v) = ov.volume.as_mut() {

@@ -34,6 +34,83 @@
     "Vehicle",
   ];
 
+  const QUALITY_PRESETS = {
+    low: {
+      targetFps: 15,
+      renderScalePercent: 75,
+      particleDensityPercent: 50,
+      bloomEnabled: false,
+      shadowQuality: "off",
+      reflectionsEnabled: false,
+      ssaoEnabled: false,
+    },
+    medium: {
+      targetFps: 24,
+      renderScalePercent: 75,
+      particleDensityPercent: 75,
+      bloomEnabled: true,
+      shadowQuality: "medium",
+      reflectionsEnabled: false,
+      ssaoEnabled: false,
+    },
+    high: {
+      targetFps: 30,
+      renderScalePercent: 100,
+      particleDensityPercent: 100,
+      bloomEnabled: true,
+      shadowQuality: "high",
+      reflectionsEnabled: true,
+      ssaoEnabled: true,
+    },
+    ultra: {
+      targetFps: 60,
+      renderScalePercent: 100,
+      particleDensityPercent: 100,
+      bloomEnabled: true,
+      shadowQuality: "high",
+      reflectionsEnabled: true,
+      ssaoEnabled: true,
+    },
+  };
+
+  const EXTERNAL_SOURCE_META = {
+    wallhaven: {
+      label: "Wallhaven (4K)",
+      placeholder: "Search Wallhaven 4K wallpapers (e.g. cyberpunk, mountain, minimal)…",
+      loadingText: "Loading Wallhaven 4K catalog…",
+      emptyTitle: "No Wallhaven wallpapers found",
+      emptySub: "Try another keyword or clear the resolution filter.",
+    },
+    nasa: {
+      label: "NASA Live",
+      placeholder: "Search NASA HD space & Earth videos (e.g. aurora, earth, nebula)…",
+      loadingText: "Loading NASA Public Domain video loops…",
+      emptyTitle: "No NASA videos found",
+      emptySub: "Try searching for earth, aurora, mars, nebula, or iss.",
+    },
+    wikimedia: {
+      label: "Wikimedia Loops",
+      placeholder: "Search CC0 / Public Domain timelapses (e.g. clouds, ocean, forest)…",
+      loadingText: "Loading Wikimedia Commons open-license videos…",
+      emptyTitle: "No Wikimedia open-license videos found",
+      emptySub: "Try searching for timelapse, nature, clouds, night sky, or ocean.",
+    },
+  };
+
+  function makeExternalSourceState() {
+    return {
+      loaded: false,
+      loading: false,
+      page: 1,
+      totalPages: 1,
+      totalCount: 0,
+      items: [],
+      selectedId: null,
+      error: null,
+      search: "",
+    };
+  }
+
   const state = {
     view: "installed",
     library: [],
@@ -65,10 +142,40 @@
     catalog: [],
     catalogSelectedId: null,
     discoverSource: "workshop",
+    workshopGuideForceShow: false,
     updateInfo: null,
     updateModalOpen: false,
     updateAutoPromptedVersion: null,
     updateProgress: null,
+
+    // Active quality draft in Settings (so segmented buttons stay crisp before Save)
+    qualityDraft: {
+      preset: "high",
+      renderScalePercent: 100,
+      particleDensityPercent: 100,
+    },
+
+    // First-run onboarding wizard state
+    onboarding: {
+      open: false,
+      step: 1,
+      autoPrompted: false,
+      preset: "high",
+      fps: 30,
+      pauseFs: true,
+      pauseMax: true,
+      pauseBat: true,
+      closeTray: true,
+      startWindows: false,
+    },
+
+    // Keyless external free Discover sources
+    external: {
+      wallhaven: makeExternalSourceState(),
+      nasa: makeExternalSourceState(),
+      wikimedia: makeExternalSourceState(),
+    },
+    downloadingExternalIds: new Set(),
 
     // Installed / Favorites Filter Results drawer state
     libFilters: {
@@ -211,11 +318,21 @@
 
     if (state.settings) {
       state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
+      if (!state.settings.onboardingCompleted && !state.onboarding.autoPrompted) {
+        state.onboarding.autoPrompted = true;
+        openOnboardingFromSettings(state.settings);
+      }
     }
 
+    const ids = new Set(state.library.map((w) => w.id));
     if (state.workshop.items.length > 0) {
-      const ids = new Set(state.library.map((w) => w.id));
       state.workshop.items.forEach((it) => { it.installed = ids.has(it.id); });
+    }
+    for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
+      const ext = state.external[srcKey];
+      if (ext && ext.items.length > 0) {
+        ext.items.forEach((it) => { it.installed = ids.has(it.id); });
+      }
     }
 
     const exists = state.library.some((w) => w.key === state.selectedKey);
@@ -254,8 +371,46 @@
     if (!state.workshop.items.some((i) => i.id === state.workshop.selectedId)) {
       state.workshop.selectedId = state.workshop.items[0] ? state.workshop.items[0].id : null;
     }
-    renderWorkshop();
+    if (state.discoverSource === "workshop") {
+      renderWorkshop();
+    }
   };
+
+  window.__frameReceiveExternal = function (res) {
+    const src = res && res.source;
+    const ext = src && state.external[src];
+    if (!ext) return;
+    ext.loading = false;
+    ext.loaded = true;
+    ext.page = res.page || 1;
+    ext.totalPages = res.totalPages || 1;
+    ext.totalCount = res.totalCount || 0;
+    ext.items = res.items || [];
+    ext.error = res.error || null;
+    if (!ext.items.some((i) => i.id === ext.selectedId)) {
+      ext.selectedId = ext.items[0] ? ext.items[0].id : null;
+    }
+    if (state.discoverSource === src) {
+      renderExternalSource(src);
+    }
+  };
+
+  window.__frameExternalDownloadDone = function (id, ok) {
+    if (id) state.downloadingExternalIds.delete(id);
+    if (ok && id) {
+      for (const srcKey of ["wallhaven", "nasa", "wikimedia"]) {
+        const it = state.external[srcKey].items.find((x) => x.id === id);
+        if (it) it.installed = true;
+      }
+    }
+    if (isExternalDiscoverSource(state.discoverSource)) {
+      renderExternalSource(state.discoverSource);
+    }
+  };
+
+  function isExternalDiscoverSource(src) {
+    return src === "wallhaven" || src === "nasa" || src === "wikimedia";
+  }
 
   window.__frameUpdateProgress = function (prog) {
     state.updateProgress = prog || null;
@@ -457,6 +612,7 @@
 
   function renderAll() {
     renderUpdateBanner();
+    renderOnboarding();
     renderNavCounts();
     renderTopLiveStatus();
     renderGrid();
@@ -591,19 +747,94 @@
     }
   }
 
-  function setDiscoverSource(src) {
-    state.discoverSource = src === "workshop" ? "workshop" : "free";
-    document.querySelectorAll("#discover-source-pivot .win-seg").forEach((b) => {
-      b.classList.toggle("is-active", b.dataset.discoverSrc === state.discoverSource);
+  function fetchExternalSource(src, pageNum) {
+    const ext = state.external[src];
+    if (!ext) return;
+    ext.loading = true;
+    ext.error = null;
+    ext.search = document.getElementById("ws-search-input").value.trim();
+    if (state.discoverSource === src) {
+      renderExternalSource(src);
+    }
+    post({
+      cmd: "fetchExternalSource",
+      query: {
+        source: src,
+        search: ext.search,
+        sort: src === "wallhaven" ? (document.getElementById("ext-sort").value || "toplist") : "",
+        resolution: src === "wallhaven" ? (document.getElementById("ext-res").value || "") : "",
+        hideAnime: src === "wallhaven" ? Boolean(document.getElementById("ext-hide-anime").checked) : false,
+        page: Math.max(1, pageNum || 1),
+      },
     });
+  }
+
+  function renderWorkshopGuideBanner() {
+    const banner = document.getElementById("ws-guide-banner");
+    const text = document.getElementById("ws-guide-text");
     const isWs = state.discoverSource === "workshop";
-    document.getElementById("ws-search-wrap").hidden = !isWs;
-    document.getElementById("ws-btn-search").hidden = !isWs;
+    const dismissed = Boolean(state.settings && state.settings.workshopNoticeDismissed);
+    const shouldShow = isWs && (state.workshopGuideForceShow || !dismissed);
+    banner.hidden = !shouldShow;
+    if (!shouldShow) return;
+
+    if (state.weInstalled) {
+      text.innerHTML =
+        "<strong>Wallpaper Engine detected on Steam.</strong> Click <strong>Subscribe in Steam</strong> on any item below and Steam will download it — frame-rust watches your Workshop folder and adds it to <strong>Installed</strong> automatically. You can also browse our 100% free built-in sources without Steam:";
+    } else {
+      text.innerHTML =
+        "<strong>Steam Workshop downloads require owning original Wallpaper Engine on Steam</strong> (not detected on this PC). You can still browse here, or switch to our 100% free built-in sources below for instant 1-click downloads with no Steam account or API key:";
+    }
+  }
+
+  function setDiscoverSource(src) {
+    const valid = ["workshop", "wallhaven", "nasa", "wikimedia", "free"];
+    const next = valid.includes(src) ? src : "workshop";
+    const prev = state.discoverSource;
+    const searchInp = document.getElementById("ws-search-input");
+    const searchClear = document.getElementById("ws-search-clear");
+
+    if (isExternalDiscoverSource(prev)) {
+      state.external[prev].search = searchInp.value;
+    }
+
+    state.discoverSource = next;
+    document.querySelectorAll("#discover-source-pivot .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.discoverSrc === next);
+    });
+
+    const isWs = next === "workshop";
+    const isFree = next === "free";
+    const isExt = isExternalDiscoverSource(next);
+    const isWh = next === "wallhaven";
+
+    document.getElementById("ws-search-wrap").hidden = isFree;
+    document.getElementById("ws-btn-search").hidden = isFree;
     document.getElementById("btn-ws-filters").hidden = !isWs;
+    document.getElementById("btn-ws-guide-help").hidden = !isWs;
     document.getElementById("ws-sort").hidden = !isWs;
-    document.getElementById("ws-pager").hidden = !isWs;
-    document.getElementById("discover-free-note").hidden = isWs;
-    document.getElementById("ws-we-notice").hidden = !(isWs && !state.weInstalled);
+    document.getElementById("ext-sort").hidden = !isWh;
+    document.getElementById("ext-res").hidden = !isWh;
+    document.getElementById("ext-hide-anime-wrap").hidden = !isWh;
+    document.getElementById("ws-pager").hidden = isFree;
+    document.getElementById("discover-free-note").hidden = !isFree;
+
+    if (isExt) {
+      searchInp.placeholder = EXTERNAL_SOURCE_META[next].placeholder;
+      if (prev !== next) {
+        searchInp.value = state.external[next].search || "";
+        searchClear.hidden = searchInp.value.length === 0;
+      }
+    } else if (isWs) {
+      searchInp.placeholder = "Search Steam Workshop…";
+      if (prev !== next && isExternalDiscoverSource(prev)) {
+        searchInp.value = "";
+        searchClear.hidden = true;
+      }
+    }
+
+    renderWorkshopGuideBanner();
+
     const drawer = document.getElementById("ws-filter-drawer");
     if (!isWs) {
       drawer.hidden = true;
@@ -614,15 +845,216 @@
         fetchWorkshop(1);
       }
     }
+
+    if (isExt && !state.external[next].loaded && !state.external[next].loading) {
+      fetchExternalSource(next, 1);
+    }
+
     renderDiscover();
   }
 
   function renderDiscover() {
+    renderWorkshopGuideBanner();
     if (state.discoverSource === "free") {
       renderFreeCatalog();
+    } else if (isExternalDiscoverSource(state.discoverSource)) {
+      renderExternalSource(state.discoverSource);
     } else {
       renderWorkshop();
     }
+  }
+
+  function renderExternalSource(src) {
+    const ext = state.external[src];
+    const meta = EXTERNAL_SOURCE_META[src];
+    if (!ext || !meta) return;
+
+    const loading = document.getElementById("ws-loading");
+    const grid = document.getElementById("ws-grid");
+    const empty = document.getElementById("ws-empty");
+    const emptyTitle = document.getElementById("ws-empty-title");
+    const emptySub = document.getElementById("ws-empty-sub");
+
+    loading.textContent = meta.loadingText;
+    loading.hidden = !ext.loading;
+    document.getElementById("ws-prev").disabled = ext.loading || ext.page <= 1;
+    document.getElementById("ws-next").disabled = ext.loading || ext.page >= ext.totalPages;
+    document.getElementById("ws-page-label").textContent =
+      ext.totalCount > 0
+        ? `Page ${ext.page} / ${Math.min(ext.totalPages, 999)} (${formatCount(ext.totalCount)})`
+        : `Page ${ext.page}`;
+
+    grid.innerHTML = "";
+    if (ext.loading) {
+      empty.hidden = true;
+      renderExternalInspector(src);
+      return;
+    }
+
+    if (ext.error) {
+      empty.hidden = false;
+      emptyTitle.textContent = `Could not load ${meta.label}`;
+      emptySub.textContent = ext.error;
+      renderExternalInspector(src);
+      return;
+    }
+
+    empty.hidden = ext.items.length > 0;
+    if (ext.items.length === 0) {
+      emptyTitle.textContent = meta.emptyTitle;
+      emptySub.textContent = meta.emptySub;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of ext.items) {
+      const card = document.createElement("div");
+      card.className = "wp-card";
+      if (item.id === ext.selectedId) card.classList.add("is-selected");
+      card.tabIndex = 0;
+
+      if (item.previewUrl) {
+        const img = document.createElement("img");
+        img.className = "wp-card-img";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.src = item.previewUrl;
+        img.alt = item.title;
+        card.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "wp-card-placeholder";
+        ph.textContent = item.wallpaperType || "Media";
+        card.appendChild(ph);
+      }
+
+      const footer = document.createElement("div");
+      footer.className = "wp-card-footer";
+      if (item.installed) {
+        const dot = document.createElement("span");
+        dot.className = "card-live-dot";
+        dot.title = "Downloaded in Installed";
+        footer.appendChild(dot);
+      }
+      const t = document.createElement("div");
+      t.className = "wp-card-title";
+      t.textContent = item.title;
+      footer.appendChild(t);
+      card.appendChild(footer);
+
+      card.addEventListener("click", () => {
+        if (ext.selectedId !== item.id) {
+          ext.selectedId = item.id;
+          for (const el of grid.children) {
+            el.classList.toggle("is-selected", el === card);
+          }
+          renderExternalInspector(src);
+        }
+      });
+
+      card.addEventListener("dblclick", () => {
+        ext.selectedId = item.id;
+        triggerExternalPrimaryAction(item);
+      });
+
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+    renderExternalInspector(src);
+  }
+
+  function renderExternalInspector(src) {
+    const ext = state.external[src];
+    const meta = EXTERNAL_SOURCE_META[src];
+    const empty = document.getElementById("ws-insp-empty");
+    const body = document.getElementById("ws-insp-body");
+    const item = ext && ext.items.find((i) => i.id === ext.selectedId);
+
+    if (!item) {
+      empty.hidden = false;
+      body.hidden = true;
+      empty.querySelector(".inspector-empty-title").textContent = meta ? meta.label : "Discover";
+      empty.querySelector("p").textContent = "Select any wallpaper to inspect details and download with 1 click.";
+      return;
+    }
+
+    empty.hidden = true;
+    body.hidden = false;
+
+    const img = document.getElementById("ws-insp-preview");
+    if (img.src !== item.previewUrl) img.src = item.previewUrl;
+    img.alt = item.title;
+    document.getElementById("ws-insp-title").textContent = item.title;
+    document.getElementById("ws-insp-type").textContent = item.wallpaperType || "Video";
+
+    const resEl = document.getElementById("ws-insp-res");
+    if (item.resolution) {
+      resEl.hidden = false;
+      resEl.textContent = item.resolution;
+    } else {
+      resEl.hidden = true;
+    }
+
+    document.getElementById("ws-insp-size").textContent =
+      item.fileSizeBytes > 0 ? formatBytes(item.fileSizeBytes) : (item.license || "Free");
+    document.getElementById("ws-insp-subs").textContent =
+      item.installed ? "Downloaded" : (item.license || "Free");
+    document.getElementById("ws-insp-desc").textContent = item.description || "";
+    document.getElementById("ws-insp-id").textContent =
+      `${item.author || meta.label} · ${item.license || "Open"} · ID: ${item.id}`;
+
+    const tagsEl = document.getElementById("ws-insp-tags");
+    tagsEl.innerHTML = "";
+    for (const tag of item.tags || []) {
+      const chip = document.createElement("span");
+      chip.className = "meta-chip";
+      chip.textContent = tag;
+      tagsEl.appendChild(chip);
+    }
+
+    const subBtn = document.getElementById("ws-btn-subscribe");
+    const browserBtn = document.getElementById("ws-btn-browser");
+    const dlBtn = document.getElementById("ws-btn-steam-downloads");
+    const hint = document.getElementById("ws-insp-hint");
+    const isDownloading = state.downloadingExternalIds.has(item.id);
+
+    browserBtn.hidden = !item.sourceUrl;
+    browserBtn.textContent = "Source";
+    if (dlBtn) dlBtn.hidden = true;
+
+    subBtn.disabled = isDownloading;
+    if (isDownloading) {
+      subBtn.textContent = "Downloading…";
+      hint.textContent = "Downloading media into your local library — it will apply automatically once ready.";
+    } else if (item.installed) {
+      subBtn.textContent = "Apply Installed Wallpaper";
+      hint.textContent = "Saved locally in your Installed library — works offline with zero re-downloading.";
+    } else {
+      subBtn.textContent = "Download & Apply";
+      hint.textContent = `Free 1-click download from ${meta.label} (${item.license || "Open License"}) — no Steam or API key needed.`;
+    }
+  }
+
+  function triggerExternalPrimaryAction(item) {
+    if (!item || state.downloadingExternalIds.has(item.id)) return;
+    if (item.installed) {
+      const local = state.library.find((w) => w.id === item.id);
+      if (local) {
+        state.selectedKey = local.key;
+        post({
+          cmd: "applyWallpaper",
+          path: local.path,
+          title: local.title,
+          monitor_key: "default",
+          save_default: true,
+        });
+        return;
+      }
+    }
+    state.downloadingExternalIds.add(item.id);
+    if (isExternalDiscoverSource(state.discoverSource)) {
+      renderExternalInspector(state.discoverSource);
+    }
+    post({ cmd: "downloadExternalWallpaper", item, apply: true });
   }
 
   function renderFreeCatalog() {
@@ -682,6 +1114,8 @@
     if (!item) {
       empty.hidden = false;
       body.hidden = true;
+      empty.querySelector(".inspector-empty-title").textContent = "Steam Workshop";
+      empty.querySelector("p").textContent = "Select any wallpaper to inspect details and subscribe via your Steam client.";
       return;
     }
     empty.hidden = true;
@@ -713,6 +1147,7 @@
     const browserBtn = document.getElementById("ws-btn-browser");
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
+    subBtn.disabled = false;
     browserBtn.hidden = true;
     if (dlBtn) dlBtn.hidden = true;
     if (item.installed) {
@@ -1062,6 +1497,7 @@
     const emptySub = document.getElementById("ws-empty-sub");
     const ws = state.workshop;
 
+    loading.textContent = "Loading Steam Workshop catalog…";
     loading.hidden = !ws.loading;
     document.getElementById("ws-prev").disabled = ws.loading || ws.page <= 1;
     document.getElementById("ws-next").disabled = ws.loading || ws.page >= ws.totalPages;
@@ -1156,6 +1592,8 @@
     if (!item) {
       empty.hidden = false;
       body.hidden = true;
+      empty.querySelector(".inspector-empty-title").textContent = "Steam Workshop";
+      empty.querySelector("p").textContent = "Select any wallpaper to inspect details and subscribe via your Steam client.";
       return;
     }
 
@@ -1192,7 +1630,9 @@
     const browserBtn = document.getElementById("ws-btn-browser");
     const dlBtn = document.getElementById("ws-btn-steam-downloads");
     const hint = document.getElementById("ws-insp-hint");
+    subBtn.disabled = false;
     browserBtn.hidden = false;
+    browserBtn.textContent = "Browser";
     if (dlBtn) dlBtn.hidden = !state.weInstalled;
     if (item.installed) {
       subBtn.textContent = "Apply Installed Wallpaper";
@@ -1544,8 +1984,17 @@
   function renderSettings() {
     if (!state.settings) return;
     document.getElementById("settings-config-path").textContent = state.configPath;
+    state.qualityDraft.preset = state.settings.qualityPreset || "high";
+    state.qualityDraft.renderScalePercent = Number(state.settings.renderScalePercent || 100);
+    state.qualityDraft.particleDensityPercent = Number(state.settings.particleDensityPercent || 100);
+
     document.getElementById("set-fps").value = String(state.settings.targetFps);
     syncFpsPresetButtons(state.settings.targetFps);
+    syncQualityPresetButtons();
+    document.getElementById("set-bloom").checked = state.settings.bloomEnabled !== false;
+    document.getElementById("set-shadow-quality").value = state.settings.shadowQuality || "high";
+    document.getElementById("set-reflections").checked = state.settings.reflectionsEnabled !== false;
+    document.getElementById("set-ssao").checked = state.settings.ssaoEnabled !== false;
     document.getElementById("set-gpu").value = state.settings.highPerfGpu ? "high" : "low";
     document.getElementById("set-pause-fs").checked = Boolean(state.settings.pauseOnFullscreen);
     document.getElementById("set-pause-max").checked = Boolean(state.settings.pauseOnMaximized);
@@ -1581,6 +2030,145 @@
     document.querySelectorAll("#fps-presets .win-seg").forEach((b) => {
       b.classList.toggle("is-active", Number(b.dataset.fps) === Number(fps));
     });
+  }
+
+  function syncQualityPresetButtons() {
+    document.querySelectorAll("#quality-presets .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.preset === state.qualityDraft.preset);
+    });
+    document.querySelectorAll("#set-render-scale .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", Number(b.dataset.scale) === Number(state.qualityDraft.renderScalePercent));
+    });
+    document.querySelectorAll("#set-particle-density .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", Number(b.dataset.density) === Number(state.qualityDraft.particleDensityPercent));
+    });
+  }
+
+  function applyQualityPresetToSettingsForm(presetName) {
+    const p = QUALITY_PRESETS[presetName];
+    if (!p) return;
+    state.qualityDraft.preset = presetName;
+    state.qualityDraft.renderScalePercent = p.renderScalePercent;
+    state.qualityDraft.particleDensityPercent = p.particleDensityPercent;
+    document.getElementById("set-fps").value = String(p.targetFps);
+    syncFpsPresetButtons(p.targetFps);
+    document.getElementById("set-bloom").checked = p.bloomEnabled;
+    document.getElementById("set-shadow-quality").value = p.shadowQuality;
+    document.getElementById("set-reflections").checked = p.reflectionsEnabled;
+    document.getElementById("set-ssao").checked = p.ssaoEnabled;
+    syncQualityPresetButtons();
+  }
+
+  function detectMatchingQualityPreset() {
+    const fps = Number(document.getElementById("set-fps").value) || 30;
+    const scale = Number(state.qualityDraft.renderScalePercent);
+    const pd = Number(state.qualityDraft.particleDensityPercent);
+    const bloom = document.getElementById("set-bloom").checked;
+    const shadow = document.getElementById("set-shadow-quality").value;
+    const refl = document.getElementById("set-reflections").checked;
+    const ssao = document.getElementById("set-ssao").checked;
+    for (const [name, p] of Object.entries(QUALITY_PRESETS)) {
+      if (
+        p.targetFps === fps
+        && p.renderScalePercent === scale
+        && p.particleDensityPercent === pd
+        && p.bloomEnabled === bloom
+        && p.shadowQuality === shadow
+        && p.reflectionsEnabled === refl
+        && p.ssaoEnabled === ssao
+      ) {
+        return name;
+      }
+    }
+    return "custom";
+  }
+
+  function openOnboardingFromSettings(s) {
+    const ob = state.onboarding;
+    ob.open = true;
+    ob.step = 1;
+    ob.preset = (s && QUALITY_PRESETS[s.qualityPreset]) ? s.qualityPreset : "high";
+    ob.fps = (s && s.targetFps) ? Number(s.targetFps) : QUALITY_PRESETS[ob.preset].targetFps;
+    ob.pauseFs = s ? Boolean(s.pauseOnFullscreen) : true;
+    ob.pauseMax = s ? Boolean(s.pauseOnMaximized) : true;
+    ob.pauseBat = s ? Boolean(s.pauseOnBatterySaver) : true;
+    ob.closeTray = s ? Boolean(s.closeToTray) : true;
+    ob.startWindows = s ? Boolean(s.startWithWindows) : false;
+    renderOnboarding();
+  }
+
+  function renderOnboarding() {
+    const modal = document.getElementById("onboarding-modal");
+    if (!modal) return;
+    const ob = state.onboarding;
+    modal.hidden = !ob.open;
+    if (!ob.open) return;
+
+    for (const stepNum of [1, 2, 3]) {
+      const pane = document.getElementById(`ob-step-${stepNum}`);
+      if (pane) pane.hidden = ob.step !== stepNum;
+      const dot = document.querySelector(`[data-ob-dot="${stepNum}"]`);
+      if (dot) {
+        dot.classList.toggle("is-active", ob.step === stepNum);
+        dot.classList.toggle("is-done", ob.step > stepNum);
+      }
+    }
+
+    document.querySelectorAll("#ob-preset-grid .ob-preset-card").forEach((c) => {
+      c.classList.toggle("is-selected", c.dataset.obPreset === ob.preset);
+    });
+    document.querySelectorAll("#ob-fps-pivot .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", Number(b.dataset.obFps) === Number(ob.fps));
+    });
+
+    document.getElementById("ob-pause-fs").checked = ob.pauseFs;
+    document.getElementById("ob-pause-max").checked = ob.pauseMax;
+    document.getElementById("ob-pause-bat").checked = ob.pauseBat;
+    document.getElementById("ob-close-tray").checked = ob.closeTray;
+    document.getElementById("ob-start-windows").checked = ob.startWindows;
+
+    const p = QUALITY_PRESETS[ob.preset] || QUALITY_PRESETS.high;
+    const presetLabel = ob.preset.charAt(0).toUpperCase() + ob.preset.slice(1);
+    document.getElementById("ob-lib-count").textContent = `${state.library.length} wallpaper${state.library.length === 1 ? "" : "s"}`;
+    document.getElementById("ob-we-status").textContent = state.weInstalled
+      ? "Detected on Steam"
+      : "Not detected (Free sources ready)";
+    document.getElementById("ob-profile-summary").textContent =
+      `${presetLabel} · ${ob.fps} FPS · ${p.renderScalePercent}% scale`;
+
+    document.getElementById("ob-btn-back").hidden = ob.step <= 1;
+    document.getElementById("ob-btn-discover").hidden = ob.step !== 3;
+    document.getElementById("ob-btn-next").textContent = ob.step === 3 ? "Start Using frame-rust" : "Next";
+  }
+
+  function finishOnboarding(openDiscoverAfter) {
+    const ob = state.onboarding;
+    const p = QUALITY_PRESETS[ob.preset] || QUALITY_PRESETS.high;
+    const effectivePreset = Number(ob.fps) === p.targetFps ? ob.preset : "custom";
+    ob.open = false;
+    renderOnboarding();
+
+    post({
+      cmd: "completeOnboarding",
+      quality_preset: effectivePreset,
+      target_fps: ob.fps,
+      render_scale_percent: p.renderScalePercent,
+      particle_density_percent: p.particleDensityPercent,
+      bloom_enabled: p.bloomEnabled,
+      shadow_quality: p.shadowQuality,
+      reflections_enabled: p.reflectionsEnabled,
+      ssao_enabled: p.ssaoEnabled,
+      pause_on_fullscreen: ob.pauseFs,
+      pause_on_maximized: ob.pauseMax,
+      pause_on_battery_saver: ob.pauseBat,
+      close_to_tray: ob.closeTray,
+      start_with_windows: ob.startWindows,
+    });
+
+    if (openDiscoverAfter) {
+      switchView("discover");
+      setDiscoverSource("wallhaven");
+    }
   }
 
   function renderExtraDirs() {
@@ -1834,22 +2422,44 @@
 
     const wsSearchInp = document.getElementById("ws-search-input");
     const wsSearchClear = document.getElementById("ws-search-clear");
+    function runDiscoverSearch(pageNum) {
+      if (isExternalDiscoverSource(state.discoverSource)) {
+        fetchExternalSource(state.discoverSource, pageNum || 1);
+      } else if (state.discoverSource === "workshop") {
+        fetchWorkshop(pageNum || 1);
+      }
+    }
+
     wsSearchInp.addEventListener("input", () => {
       wsSearchClear.hidden = wsSearchInp.value.length === 0;
     });
     wsSearchClear.addEventListener("click", () => {
       wsSearchInp.value = "";
       wsSearchClear.hidden = true;
-      fetchWorkshop(1);
+      runDiscoverSearch(1);
     });
-    document.getElementById("ws-btn-search").addEventListener("click", () => fetchWorkshop(1));
-    wsSearchInp.addEventListener("keydown", (e) => { if (e.key === "Enter") fetchWorkshop(1); });
+    document.getElementById("ws-btn-search").addEventListener("click", () => runDiscoverSearch(1));
+    wsSearchInp.addEventListener("keydown", (e) => { if (e.key === "Enter") runDiscoverSearch(1); });
     document.getElementById("ws-sort").addEventListener("change", () => fetchWorkshop(1));
+    document.getElementById("ext-sort").addEventListener("change", () => fetchExternalSource("wallhaven", 1));
+    document.getElementById("ext-res").addEventListener("change", () => fetchExternalSource("wallhaven", 1));
+    document.getElementById("ext-hide-anime").addEventListener("change", () => fetchExternalSource("wallhaven", 1));
+
     document.getElementById("ws-prev").addEventListener("click", () => {
-      if (state.workshop.page > 1) fetchWorkshop(state.workshop.page - 1);
+      if (isExternalDiscoverSource(state.discoverSource)) {
+        const ext = state.external[state.discoverSource];
+        if (ext && ext.page > 1) fetchExternalSource(state.discoverSource, ext.page - 1);
+      } else if (state.workshop.page > 1) {
+        fetchWorkshop(state.workshop.page - 1);
+      }
     });
     document.getElementById("ws-next").addEventListener("click", () => {
-      if (state.workshop.page < state.workshop.totalPages) fetchWorkshop(state.workshop.page + 1);
+      if (isExternalDiscoverSource(state.discoverSource)) {
+        const ext = state.external[state.discoverSource];
+        if (ext && ext.page < ext.totalPages) fetchExternalSource(state.discoverSource, ext.page + 1);
+      } else if (state.workshop.page < state.workshop.totalPages) {
+        fetchWorkshop(state.workshop.page + 1);
+      }
     });
     document.getElementById("ws-btn-subscribe").addEventListener("click", () => {
       if (state.discoverSource === "free") {
@@ -1857,11 +2467,23 @@
         if (item) post({ cmd: "installCatalogItem", id: item.id, apply: true });
         return;
       }
+      if (isExternalDiscoverSource(state.discoverSource)) {
+        const ext = state.external[state.discoverSource];
+        const item = ext && ext.items.find((i) => i.id === ext.selectedId);
+        triggerExternalPrimaryAction(item);
+        return;
+      }
       const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
       triggerWorkshopPrimaryAction(item);
     });
 
     document.getElementById("ws-btn-browser").addEventListener("click", () => {
+      if (isExternalDiscoverSource(state.discoverSource)) {
+        const ext = state.external[state.discoverSource];
+        const item = ext && ext.items.find((i) => i.id === ext.selectedId);
+        if (item && item.sourceUrl) post({ cmd: "openExternalUrl", url: item.sourceUrl });
+        return;
+      }
       const item = state.workshop.items.find((i) => i.id === state.workshop.selectedId);
       if (item) post({ cmd: "openSteamWorkshopBrowser", id: item.id });
     });
@@ -1875,8 +2497,21 @@
     document.querySelectorAll("#discover-source-pivot .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => setDiscoverSource(btn.dataset.discoverSrc));
     });
-    document.getElementById("btn-switch-free-catalog").addEventListener("click", () => {
-      setDiscoverSource("free");
+    document.getElementById("btn-ws-guide-help").addEventListener("click", () => {
+      state.workshopGuideForceShow = !state.workshopGuideForceShow;
+      if (state.settings && !state.settings.workshopNoticeDismissed) {
+        state.workshopGuideForceShow = true;
+      }
+      renderWorkshopGuideBanner();
+    });
+    document.getElementById("btn-ws-guide-dismiss").addEventListener("click", () => {
+      state.workshopGuideForceShow = false;
+      if (state.settings) state.settings.workshopNoticeDismissed = true;
+      renderWorkshopGuideBanner();
+      post({ cmd: "dismissWorkshopNotice" });
+    });
+    document.querySelectorAll("[data-jump-src]").forEach((btn) => {
+      btn.addEventListener("click", () => setDiscoverSource(btn.dataset.jumpSrc));
     });
 
     document.getElementById("btn-header-update").addEventListener("click", () => {
@@ -2030,21 +2665,99 @@
       post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
     });
 
+    // Settings quality presets + granular controls
+    document.querySelectorAll("#quality-presets .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        applyQualityPresetToSettingsForm(btn.dataset.preset);
+      });
+    });
+
+    document.querySelectorAll("#set-render-scale .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.qualityDraft.renderScalePercent = Number(btn.dataset.scale) || 100;
+        state.qualityDraft.preset = detectMatchingQualityPreset();
+        syncQualityPresetButtons();
+      });
+    });
+
+    document.querySelectorAll("#set-particle-density .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.qualityDraft.particleDensityPercent = Number(btn.dataset.density) || 100;
+        state.qualityDraft.preset = detectMatchingQualityPreset();
+        syncQualityPresetButtons();
+      });
+    });
+
+    for (const id of ["set-bloom", "set-shadow-quality", "set-reflections", "set-ssao"]) {
+      document.getElementById(id).addEventListener("change", () => {
+        state.qualityDraft.preset = detectMatchingQualityPreset();
+        syncQualityPresetButtons();
+      });
+    }
+
     document.querySelectorAll("#fps-presets .win-seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         const fps = Number(btn.dataset.fps);
         document.getElementById("set-fps").value = String(fps);
         syncFpsPresetButtons(fps);
+        state.qualityDraft.preset = detectMatchingQualityPreset();
+        syncQualityPresetButtons();
       });
     });
     document.getElementById("set-fps").addEventListener("input", (e) => {
       syncFpsPresetButtons(Number(e.target.value));
+      state.qualityDraft.preset = detectMatchingQualityPreset();
+      syncQualityPresetButtons();
     });
     const volInp = document.getElementById("set-volume");
     volInp.addEventListener("input", () => {
       document.getElementById("set-volume-val").textContent = `${volInp.value}%`;
       updateSliderFill(volInp);
     });
+
+    document.getElementById("btn-run-wizard").addEventListener("click", () => {
+      openOnboardingFromSettings(state.settings);
+    });
+
+    // First-run onboarding wizard wiring
+    document.querySelectorAll("#ob-preset-grid .ob-preset-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const preset = card.dataset.obPreset;
+        if (!QUALITY_PRESETS[preset]) return;
+        state.onboarding.preset = preset;
+        state.onboarding.fps = QUALITY_PRESETS[preset].targetFps;
+        renderOnboarding();
+      });
+    });
+    document.querySelectorAll("#ob-fps-pivot .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.onboarding.fps = Number(btn.dataset.obFps) || 30;
+        renderOnboarding();
+      });
+    });
+    document.getElementById("ob-pause-fs").addEventListener("change", (e) => { state.onboarding.pauseFs = e.target.checked; });
+    document.getElementById("ob-pause-max").addEventListener("change", (e) => { state.onboarding.pauseMax = e.target.checked; });
+    document.getElementById("ob-pause-bat").addEventListener("change", (e) => { state.onboarding.pauseBat = e.target.checked; });
+    document.getElementById("ob-close-tray").addEventListener("change", (e) => { state.onboarding.closeTray = e.target.checked; });
+    document.getElementById("ob-start-windows").addEventListener("change", (e) => { state.onboarding.startWindows = e.target.checked; });
+
+    document.getElementById("ob-btn-back").addEventListener("click", () => {
+      if (state.onboarding.step > 1) {
+        state.onboarding.step -= 1;
+        renderOnboarding();
+      }
+    });
+    document.getElementById("ob-btn-next").addEventListener("click", () => {
+      if (state.onboarding.step < 3) {
+        state.onboarding.step += 1;
+        renderOnboarding();
+      } else {
+        finishOnboarding(false);
+      }
+    });
+    document.getElementById("ob-btn-discover").addEventListener("click", () => finishOnboarding(true));
+    document.getElementById("ob-btn-skip").addEventListener("click", () => finishOnboarding(false));
 
     document.getElementById("btn-browse-assets").addEventListener("click", () => post({ cmd: "browseFolder", target: "weAssets" }));
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
@@ -2056,9 +2769,17 @@
       const fps = Math.max(1, Math.min(240, Number(document.getElementById("set-fps").value) || 30));
       const vol = Math.max(0, Math.min(100, Number(volInp.value) || 0));
       const weAssets = document.getElementById("set-we-assets").value.trim();
+      const matchedPreset = detectMatchingQualityPreset();
       post({
         cmd: "saveSettings",
+        quality_preset: matchedPreset,
         target_fps: fps,
+        render_scale_percent: Number(state.qualityDraft.renderScalePercent) || 100,
+        particle_density_percent: Number(state.qualityDraft.particleDensityPercent) || 100,
+        bloom_enabled: document.getElementById("set-bloom").checked,
+        shadow_quality: document.getElementById("set-shadow-quality").value || "high",
+        reflections_enabled: document.getElementById("set-reflections").checked,
+        ssao_enabled: document.getElementById("set-ssao").checked,
         master_volume: vol,
         muted: document.getElementById("set-muted").checked,
         pause_on_fullscreen: document.getElementById("set-pause-fs").checked,

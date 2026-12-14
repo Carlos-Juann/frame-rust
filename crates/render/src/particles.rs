@@ -986,11 +986,15 @@ impl ParticleLayer {
         depth_stencil: Option<wgpu::DepthStencilState>,
         fallback_white: &Arc<GpuTexture>,
         refract_bg_rt: Option<&Arc<GpuTexture>>,
+        density_scale: f32,
         seed: u64,
     ) -> Option<(Self, bool)> {
         let json = assets.read_text(particle_path)?;
         let def = ParticleDefinition::parse_str(&json).ok()?;
-        let ov = ParticleInstanceOverride::from_json(instance_override, user_props);
+        let mut ov = ParticleInstanceOverride::from_json(instance_override, user_props);
+        let density = density_scale.clamp(0.25, 1.0);
+        ov.count *= density;
+        ov.rate *= density;
 
         // Load material & texture (including optional TEXS spritesheet UV frames).
         let mat_pass = def

@@ -277,13 +277,16 @@
         </aside>
       </main>
 
-      <!-- View 2: Dual-Source Discover (Free Open Catalog + Steam Workshop) -->
+      <!-- View 2: Multi-Source Discover (Steam Workshop + Keyless Free Sources) -->
       <main class="view view-split" id="view-discover">
         <section class="library-pane">
-          <div class="command-bar">
+          <div class="command-bar discover-command-bar">
             <div class="win-pivot" id="discover-source-pivot">
               <button class="win-seg is-active" data-discover-src="workshop" title="Browse Wallpaper Engine Steam Workshop (requires Wallpaper Engine on Steam)">Steam Workshop</button>
-              <button class="win-seg" data-discover-src="free" title="100% free open-source live wallpapers — instant 1-click install, no Steam required">Free Catalog</button>
+              <button class="win-seg" data-discover-src="wallhaven" title="Free 4K/8K SFW static wallpapers via Wallhaven API (no API key required)">Wallhaven (4K)</button>
+              <button class="win-seg" data-discover-src="nasa" title="Free Public Domain HD space &amp; Earth video loops from NASA">NASA Live</button>
+              <button class="win-seg" data-discover-src="wikimedia" title="Free CC0 / Public Domain / CC-BY video loops &amp; timelapses from Wikimedia Commons">Wikimedia Loops</button>
+              <button class="win-seg" data-discover-src="free" title="Built-in MIT interactive Web wallpapers — instant 1-click install">Free Catalog</button>
             </div>
 
             <div class="we-search" id="ws-search-wrap">
@@ -303,9 +306,31 @@
               <span id="ws-filter-label">Filter Results</span>
             </button>
 
+            <button class="win-icon-btn" id="btn-ws-guide-help" title="How Steam Workshop works in frame-rust">?</button>
+
             <div class="toolbar-spacer"></div>
 
             <span class="discover-free-note" id="discover-free-note" hidden>MIT Open Catalog · Instant 1-Click Install</span>
+
+            <select class="win-select" id="ext-sort" aria-label="Wallhaven Sort" hidden>
+              <option value="toplist">Top List</option>
+              <option value="views">Most Views</option>
+              <option value="favorites">Most Favorited</option>
+              <option value="date_added">Latest</option>
+              <option value="random">Random</option>
+            </select>
+
+            <select class="win-select" id="ext-res" aria-label="Minimum Resolution" hidden>
+              <option value="">Any Resolution</option>
+              <option value="1920x1080">1080p+</option>
+              <option value="2560x1440">1440p+</option>
+              <option value="3840x2160">4K+</option>
+            </select>
+
+            <label class="we-check inline-check" id="ext-hide-anime-wrap" hidden>
+              <input type="checkbox" id="ext-hide-anime" />
+              <span>Hide Anime</span>
+            </label>
 
             <select class="win-select" id="ws-sort" aria-label="Workshop Sort">
               <option value="trend">Trending (7 Days)</option>
@@ -321,9 +346,19 @@
             </div>
           </div>
 
-          <div class="ws-notice-bar" id="ws-we-notice" hidden>
-            <span>Steam Workshop subscriptions require a Wallpaper Engine license on Steam. Without one, use <strong>Free Catalog</strong> (instant 1-click install) or click <strong>Import</strong> to load your own Video, Web, or Image files.</span>
-            <button class="win-btn btn-sm" id="btn-switch-free-catalog">Open Free Catalog</button>
+          <div class="ws-guide-banner" id="ws-guide-banner" hidden>
+            <div class="ws-guide-icon" aria-hidden="true">i</div>
+            <div class="ws-guide-content">
+              <div class="ws-guide-title">How Steam Workshop works in frame-rust</div>
+              <p class="ws-guide-text" id="ws-guide-text"></p>
+              <div class="ws-guide-actions">
+                <button class="win-btn btn-sm" data-jump-src="wallhaven">Wallhaven (4K)</button>
+                <button class="win-btn btn-sm" data-jump-src="nasa">NASA Live Loops</button>
+                <button class="win-btn btn-sm" data-jump-src="wikimedia">Wikimedia Loops</button>
+                <button class="win-btn btn-sm" data-jump-src="free">Free Catalog</button>
+              </div>
+            </div>
+            <button class="win-btn btn-sm ws-guide-dismiss" id="btn-ws-guide-dismiss">Got it</button>
           </div>
 
           <div class="pane-body-row">
@@ -442,13 +477,34 @@
               <p class="page-subtitle">Saved atomically to <code id="settings-config-path"></code></p>
             </div>
             <div class="header-actions">
+              <button class="win-btn" id="btn-run-wizard">Run Setup Wizard</button>
               <button class="win-btn" id="btn-open-config-dir">Open Config Folder</button>
               <button class="win-btn-accent" id="btn-save-settings">Save &amp; Apply</button>
             </div>
           </div>
 
-          <div class="settings-group-label">Performance &amp; Power</div>
+          <div class="settings-group-label">Graphics Quality &amp; Performance</div>
           <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 12.5L6.5 9L9.5 11.5L15 5.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M11.8 5.5H15V8.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Quality preset</div>
+                  <div class="setting-desc">Applies a balanced set of FPS, render scale, particles, and 3D lighting defaults</div>
+                </div>
+              </div>
+              <div class="win-pivot" id="quality-presets">
+                <button class="win-seg" data-preset="low">Low</button>
+                <button class="win-seg" data-preset="medium">Medium</button>
+                <button class="win-seg" data-preset="high">High</button>
+                <button class="win-seg" data-preset="ultra">Ultra</button>
+                <button class="win-seg" data-preset="custom" disabled>Custom</button>
+              </div>
+            </div>
+
             <div class="win-setting-card">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
@@ -462,12 +518,105 @@
               <div class="fps-control">
                 <div class="win-pivot" id="fps-presets">
                   <button class="win-seg" data-fps="15">15</button>
+                  <button class="win-seg" data-fps="24">24</button>
                   <button class="win-seg" data-fps="30">30</button>
                   <button class="win-seg" data-fps="60">60</button>
                   <button class="win-seg" data-fps="120">120</button>
                 </div>
                 <input type="number" id="set-fps" class="win-input num-input" min="1" max="240" value="30" />
               </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="3.5" width="13" height="11" rx="1.5"/><path d="M6.5 3.5V14.5M11.5 3.5V14.5" stroke-opacity="0.5"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Render resolution</div>
+                  <div class="setting-desc">Scales internal scene &amp; effect buffers before display compositing</div>
+                </div>
+              </div>
+              <div class="win-pivot" id="set-render-scale">
+                <button class="win-seg" data-scale="50">50%</button>
+                <button class="win-seg" data-scale="75">75%</button>
+                <button class="win-seg" data-scale="100">100%</button>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="5.5" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="5.5" r="1.1" fill="currentColor" stroke="none"/>
+                  <circle cx="9.2" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><circle cx="6" cy="13" r="1" fill="currentColor" stroke="none"/>
+                  <circle cx="13" cy="12.2" r="1.2" fill="currentColor" stroke="none"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Particle density</div>
+                  <div class="setting-desc">Controls rain, snow, fire, and ambient particle emitter counts</div>
+                </div>
+              </div>
+              <div class="win-pivot" id="set-particle-density">
+                <button class="win-seg" data-density="50">50%</button>
+                <button class="win-seg" data-density="75">75%</button>
+                <button class="win-seg" data-density="100">100%</button>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="9" cy="9" r="3.2"/><path d="M9 2.5V4.2M9 13.8V15.5M2.5 9H4.2M13.8 9H15.5M4.4 4.4L5.6 5.6M12.4 12.4L13.6 13.6M13.6 4.4L12.4 5.6M5.6 12.4L4.4 13.6" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Post-processing bloom</div>
+                  <div class="setting-desc">Soft HDR glow around bright lights, text, and neon highlights</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-bloom" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <polygon points="9,3 15,14 3,14" stroke-linejoin="round"/><path d="M9 3V14" stroke-opacity="0.55"/>
+                </svg>
+                <div>
+                  <div class="setting-title">3D shadow quality</div>
+                  <div class="setting-desc">Real-time shadow atlas resolution for 3D scene wallpapers</div>
+                </div>
+              </div>
+              <select id="set-shadow-quality" class="win-select">
+                <option value="off">Off (Fastest)</option>
+                <option value="medium">Medium (512 px)</option>
+                <option value="high">High (1024 px)</option>
+              </select>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 9H15M5 6H13M6 12H12" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">3D planar reflections</div>
+                  <div class="setting-desc">Renders floor and water reflections in 3D scene wallpapers</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-reflections" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="3" y="3" width="12" height="12" rx="2"/><rect x="6" y="6" width="6" height="6" rx="1" fill="currentColor" fill-opacity="0.22"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Ambient occlusion (SSAO)</div>
+                  <div class="setting-desc">Contact shading in 3D crevices (only runs when a scene uses it)</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-ssao" checked /><span class="win-toggle-track"></span></label>
             </div>
 
             <div class="win-setting-card">
@@ -485,6 +634,10 @@
                 <option value="high">HighPerformance · dGPU</option>
               </select>
             </div>
+          </div>
+
+          <div class="settings-group-label">Smart Pause &amp; Power</div>
+          <div class="settings-stack">
 
             <div class="win-setting-card">
               <div class="setting-lead">
@@ -696,6 +849,150 @@
         <span id="footer-summary">Loading library…</span>
         <span class="toast" id="toast" hidden></span>
       </footer>
+    </div>
+  </div>
+
+  <!-- First-Run Onboarding Setup Wizard (Native Windows 11 Fluent Dialog) -->
+  <div class="modal-backdrop" id="onboarding-modal" hidden role="dialog" aria-modal="true" aria-labelledby="ob-title">
+    <div class="ob-dialog">
+      <div class="ob-head">
+        <div class="ob-brand">
+          <img class="upd-dialog-logo" src="https://frameui.localhost/logo.png" alt="frame-rust" />
+          <div>
+            <h2 class="ob-title" id="ob-title">Welcome to frame-rust</h2>
+            <div class="ob-sub" id="ob-sub">Choose your preferred quality and power balance. You can change anything later in Settings.</div>
+          </div>
+        </div>
+        <div class="ob-stepper" id="ob-stepper">
+          <span class="ob-step-pill is-active" data-ob-dot="1">1. Quality</span>
+          <span class="ob-step-pill" data-ob-dot="2">2. Power</span>
+          <span class="ob-step-pill" data-ob-dot="3">3. Library</span>
+        </div>
+      </div>
+
+      <div class="ob-body">
+        <!-- Step 1: Quality Preset & FPS -->
+        <section class="ob-pane" id="ob-step-1">
+          <div class="ob-section-label">Select graphics quality preset</div>
+          <div class="ob-preset-grid" id="ob-preset-grid">
+            <button type="button" class="ob-preset-card" data-ob-preset="low">
+              <div class="ob-preset-top">
+                <strong>Low</strong>
+                <span class="meta-chip">15 FPS</span>
+              </div>
+              <div class="ob-preset-desc">Lowest battery &amp; iGPU footprint. 75% render scale, 50% particles, bloom &amp; 3D shadows off.</div>
+            </button>
+            <button type="button" class="ob-preset-card" data-ob-preset="medium">
+              <div class="ob-preset-top">
+                <strong>Medium</strong>
+                <span class="meta-chip">24 FPS</span>
+              </div>
+              <div class="ob-preset-desc">Balanced for laptops. 75% render scale, 75% particles, bloom &amp; medium 3D shadows.</div>
+            </button>
+            <button type="button" class="ob-preset-card is-selected" data-ob-preset="high">
+              <div class="ob-preset-top">
+                <strong>High</strong>
+                <span class="meta-chip is-accent">Recommended</span>
+              </div>
+              <div class="ob-preset-desc">Full native resolution at 30 FPS with 100% particles, bloom, shadows, reflections &amp; SSAO.</div>
+            </button>
+            <button type="button" class="ob-preset-card" data-ob-preset="ultra">
+              <div class="ob-preset-top">
+                <strong>Ultra</strong>
+                <span class="meta-chip">60 FPS</span>
+              </div>
+              <div class="ob-preset-desc">Fluid 60 FPS desktop playback at full resolution with every 3D &amp; post-processing effect on.</div>
+            </button>
+          </div>
+
+          <div class="ob-fps-row">
+            <div>
+              <div class="setting-title">Target framerate</div>
+              <div class="setting-desc">Override the preset FPS anytime</div>
+            </div>
+            <div class="win-pivot" id="ob-fps-pivot">
+              <button type="button" class="win-seg" data-ob-fps="15">15 FPS</button>
+              <button type="button" class="win-seg" data-ob-fps="24">24 FPS</button>
+              <button type="button" class="win-seg is-active" data-ob-fps="30">30 FPS</button>
+              <button type="button" class="win-seg" data-ob-fps="60">60 FPS</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 2: Smart Pause & Startup -->
+        <section class="ob-pane" id="ob-step-2" hidden>
+          <div class="ob-section-label">Automatic pause &amp; background behavior</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Pause on fullscreen games &amp; videos</div>
+                <div class="setting-desc">Drops wallpaper GPU usage to 0% per monitor automatically</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-pause-fs" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Pause when a window is maximized</div>
+                <div class="setting-desc">Keeps laptops cool and silent while working in full-window apps</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-pause-max" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Pause on Windows Battery Saver</div>
+                <div class="setting-desc">Suspends animations automatically when Energy Saver turns on</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-pause-bat" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Minimize to tray on close (0 MB UI RAM)</div>
+                <div class="setting-desc">Closes the browser UI while your desktop wallpaper stays active</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-close-tray" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Start with Windows</div>
+                <div class="setting-desc">Automatically restores your last wallpaper at sign-in (minimized)</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-start-windows" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 3: Library & Sources Summary -->
+        <section class="ob-pane" id="ob-step-3" hidden>
+          <div class="ob-section-label">Detected wallpaper library &amp; sources</div>
+          <div class="ob-summary-card">
+            <div class="ob-summary-row">
+              <span>Local library found</span>
+              <strong id="ob-lib-count">0 wallpapers</strong>
+            </div>
+            <div class="ob-summary-row">
+              <span>Steam Wallpaper Engine</span>
+              <strong id="ob-we-status">Checking…</strong>
+            </div>
+            <div class="ob-summary-row">
+              <span>Selected profile</span>
+              <strong id="ob-profile-summary">High · 30 FPS</strong>
+            </div>
+          </div>
+
+          <div class="ob-info-note" id="ob-sources-note">
+            In <strong>Discover</strong>, you can browse <strong>Steam Workshop</strong> (requires owning Wallpaper Engine on Steam) or download immediately with 1 click from free built-in sources: <strong>Wallhaven (4K)</strong>, <strong>NASA Live</strong>, <strong>Wikimedia Loops</strong>, and <strong>Free Catalog</strong> — no account or API key required.
+          </div>
+        </section>
+      </div>
+
+      <div class="ob-foot">
+        <button type="button" class="link-btn" id="ob-btn-skip">Skip Setup</button>
+        <div class="upd-foot-actions">
+          <button type="button" class="win-btn" id="ob-btn-back" hidden>Back</button>
+          <button type="button" class="win-btn" id="ob-btn-discover" hidden>Browse Free Sources</button>
+          <button type="button" class="win-btn-accent" id="ob-btn-next">Next</button>
+        </div>
+      </div>
     </div>
   </div>
 

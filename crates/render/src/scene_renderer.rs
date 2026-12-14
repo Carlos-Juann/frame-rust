@@ -47,6 +47,56 @@ const MAX_RT_DIM: u32 = 2048;
 /// Depth buffer format allocated on-demand ONLY for scenes with 3D `.mdl` meshes.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// User-configurable graphics quality knobs applied when loading a [`SceneRenderer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneQualityConfig {
+    /// Off-screen render target & uncompressed texture resolution scale percentage (`50..=100`).
+    pub render_scale_percent: u8,
+    /// Particle maximum count & emission rate percentage (`25..=100`).
+    pub particle_density_percent: u8,
+    /// Enable scene-wide post-processing bloom (`general.bloom`).
+    pub bloom_enabled: bool,
+    /// Per-light 3D shadow map tile resolution (`0` = disabled, `512` = medium, `1024` = high).
+    pub shadow_tile_dim: u32,
+    /// Enable planar 3D floor reflections (`_rt_Reflection`).
+    pub reflections_enabled: bool,
+    /// Enable on-demand half-resolution screen-space ambient occlusion (`SCENESSAO`).
+    pub ssao_enabled: bool,
+}
+
+impl Default for SceneQualityConfig {
+    fn default() -> Self {
+        Self {
+            render_scale_percent: 100,
+            particle_density_percent: 100,
+            bloom_enabled: true,
+            shadow_tile_dim: SHADOW_TILE_DIM,
+            reflections_enabled: true,
+            ssao_enabled: true,
+        }
+    }
+}
+
+impl SceneQualityConfig {
+    /// Derives scene rendering quality knobs from persistent [`frame_scene::AppSettings`].
+    #[must_use]
+    pub fn from_settings(s: &frame_scene::AppSettings) -> Self {
+        let shadow_tile_dim = match s.shadow_quality.to_ascii_lowercase().as_str() {
+            "off" => 0,
+            "medium" => 512,
+            _ => SHADOW_TILE_DIM,
+        };
+        Self {
+            render_scale_percent: s.render_scale_percent.clamp(50, 100),
+            particle_density_percent: s.particle_density_percent.clamp(25, 100),
+            bloom_enabled: s.bloom_enabled,
+            shadow_tile_dim,
+            reflections_enabled: s.reflections_enabled,
+            ssao_enabled: s.ssao_enabled,
+        }
+    }
+}
+
 /// Built-in clean-room 3D lit fallback WE shader used when a 3D `.mdl` material's shader
 /// is unavailable on disk (e.g. synthetic unit tests without a Steam WE installation).
 const FALLBACK_MODEL3D_VERT_WE: &str = r#"
@@ -1312,17 +1362,46 @@ impl SceneRenderer {
         Self::load_for_viewport(gpu, assets, target_format, None)
     }
 
-    /// Loads a scene sized to `max_viewport` (e.g., the host's largest physical monitor resolution),
-    /// capping off-screen render targets and oversized uncompressed textures to avoid wasting VRAM/RAM
-    /// and fragment shader work beyond native display resolution.
+    /// Loads a scene sized to `max_viewport` with default (`100%`) quality settings.
     pub fn load_for_viewport(
         gpu: &GpuContext,
         assets: &SceneAssetSource,
         target_format: wgpu::TextureFormat,
         max_viewport: Option<(u32, u32)>,
     ) -> Result<Self> {
-        let rt_max_dim = max_viewport.map_or(MAX_RT_DIM, |(w, h)| w.max(h).clamp(256, MAX_RT_DIM));
-        let max_uncompressed_tex_dim = max_viewport.map(|(w, h)| w.max(h).max(1920));
+        Self::load_for_viewport_with_quality(
+            gpu,
+            assets,
+            target_format,
+            max_viewport,
+            SceneQualityConfig::default(),
+        )
+    }
+
+    /// Loads a scene sized to `max_viewport` while honoring [`SceneQualityConfig`] knobs
+    /// (render resolution scale, particle density, bloom, 3D shadow resolution, reflections, SSAO).
+    pub fn load_for_viewport_with_quality(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        target_format: wgpu::TextureFormat,
+        max_viewport: Option<(u32, u32)>,
+        quality: SceneQualityConfig,
+    ) -> Result<Self> {
+        let scale_f = f32::from(quality.render_scale_percent.clamp(50, 100)) / 100.0;
+        let scaled_viewport = max_viewport.map(|(w, h)| {
+            (
+                ((w as f32 * scale_f).round() as u32).max(256),
+                ((h as f32 * scale_f).round() as u32).max(144),
+            )
+        });
+        let rt_max_dim = scaled_viewport.map_or(
+            ((MAX_RT_DIM as f32 * scale_f).round() as u32).clamp(256, MAX_RT_DIM),
+            |(w, h)| w.max(h).clamp(256, MAX_RT_DIM),
+        );
+        let max_uncompressed_tex_dim =
+            scaled_viewport.map(|(w, h)| w.max(h).max((1920.0 * scale_f).round() as u32));
+        let particle_density_scale =
+            f32::from(quality.particle_density_percent.clamp(25, 100)) / 100.0;
         let scene_text = assets
             .read_scene_json()
             .ok_or_else(|| RenderError::SceneAsset("scene.json not found".to_string()))?;
@@ -1521,12 +1600,13 @@ impl SceneRenderer {
             .as_ref()
             .and_then(|d| dynamic_to_vec3(d, &user_props))
             .unwrap_or([1.0, 1.0, 1.0]);
-        let active_bloom = bloom_enabled && bloom_strength > 0.01;
+        let active_bloom = quality.bloom_enabled && bloom_enabled && bloom_strength > 0.01;
 
-        let needs_reflection = doc
-            .objects
-            .iter()
-            .any(|o| o.kind() == SceneObjectKind::Model3D && o.reflected == Some(true));
+        let needs_reflection = quality.reflections_enabled
+            && doc
+                .objects
+                .iter()
+                .any(|o| o.kind() == SceneObjectKind::Model3D && o.reflected == Some(true));
 
         let needs_refract_particles = doc.objects.iter().any(|obj| {
             let visible = obj
@@ -1593,7 +1673,7 @@ impl SceneRenderer {
             // Size `scene_rt` to match the target viewport aspect ratio rather than ultrawide
             // multi-monitor scene canvases (e.g. `5760x1080` on a `16:9` monitor) so `scene_blit`
             // never squishes circular particles/geometry horizontally.
-            let (rt_w, rt_h) = if let Some((mw, mh)) = max_viewport {
+            let (rt_w, rt_h) = if let Some((mw, mh)) = scaled_viewport {
                 cap_rt_dimensions_to(mw, mh, rt_max_dim)
             } else if (ortho_w as f32 / ortho_h.max(1) as f32) > 2.4 {
                 let target_w = ((ortho_h as f32) * (16.0 / 9.0)).round() as u32;
@@ -1669,13 +1749,18 @@ impl SceneRenderer {
             .iter()
             .filter(|o| o.kind() == SceneObjectKind::Light && o.castshadow == Some(true))
             .count();
-        let shadow_map = if has_depth && shadow_light_count > 0 {
-            Some(create_shadow_map_pass(gpu, shadow_light_count))
+        let shadow_map = if has_depth && shadow_light_count > 0 && quality.shadow_tile_dim > 0 {
+            Some(create_shadow_map_pass(
+                gpu,
+                shadow_light_count,
+                quality.shadow_tile_dim,
+            ))
         } else {
             None
         };
 
         let ssao_enabled = has_depth
+            && quality.ssao_enabled
             && doc
                 .general
                 .ssao
@@ -1683,7 +1768,7 @@ impl SceneRenderer {
                 .and_then(|d| dynamic_to_bool(d, &user_props))
                 .unwrap_or(false);
         let ssao_pass = if ssao_enabled {
-            let (base_w, base_h) = max_viewport.unwrap_or((ortho_w, ortho_h));
+            let (base_w, base_h) = scaled_viewport.unwrap_or((ortho_w, ortho_h));
             let ao_w = (base_w / 2).clamp(64, 960);
             let ao_h = (base_h / 2).clamp(64, 540);
             let strength = doc
@@ -2147,6 +2232,7 @@ impl SceneRenderer {
                     make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
                     &fallback_white,
                     refract_bg_rt.as_ref(),
+                    particle_density_scale,
                     seed,
                 ) {
                     stats.particles_loaded += 1;
@@ -6033,6 +6119,7 @@ fn load_dynamic_asset_template(
             make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
             fallback_white,
             None,
+            1.0,
             777,
         )?;
         stats.particles_loaded += 1;
@@ -7737,9 +7824,13 @@ fn upload_ubo_if_changed(
     queue.write_buffer(ubo, 0, packed);
 }
 
-fn create_shadow_map_pass(gpu: &GpuContext, shadow_light_count: usize) -> ShadowMapPass {
+fn create_shadow_map_pass(
+    gpu: &GpuContext,
+    shadow_light_count: usize,
+    tile_dim: u32,
+) -> ShadowMapPass {
     let device = gpu.device();
-    let tile_dim = SHADOW_TILE_DIM;
+    let tile_dim = tile_dim.clamp(256, SHADOW_TILE_DIM);
     let atlas_dim = if shadow_light_count > 1 {
         tile_dim * 2
     } else {
@@ -10610,12 +10701,12 @@ void main() {
         let cfg = GpuContextConfig::default();
         let instance = GpuContext::create_instance(cfg);
         let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
-        let sm1 = create_shadow_map_pass(&gpu, 1);
+        let sm1 = create_shadow_map_pass(&gpu, 1, SHADOW_TILE_DIM);
         assert_eq!(
             sm1.depth_tex.texture_size,
             (SHADOW_TILE_DIM, SHADOW_TILE_DIM)
         );
-        let sm4 = create_shadow_map_pass(&gpu, 3);
+        let sm4 = create_shadow_map_pass(&gpu, 3, SHADOW_TILE_DIM);
         assert_eq!(
             sm4.depth_tex.texture_size,
             (SHADOW_TILE_DIM * 2, SHADOW_TILE_DIM * 2)
