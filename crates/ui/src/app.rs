@@ -553,7 +553,7 @@ impl UiApp {
 
             // Event-driven Win32 wait: 0 ms latency for input/resize/minimize and duplicate-launch
             // single-instance activation, with near-0% idle CPU.
-            let timeout_ms = if self.session.is_some() { 50 } else { 250 };
+            let timeout_ms = 250;
             let wake_handle = self
                 .single_instance
                 .as_ref()

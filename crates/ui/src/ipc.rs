@@ -399,7 +399,7 @@ pub fn build_library_items(
         let key = stable_wallpaper_key(&norm_key);
         let preview_url = entry.preview_path.as_ref().map(|p| {
             previews.insert(key.clone(), p.clone());
-            format!("https://frameui.localhost/preview/{key}")
+            format_preview_url(&key, p)
         });
         let item = wallpaper_entry_to_ui(&key, entry, preview_url, settings);
         seen_norm.insert(item.norm_key.clone());
@@ -422,6 +422,23 @@ pub fn build_library_items(
     }
 
     (items, previews)
+}
+
+/// Formats a cache-busted preview URL using file length + modified timestamp so
+/// freshly written Steam previews reload automatically while unchanged previews stay cached.
+fn format_preview_url(key: &str, path: &Path) -> String {
+    let stamp = std::fs::metadata(path).ok().map(|m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        format!("{}_{}", m.len(), mtime)
+    });
+    match stamp {
+        Some(v) => format!("https://frameui.localhost/preview/{key}?v={v}"),
+        None => format!("https://frameui.localhost/preview/{key}"),
+    }
 }
 
 /// Deterministic 64-bit FNV-1a key derived from the normalized wallpaper path so adding or
@@ -484,8 +501,8 @@ fn imported_path_to_ui(
                     .find(|p| p.is_file())
             });
         let preview_url = preview_path.map(|p| {
-            previews.insert(key.to_string(), p);
-            format!("https://frameui.localhost/preview/{key}")
+            previews.insert(key.to_string(), p.clone());
+            format_preview_url(key, &p)
         });
         let mut properties: Vec<UiPropertyItem> = project
             .as_ref()

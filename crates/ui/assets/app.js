@@ -816,8 +816,6 @@
 
     const mediaSlot = document.createElement("div");
     mediaSlot.className = "wp-card-media-slot";
-    mediaSlot.style.width = "100%";
-    mediaSlot.style.height = "100%";
     card.appendChild(mediaSlot);
 
     const favBtn = document.createElement("button");
@@ -887,8 +885,19 @@
         const img = document.createElement("img");
         img.className = "wp-card-img";
         img.decoding = "async";
-        img.src = wp.previewUrl;
         img.alt = wp.title;
+        img.addEventListener("error", () => {
+          if (!img.dataset.retried) {
+            img.dataset.retried = "1";
+            setTimeout(() => {
+              if (card._refs.previewUrl === wp.previewUrl) {
+                const sep = wp.previewUrl.includes("?") ? "&" : "?";
+                img.src = `${wp.previewUrl}${sep}r=${Date.now()}`;
+              }
+            }, 1200);
+          }
+        });
+        img.src = wp.previewUrl;
         mediaSlot.appendChild(img);
         card._refs.previewUrl = wp.previewUrl;
         card._refs.placeholderType = null;

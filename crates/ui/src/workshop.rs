@@ -257,6 +257,7 @@ pub struct WorkshopFolderWatcher {
     root: Option<PathBuf>,
     downloads_root: Option<PathBuf>,
     acf_path: Option<PathBuf>,
+    last_acf_stamp: Option<(u64, std::time::SystemTime)>,
     known_ready_ids: BTreeSet<String>,
     known_downloading_ids: BTreeSet<String>,
     known_subscribed_ids: BTreeSet<String>,
@@ -281,19 +282,31 @@ impl WorkshopFolderWatcher {
             root,
             downloads_root,
             acf_path,
+            last_acf_stamp: None,
             known_ready_ids: BTreeSet::new(),
             known_downloading_ids: BTreeSet::new(),
             known_subscribed_ids: BTreeSet::new(),
         };
         w.known_ready_ids = w.scan_ready_ids();
         w.known_downloading_ids = w.scan_downloading_ids();
+        w.last_acf_stamp = w.acf_file_stamp();
         w.known_subscribed_ids = w.scan_subscribed_ids();
         w
+    }
+
+    fn acf_file_stamp(&self) -> Option<(u64, std::time::SystemTime)> {
+        let meta = fs::metadata(self.acf_path.as_ref()?).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
     }
 
     /// Detects newly subscribed Steam Workshop IDs written to `appworkshop_431960.acf` even
     /// before Steam finishes downloading their payload into `content/431960`.
     pub fn poll_newly_subscribed(&mut self) -> Vec<String> {
+        let stamp = self.acf_file_stamp();
+        if stamp.is_some() && stamp == self.last_acf_stamp {
+            return Vec::new();
+        }
+        self.last_acf_stamp = stamp;
         let current = self.scan_subscribed_ids();
         if current == self.known_subscribed_ids {
             return Vec::new();

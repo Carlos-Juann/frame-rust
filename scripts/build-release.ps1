@@ -8,6 +8,7 @@ $ErrorActionPreference = "Stop"
 $ver = ($Tag.TrimStart("v") -split "-")[0]
 
 if (-not $SkipBuild) {
+    $env:RUSTFLAGS = "-C target-feature=+crt-static"
     cargo build --release --target-dir $TargetDir -p frame-ui -p frame-tools
     if ($LASTEXITCODE -ne 0) { throw "cargo release build failed" }
 }
@@ -25,7 +26,10 @@ if (-not (Test-Path $mpvDll)) {
     New-Item -ItemType Directory -Force -Path "third_party\mpv" | Out-Null
     $archive = "third_party\mpv\$($asset.name)"
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
-    7z e $archive "libmpv-2.dll" -o"third_party\mpv" -y | Out-Null
+    tar -xf $archive -C "third_party\mpv" "libmpv-2.dll"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mpvDll)) {
+        7z e $archive "libmpv-2.dll" -o"third_party\mpv" -y | Out-Null
+    }
     if (-not (Test-Path $mpvDll)) { throw "Failed to extract libmpv-2.dll from $archive" }
     Remove-Item -Force $archive
 }

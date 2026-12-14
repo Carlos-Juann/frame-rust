@@ -24,6 +24,7 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::core::PCWSTR;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 /// Serializable playback status pushed to the desktop UI.
 #[derive(Debug, Clone, Serialize)]
@@ -416,7 +417,7 @@ impl WallpaperSupervisor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr_stdio)
-            .creation_flags(CREATE_NO_WINDOW);
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 
         let child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to launch wallpaper worker: {e}");

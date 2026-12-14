@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "frame-audio"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "rodio",
  "tracing",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "frame-desktop-host"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "raw-window-handle",
  "tracing",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "frame-pkg"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "image",
  "lz4_flex",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "frame-render"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fontdue",
  "frame-audio",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "frame-scene"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "frame-script"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "frame-audio",
  "rquickjs",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tools"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "ctrlc",
  "frame-audio",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "frame-ui"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "frame-desktop-host",
  "frame-scene",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "frame-video"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "libloading 0.9.1",
  "tracing",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "frame-web"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "frame-scene",
  "raw-window-handle",
@@ -3768,7 +3768,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.0.4"
+version = "1.0.5"
 
 [[package]]
 name = "yoke"

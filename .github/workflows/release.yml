@@ -32,6 +32,8 @@ jobs:
           wix extension add -g WixToolset.Util.wixext/5.0.2
 
       - name: Build release binaries
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release -p frame-ui -p frame-tools
 
       - name: Fetch LGPL-2.1 libmpv-2.dll (zhongfly/mpv-winbuild)
