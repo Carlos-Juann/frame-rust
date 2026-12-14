@@ -31,3 +31,8 @@ desktop.ini
 
 # Local Graphify knowledge graph artifacts
 /graphify-out/
+
+# Local-only engineering notes (kept locally, not published to GitHub)
+/AGENTS.md
+/DECISIONS.md
+/target_*/

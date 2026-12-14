@@ -132,8 +132,8 @@
   - **On-Demand Real-Time 3D Shadow Maps (`ShadowMapPass`, `FRAME_SHADOW_MAP`)**: Added `SceneObject::castshadow`, single-pass dynamic-offset `1024×1024` `Rgba16Float`+`Depth32Float` shadow map rendering for primary shadow-casting 3D lights, and 9-tap PCF soft shadow sampling in `CLEAN_ROOM_LIGHTING_V1_GLSL` (`g_ShadowMatrix` + `g_Texture7`). Zero VRAM overhead when no shadow-casting lights are active.
 
 ## Next Up
-1. Owner live desktop verification of all 6 fixed wallpapers, per-wallpaper Properties audio mute/volume, cropped `F` tray icon + left-click matte-dark menu, and GitHub push.
-2. Optional future roadmap: Windows auto-start (`HKCU\...\Run`) toggle, real-time 3D shadow maps (`LIGHTS_SHADOW_MAPPING`), MSIX/Inno installer packaging.
+1. Gather real-world user feedback on `v1.0.5` across diverse hardware and Workshop wallpapers.
+2. Optional future graphics polish: multi-light shadow atlases, `SCENESSAO`, and secondary puppet channelmap passes.
 
 ## Known Bugs & Open Risks
 - **Still deferred (explicitly reported, never silent)**:
