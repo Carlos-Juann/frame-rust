@@ -258,9 +258,112 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const SHADOW_MAP_DIM: u32 = 1024;
-const SHADOW_MAX_DRAWS: usize = 64;
+const SHADOW_TILE_DIM: u32 = 1024;
+const SHADOW_MAX_DRAWS: usize = 256;
 const SHADOW_UBO_STRIDE: u64 = 256;
+
+/// Depth-only clip-space `w` pre-pass used exclusively when `SCENESSAO` is active on a 3D scene.
+const SSAO_DEPTH_WGSL: &str = r#"
+struct SsaoDepthUniforms {
+    mvp: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_sd: SsaoDepthUniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) clip_w: f32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    let cp = u_sd.mvp * vec4<f32>(in.pos, 1.0);
+    var out: VsOut;
+    out.clip_pos = cp;
+    out.clip_w = max(cp.w, 0.0001);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.clip_w, 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Clean-room half-resolution 8-tap spiral SSAO shader emitting `(visibility, sqrt(clip_w))`
+/// in `.rg` to match Wallpaper Engine's `common_scene_ssao.h` bilateral upsample contract.
+const SSAO_COMPUTE_WGSL: &str = r#"
+struct SsaoParams {
+    texel_size: vec2<f32>,
+    strength: f32,
+    radius_px: f32,
+    bias: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var depth_tex: texture_2d<f32>;
+@group(0) @binding(1) var depth_smp: sampler;
+@group(0) @binding(2) var<uniform> params: SsaoParams;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0),
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let center_w = textureSampleLevel(depth_tex, depth_smp, in.uv, 0.0).r;
+    if (center_w <= 0.0001 || center_w >= 99990.0) {
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+    let dirs = array<vec2<f32>, 8>(
+        vec2<f32>( 1.0,  0.0),
+        vec2<f32>(-1.0,  0.0),
+        vec2<f32>( 0.0,  1.0),
+        vec2<f32>( 0.0, -1.0),
+        vec2<f32>( 0.7071,  0.7071),
+        vec2<f32>(-0.7071,  0.7071),
+        vec2<f32>( 0.7071, -0.7071),
+        vec2<f32>(-0.7071, -0.7071),
+    );
+    let range = max(center_w * 0.12, 0.5);
+    var occ: f32 = 0.0;
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let scale = select(1.0, 0.5, (i & 1u) == 1u);
+        let suv = clamp(in.uv + dirs[i] * params.texel_size * params.radius_px * scale, vec2<f32>(0.0), vec2<f32>(1.0));
+        let sw = textureSampleLevel(depth_tex, depth_smp, suv, 0.0).r;
+        if (sw > 0.0001 && sw < 99990.0) {
+            let delta = center_w - sw;
+            if (delta > params.bias) {
+                let falloff = clamp(1.0 - (delta / range), 0.0, 1.0);
+                occ = occ + falloff;
+            }
+        }
+    }
+    let visibility = clamp(1.0 - (occ / 8.0) * params.strength, 0.0, 1.0);
+    return vec4<f32>(visibility, sqrt(center_w), 0.0, 1.0);
+}
+"#;
 
 /// Fullscreen blit shader used only when composition layers require a `scene_rt` -> `target_view` copy.
 const SCENE_BLIT_WGSL: &str = r#"
@@ -951,6 +1054,12 @@ struct PreparedTextLayer {
     scripts: LayerScripts,
 }
 
+struct PreparedPuppetChannelmap {
+    submesh: PreparedModelSubmesh,
+    target_rt: Arc<GpuTexture>,
+    ortho: Mat4,
+}
+
 struct PreparedLayer {
     name: String,
     visible: Cell<bool>,
@@ -981,6 +1090,9 @@ struct PreparedLayer {
     puppet_ib: Option<wgpu::Buffer>,
     puppet_index_count: u32,
     puppet_rig: Option<PuppetRig>,
+    /// Optional secondary `.mdl` puppet channelmap overlays (`puppettexturechannels`)
+    /// rendered in texture space onto `ping_a` right after the base atlas pass.
+    secondary_puppets: Vec<PreparedPuppetChannelmap>,
     /// Optional `TEXS` animated spritesheet frames & multi-page atlas metadata.
     spritesheet: Option<SpriteSheetAnim>,
     /// Optional live `Text` rasterizer backing an effect-bearing `Text` layer (`obj.effects` non-empty).
@@ -1034,11 +1146,26 @@ struct DepthTarget {
 }
 
 struct ShadowMapPass {
+    atlas_dim: u32,
+    tile_dim: u32,
     depth_tex: Arc<GpuTexture>,
     depth_attach: DepthTarget,
     pipeline: wgpu::RenderPipeline,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+}
+
+/// On-demand half-resolution screen-space ambient occlusion pass (`SCENESSAO`).
+struct SsaoPass {
+    size: (u32, u32),
+    depth_tex: Arc<GpuTexture>,
+    depth_attach: DepthTarget,
+    depth_pipeline: wgpu::RenderPipeline,
+    depth_ubo: wgpu::Buffer,
+    depth_bg: wgpu::BindGroup,
+    ao_tex: Arc<GpuTexture>,
+    ao_pipeline: wgpu::RenderPipeline,
+    ao_bg: wgpu::BindGroup,
 }
 
 struct DynamicImageTemplate {
@@ -1130,6 +1257,7 @@ pub struct SceneRenderer {
     depth_target: RefCell<Option<DepthTarget>>,
     reflection_target: Option<(Arc<GpuTexture>, DepthTarget)>,
     shadow_map: Option<ShadowMapPass>,
+    ssao_pass: Option<SsaoPass>,
     video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
     ndc_quad_vb: wgpu::Buffer,
     scene_rt: Option<Arc<GpuTexture>>,
@@ -1536,13 +1664,56 @@ impl SceneRenderer {
             None
         };
 
-        let shadow_map = if has_depth
+        let shadow_light_count = doc
+            .objects
+            .iter()
+            .filter(|o| o.kind() == SceneObjectKind::Light && o.castshadow == Some(true))
+            .count();
+        let shadow_map = if has_depth && shadow_light_count > 0 {
+            Some(create_shadow_map_pass(gpu, shadow_light_count))
+        } else {
+            None
+        };
+
+        let ssao_enabled = has_depth
             && doc
-                .objects
-                .iter()
-                .any(|o| o.kind() == SceneObjectKind::Light && o.castshadow == Some(true))
-        {
-            Some(create_shadow_map_pass(gpu))
+                .general
+                .ssao
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, &user_props))
+                .unwrap_or(false);
+        let ssao_pass = if ssao_enabled {
+            let (base_w, base_h) = max_viewport.unwrap_or((ortho_w, ortho_h));
+            let ao_w = (base_w / 2).clamp(64, 960);
+            let ao_h = (base_h / 2).clamp(64, 540);
+            let strength = doc
+                .general
+                .ssaostrength
+                .as_ref()
+                .and_then(|d| dynamic_to_f32(d, &user_props))
+                .unwrap_or(1.0)
+                .clamp(0.0, 4.0);
+            let radius_px = doc
+                .general
+                .ssaoradius
+                .as_ref()
+                .and_then(|d| dynamic_to_f32(d, &user_props))
+                .map(|r| (r * 0.25).clamp(4.0, 24.0))
+                .unwrap_or(12.0);
+            let bias = doc
+                .general
+                .ssaobias
+                .as_ref()
+                .and_then(|d| dynamic_to_f32(d, &user_props))
+                .unwrap_or(0.02)
+                .clamp(0.001, 1.0);
+            Some(create_ssao_pass(
+                gpu,
+                (ao_w, ao_h),
+                strength,
+                radius_px,
+                bias,
+            ))
         } else {
             None
         };
@@ -1800,6 +1971,12 @@ impl SceneRenderer {
                         }
                         sub_textures[7] = Arc::clone(&sm.depth_tex);
                     }
+                    if let Some(ref ssao) = ssao_pass {
+                        while sub_textures.len() <= 8 {
+                            sub_textures.push(Arc::clone(&fallback_white));
+                        }
+                        sub_textures[8] = Arc::clone(&ssao.ao_tex);
+                    }
 
                     match compile_model3d_submesh_pass(
                         gpu,
@@ -1816,6 +1993,7 @@ impl SceneRenderer {
                         has_depth,
                         fog_distance_enabled,
                         shadow_map.is_some(),
+                        ssao_pass.is_some(),
                         if sub.is_skinned() { rig.as_ref() } else { None },
                         &fallback_white,
                         &mut stats,
@@ -2169,6 +2347,7 @@ impl SceneRenderer {
                                     puppet_ib: None,
                                     puppet_index_count: 0,
                                     puppet_rig: None,
+                                    secondary_puppets: Vec::new(),
                                     spritesheet: None,
                                     text_source: Some((renderer, RefCell::new(None))),
                                     scripts,
@@ -2541,7 +2720,14 @@ impl SceneRenderer {
                                 } else {
                                     None
                                 };
-                                Some((sub, rig))
+                                let extras: Vec<frame_pkg::MdlSubmesh> = mdl
+                                    .submeshes
+                                    .iter()
+                                    .skip(1)
+                                    .filter(|s| !s.vertices.is_empty() && !s.indices.is_empty())
+                                    .cloned()
+                                    .collect();
+                                Some((sub, extras, rig))
                             }
                         }
                         Err(err) => {
@@ -2558,6 +2744,9 @@ impl SceneRenderer {
                 None
             };
             let has_puppet = loaded_puppet.is_some();
+            let has_channelmaps = loaded_puppet
+                .as_ref()
+                .is_some_and(|(_, extra, _)| !extra.is_empty());
 
             // Attempt to build multi-pass effect graph if the layer has visible effects.
             let (rt_w, rt_h) = if is_fullscreen_compose {
@@ -2615,6 +2804,7 @@ impl SceneRenderer {
             let mut capture_scene_into: Option<Arc<GpuTexture>> = None;
             let mut clear_rt_before_passes: Option<(Arc<GpuTexture>, wgpu::Color)> = None;
             let mut puppet_effect_output_rt: Option<Arc<GpuTexture>> = None;
+            let mut puppet_channelmap_rt: Option<Arc<GpuTexture>> = None;
 
             // If this is the very last visible drawable node and is an unconditional fullscreen
             // compose layer (and scene bloom does not need to sample final `scene_rt`), target
@@ -2648,6 +2838,7 @@ impl SceneRenderer {
                     && !obj.color.as_ref().is_some_and(DynamicValue::has_script)
                     && !obj.alpha.as_ref().is_some_and(DynamicValue::has_script);
                 let can_skip_base_pass = !is_compose
+                    && !has_channelmaps
                     && spritesheet_anim.is_none()
                     && simple_base_shader
                     && identity_tint
@@ -2753,6 +2944,7 @@ impl SceneRenderer {
                                 Vec::new(),
                                 OFFSCREEN_FORMAT,
                                 wgpu::BlendState::REPLACE,
+                                wgpu::ColorWrites::ALL,
                                 None,
                                 Some("nocull"),
                                 PassGeometry::LocalComposeCapture,
@@ -2786,6 +2978,9 @@ impl SceneRenderer {
                             &mut stats,
                         )?;
                         prepared_passes.push(base_pass);
+                        if has_channelmaps {
+                            puppet_channelmap_rt = Some(Arc::clone(&ping_a));
+                        }
                     }
                     prepared_passes.append(&mut eff_passes);
                     if has_puppet {
@@ -2800,12 +2995,40 @@ impl SceneRenderer {
                 }
             }
 
+            // If this puppet carries texture channelmaps (`submeshes[1..]`) but had no effects
+            // (or effects failed to compile), allocate an offscreen atlas RT so channelmaps can
+            // composite onto the unskinned base texture before skeletal deformation.
+            if has_channelmaps && puppet_channelmap_rt.is_none() {
+                let ping_a = rt_pool.get_or_alloc(gpu, rt_w, rt_h, 0);
+                let base_pass = compile_material_pass(
+                    gpu,
+                    assets,
+                    &format!("base-{}", obj.name),
+                    &mat_pass,
+                    base_textures.clone(),
+                    &spritesheet_pages,
+                    &user_props,
+                    OFFSCREEN_FORMAT,
+                    wgpu::BlendState::REPLACE,
+                    None,
+                    PassTarget::Offscreen(Arc::clone(&ping_a)),
+                    None,
+                    &mut tex_cache,
+                    &fallback_white,
+                    &mut stats,
+                )?;
+                prepared_passes.insert(0, base_pass);
+                puppet_channelmap_rt = Some(Arc::clone(&ping_a));
+                puppet_effect_output_rt = Some(ping_a);
+            }
+
             let mut puppet_vb: Option<wgpu::Buffer> = None;
             let mut puppet_ib: Option<wgpu::Buffer> = None;
             let mut puppet_index_count: u32 = 0;
             let mut puppet_rig: Option<PuppetRig> = None;
+            let mut secondary_puppets: Vec<PreparedPuppetChannelmap> = Vec::new();
 
-            if let Some((submesh, rig)) = loaded_puppet {
+            if let Some((submesh, extra_submeshes, rig)) = loaded_puppet {
                 // If effects ran into an offscreen RT, that RT is already unpadded `[0..1]`;
                 // otherwise apply `primary_tex.uv_scale` directly to puppet UVs.
                 let uv_scale = if puppet_effect_output_rt.is_some() {
@@ -2870,6 +3093,7 @@ impl SceneRenderer {
                         .insert("BONECOUNT".to_string(), Value::from(r.bone_count() as u64));
                 }
 
+                let base_unskinned_tex = Arc::clone(&base_textures[0]);
                 let mut final_puppet_textures = base_textures;
                 if let Some(eff_rt) = puppet_effect_output_rt {
                     if final_puppet_textures.is_empty() {
@@ -2878,6 +3102,10 @@ impl SceneRenderer {
                         final_puppet_textures[0] = eff_rt;
                     }
                 }
+                let base_puppet_tex0 = final_puppet_textures
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&fallback_white));
 
                 let blend = blend_state_from_we(effective_we_blending(
                     obj.color_blend_mode,
@@ -2913,6 +3141,135 @@ impl SceneRenderer {
                     }
                 };
                 prepared_passes.push(puppet_pass);
+
+                // Compile secondary puppet channelmap submeshes (`puppettexturechannels`)
+                // targeting the unskinned texture-space `puppet_channelmap_rt` (`[0..w, 0..h]`).
+                let channelmap_ortho =
+                    Mat4::ortho_wgpu(0.0, quad_size[0], 0.0, quad_size[1], -1000.0, 1000.0);
+                if let Some(ref cm_rt) = puppet_channelmap_rt {
+                    for (sub_i, extra_sub) in extra_submeshes.iter().enumerate() {
+                        let Some(mat_text) = (!extra_sub.material_path.trim().is_empty())
+                            .then(|| assets.read_text(&extra_sub.material_path))
+                            .flatten()
+                        else {
+                            continue;
+                        };
+                        let Ok(mat_def) = MaterialDefinition::parse_str(&mat_text) else {
+                            continue;
+                        };
+                        let Some(mut extra_mat) = mat_def.passes.into_iter().next() else {
+                            continue;
+                        };
+                        let mut extra_textures: Vec<Arc<GpuTexture>> = Vec::new();
+                        for tex_slot in &extra_mat.textures {
+                            if let Some(tex_ref) = tex_slot {
+                                extra_textures.push(load_or_cache_texture(
+                                    gpu,
+                                    assets,
+                                    tex_ref,
+                                    &mut tex_cache,
+                                    &fallback_white,
+                                    max_uncompressed_tex_dim,
+                                    &mut stats,
+                                ));
+                            } else {
+                                extra_textures.push(Arc::clone(&fallback_white));
+                            }
+                        }
+                        if extra_textures.is_empty() {
+                            extra_textures.push(Arc::clone(&fallback_white));
+                        }
+                        if extra_textures.len() < 2 {
+                            extra_textures.push(Arc::clone(&base_unskinned_tex));
+                        }
+                        let extra_uv_scale = extra_textures[0].uv_scale;
+                        let everts: Vec<SceneVertex> = extra_sub
+                            .vertices
+                            .iter()
+                            .map(|v| SceneVertex {
+                                pos: v.position,
+                                uv: [
+                                    v.tex_coord[0] * extra_uv_scale[0],
+                                    v.tex_coord[1] * extra_uv_scale[1],
+                                ],
+                                normal: v.normal,
+                                color: [1.0, 1.0, 1.0, 1.0],
+                                blend_indices: v.blend_indices,
+                                blend_weights: v.blend_weights,
+                                tangent: v.tangent,
+                                uv4: [
+                                    v.tex_coord[0] * extra_uv_scale[0],
+                                    v.tex_coord[1] * extra_uv_scale[1],
+                                    v.tex_coord_extra[0],
+                                    v.tex_coord_extra[1],
+                                ],
+                            })
+                            .collect();
+                        let evb = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(&format!("puppet-sub-vb-{}-{sub_i}", obj.name)),
+                            size: (everts.len() * size_of::<SceneVertex>()) as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        gpu.queue()
+                            .write_buffer(&evb, 0, SceneVertex::slice_as_bytes(&everts));
+                        let mut epadded = extra_sub.indices.clone();
+                        if epadded.len() % 2 != 0 {
+                            epadded.push(0);
+                        }
+                        let eib_bytes: Vec<u8> =
+                            epadded.iter().flat_map(|i| i.to_le_bytes()).collect();
+                        let eib = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(&format!("puppet-sub-ib-{}-{sub_i}", obj.name)),
+                            size: eib_bytes.len() as u64,
+                            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        gpu.queue().write_buffer(&eib, 0, &eib_bytes);
+
+                        extra_mat.cullmode = Some("nocull".to_string());
+                        let extra_blend = blend_state_from_we(extra_mat.blending.as_deref());
+                        match compile_material_pass(
+                            gpu,
+                            assets,
+                            &format!("puppet-sub-{}-{sub_i}", obj.name),
+                            &extra_mat,
+                            extra_textures,
+                            &[],
+                            &user_props,
+                            OFFSCREEN_FORMAT,
+                            extra_blend,
+                            None,
+                            PassTarget::Offscreen(Arc::clone(cm_rt)),
+                            Some(PassGeometry::PuppetMesh),
+                            &mut tex_cache,
+                            &fallback_white,
+                            &mut stats,
+                        ) {
+                            Ok(epass) => secondary_puppets.push(PreparedPuppetChannelmap {
+                                submesh: PreparedModelSubmesh {
+                                    vertex_buffer: evb,
+                                    index_buffer: eib,
+                                    index_count: extra_sub.indices.len() as u32,
+                                    pass: epass,
+                                },
+                                target_rt: Arc::clone(cm_rt),
+                                ortho: channelmap_ortho,
+                            }),
+                            Err(err) => {
+                                tracing::warn!(
+                                    layer = %obj.name,
+                                    submesh = sub_i + 1,
+                                    material = %extra_sub.material_path,
+                                    error = %err,
+                                    "failed to compile secondary puppet submesh"
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = base_puppet_tex0;
+
                 puppet_vb = Some(pvb);
                 puppet_ib = Some(pib);
                 puppet_index_count = submesh.indices.len() as u32;
@@ -3024,6 +3381,7 @@ impl SceneRenderer {
                 puppet_ib,
                 puppet_index_count,
                 puppet_rig,
+                secondary_puppets,
                 spritesheet: spritesheet_anim,
                 text_source: None,
                 scripts,
@@ -3031,12 +3389,8 @@ impl SceneRenderer {
             })));
         }
 
-        // Ensure primary shadow-casting light occupies slot `0` so `PerformLighting_V1` matches `g_ShadowMatrix`.
-        if let Some(pos) = lights.iter().position(|l| l.cast_shadow)
-            && pos > 0
-        {
-            lights.swap(0, pos);
-        }
+        // Place shadow-casting lights first (slots 0..4) so all up to 4 shadow lights fit in the atlas.
+        lights.sort_by_key(|l| !l.cast_shadow);
 
         // Pre-compile any dynamic assets referenced by `engine.registerAsset('...')` so
         // `thisScene.createLayer(...)` spawns coins/sprites/particles at runtime with zero disk I/O
@@ -3173,6 +3527,7 @@ impl SceneRenderer {
             depth_target: RefCell::new(None),
             reflection_target,
             shadow_map,
+            ssao_pass,
             video_textures: stats.video_textures,
             ndc_quad_vb,
             scene_rt,
@@ -3682,89 +4037,203 @@ impl SceneRenderer {
             ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
         };
 
-        // On-demand 3D shadow map pass (allocated ONLY when `Model3D` + a `castshadow: true` light exist).
-        let mut shadow_matrix = Mat4::identity();
-        if let Some(ref sm) = self.shadow_map
-            && let Some(light0) = self.lights.first().filter(|l| l.cast_shadow)
-        {
+        // On-demand multi-light 3D shadow atlas pass (up to 4 `castshadow: true` lights;
+        // single-light uses 1024x1024, 2-4 lights use a 2x2 2048x2048 atlas in one RenderPass).
+        let mut shadow_matrices = [Mat4::identity(); 4];
+        let mut shadow_atlas_info = [1.0_f32, 1.0, 0.0, 1.0 / SHADOW_TILE_DIM as f32];
+        if let Some(ref sm) = self.shadow_map {
             let focus = persp_cam_frame.map_or([0.0, 0.0, 0.0], |(_, _, c, _)| c);
-            let light_eye = light0.position;
-            let (s_eye, s_center, s_up) = if light0.angles.iter().any(|a| a.abs() > 1e-4) {
-                camera_object_look_at(light_eye, light0.angles)
-            } else {
-                let to_focus = [
-                    focus[0] - light_eye[0],
-                    focus[1] - light_eye[1],
-                    focus[2] - light_eye[2],
-                ];
-                let up = if to_focus[0].abs() + to_focus[2].abs() < 1e-3 {
-                    [0.0, 0.0, 1.0]
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                (light_eye, focus, up)
-            };
-            let far_z = (light0.radius * 2.5).clamp(25.0, 5000.0);
-            let near_z = (far_z * 0.002).clamp(0.05, 2.0);
-            let s_proj = Mat4::perspective_wgpu_rh(90.0_f32.to_radians(), 1.0, near_z, far_z);
-            let s_view = Mat4::look_at_rh(s_eye, s_center, s_up);
-            shadow_matrix = Mat4::mul(s_proj, s_view);
+            let tile_scale = sm.tile_dim as f32 / sm.atlas_dim as f32;
+            let mut active_mask: u32 = 0;
+            let mut per_light_draws: [Vec<(&PreparedModelSubmesh, u32)>; 4] =
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            let mut slot_cursor: usize = 0;
 
-            let mut shadow_draws: Vec<(&PreparedModelSubmesh, u32)> = Vec::new();
+            for (light_idx, light) in self.lights.iter().take(4).enumerate() {
+                if !light.cast_shadow {
+                    continue;
+                }
+                let light_eye = light.position;
+                let (s_eye, s_center, s_up) = if light.angles.iter().any(|a| a.abs() > 1e-4) {
+                    camera_object_look_at(light_eye, light.angles)
+                } else {
+                    let to_focus = [
+                        focus[0] - light_eye[0],
+                        focus[1] - light_eye[1],
+                        focus[2] - light_eye[2],
+                    ];
+                    let up = if to_focus[0].abs() + to_focus[2].abs() < 1e-3 {
+                        [0.0, 0.0, 1.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    (light_eye, focus, up)
+                };
+                let far_z = (light.radius * 2.5).clamp(25.0, 5000.0);
+                let near_z = (far_z * 0.002).clamp(0.05, 2.0);
+                let s_proj = Mat4::perspective_wgpu_rh(90.0_f32.to_radians(), 1.0, near_z, far_z);
+                let s_view = Mat4::look_at_rh(s_eye, s_center, s_up);
+                let light_mat = Mat4::mul(s_proj, s_view);
+                shadow_matrices[light_idx] = light_mat;
+                active_mask |= 1u32 << light_idx;
+
+                for node in &self.nodes {
+                    let SceneNode::Model3D(m3d) = node else {
+                        continue;
+                    };
+                    if !m3d.cast_shadow || !m3d.visible.get() || m3d.alpha.get() <= 1e-4 {
+                        continue;
+                    }
+                    let o = m3d.origin.get();
+                    let a = m3d.angles.get();
+                    let s = m3d.scale.get();
+                    let local = Mat4::mul(
+                        Mat4::translate(o[0], o[1], o[2]),
+                        Mat4::mul(
+                            Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
+                            Mat4::scale(s[0], s[1], s[2]),
+                        ),
+                    );
+                    let model = Mat4::mul(m3d.parent_transform, local);
+                    let mvp = Mat4::mul(light_mat, model);
+                    for sub in &m3d.submeshes {
+                        if slot_cursor >= SHADOW_MAX_DRAWS {
+                            break;
+                        }
+                        let offset = (slot_cursor as u64) * SHADOW_UBO_STRIDE;
+                        slot_cursor += 1;
+                        gpu.queue().write_buffer(&sm.ubo, offset, mvp.as_bytes());
+                        per_light_draws[light_idx].push((sub, offset as u32));
+                    }
+                }
+            }
+
+            shadow_atlas_info = [
+                tile_scale,
+                tile_scale,
+                active_mask as f32,
+                1.0 / sm.atlas_dim as f32,
+            ];
+
+            if active_mask != 0 {
+                let mut s_enc =
+                    gpu.device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("scene-shadow-map-encoder"),
+                        });
+                {
+                    let mut rp = s_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("scene-shadow-map-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &sm.depth_tex.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &sm.depth_attach.view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rp.set_pipeline(&sm.pipeline);
+                    let td = sm.tile_dim;
+                    for (light_idx, draws) in per_light_draws.iter().enumerate() {
+                        if (active_mask & (1u32 << light_idx)) == 0 || draws.is_empty() {
+                            continue;
+                        }
+                        let vx = ((light_idx & 1) as u32) * td;
+                        let vy = (((light_idx >> 1) & 1) as u32) * td;
+                        rp.set_viewport(vx as f32, vy as f32, td as f32, td as f32, 0.0, 1.0);
+                        rp.set_scissor_rect(vx, vy, td, td);
+                        for (sub, dyn_off) in draws {
+                            rp.set_bind_group(0, &sm.bind_group, &[*dyn_off]);
+                            rp.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                            rp.set_index_buffer(
+                                sub.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint16,
+                            );
+                            rp.draw_indexed(0..sub.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                gpu.queue().submit(std::iter::once(s_enc.finish()));
+            }
+        }
+
+        // On-demand half-res screen-space ambient occlusion pass (`SCENESSAO=1`, 0 cost when off).
+        let ssao_texel = if let Some(ref ssao) = self.ssao_pass {
+            let mut ssao_draws: Vec<(&PreparedModelSubmesh, u32)> = Vec::new();
             for node in &self.nodes {
                 let SceneNode::Model3D(m3d) = node else {
                     continue;
                 };
-                if !m3d.cast_shadow || !m3d.visible.get() || m3d.alpha.get() <= 1e-4 {
+                if !m3d.visible.get() || m3d.alpha.get() <= 1e-4 {
                     continue;
                 }
                 let o = m3d.origin.get();
                 let a = m3d.angles.get();
                 let s = m3d.scale.get();
+                let px = o[0] + parallax_dx * m3d.parallax_depth[0];
+                let py = o[1] + parallax_dy * m3d.parallax_depth[1];
                 let local = Mat4::mul(
-                    Mat4::translate(o[0], o[1], o[2]),
+                    Mat4::translate(px, py, o[2]),
                     Mat4::mul(
                         Mat4::rotate_euler_xyz(a[0], a[1], a[2]),
                         Mat4::scale(s[0], s[1], s[2]),
                     ),
                 );
                 let model = Mat4::mul(m3d.parent_transform, local);
-                let mvp = Mat4::mul(shadow_matrix, model);
+                let mvp = Mat4::mul(vp, model);
                 for sub in &m3d.submeshes {
-                    let slot = shadow_draws.len();
+                    let slot = ssao_draws.len();
                     if slot >= SHADOW_MAX_DRAWS {
                         break;
                     }
                     let offset = (slot as u64) * SHADOW_UBO_STRIDE;
-                    gpu.queue().write_buffer(&sm.ubo, offset, mvp.as_bytes());
-                    shadow_draws.push((sub, offset as u32));
+                    gpu.queue()
+                        .write_buffer(&ssao.depth_ubo, offset, mvp.as_bytes());
+                    ssao_draws.push((sub, offset as u32));
                 }
             }
-
-            let mut s_enc = gpu
+            let mut ao_enc = gpu
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("scene-shadow-map-encoder"),
+                    label: Some("scene-ssao-encoder"),
                 });
             {
-                let mut rp = s_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene-shadow-map-pass"),
+                let mut rp = ao_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-ssao-depth-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &sm.depth_tex.view,
+                        view: &ssao.depth_tex.view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 1.0,
-                                g: 1.0,
-                                b: 1.0,
+                                r: 100000.0,
+                                g: 0.0,
+                                b: 0.0,
                                 a: 1.0,
                             }),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &sm.depth_attach.view,
+                        view: &ssao.depth_attach.view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Discard,
@@ -3775,16 +4244,44 @@ impl SceneRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&sm.pipeline);
-                for (sub, dyn_off) in &shadow_draws {
-                    rp.set_bind_group(0, &sm.bind_group, &[*dyn_off]);
+                rp.set_pipeline(&ssao.depth_pipeline);
+                for (sub, dyn_off) in &ssao_draws {
+                    rp.set_bind_group(0, &ssao.depth_bg, &[*dyn_off]);
                     rp.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
                     rp.set_index_buffer(sub.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                     rp.draw_indexed(0..sub.index_count, 0, 0..1);
                 }
             }
-            gpu.queue().submit(std::iter::once(s_enc.finish()));
-        }
+            {
+                // SAFETY: Fullscreen triangle (`0..3`) covers 100% of `ssao.ao_tex` with `REPLACE`.
+                let ao_load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
+                let mut rp = ao_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene-ssao-compute-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ssao.ao_tex.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: ao_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&ssao.ao_pipeline);
+                rp.set_bind_group(0, &ssao.ao_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            gpu.queue().submit(std::iter::once(ao_enc.finish()));
+            let ao_w = ssao.size.0 as f32;
+            let ao_h = ssao.size.1 as f32;
+            [ao_w, ao_h, vw / ao_w.max(1.0), vh / ao_h.max(1.0)]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
 
         // On-demand planar Y=0 floor reflection pass (only for 3D scenes with `"reflected": true` meshes).
         if let Some((ref ref_rt, ref ref_depth)) = self.reflection_target
@@ -3853,8 +4350,11 @@ impl SceneRenderer {
                         tex0_translation: [0.0, 0.0],
                         tex0_rotation: [1.0, 0.0, 0.0, 1.0],
                         lights: &self.lights,
-                        shadow_matrix,
+                        shadow_matrices,
+                        shadow_atlas_info,
+                        ssao_texel,
                         bones_std140: None,
+                        blend_weights: &[],
                         audio: &audio_snap_ref,
                     };
                     if let Some(ubo) = &sub.pass.vs_ubo {
@@ -4215,8 +4715,11 @@ impl SceneRenderer {
                         tex0_translation: ss_trans,
                         tex0_rotation: ss_rot,
                         lights: &self.lights,
-                        shadow_matrix,
+                        shadow_matrices,
+                        shadow_atlas_info,
+                        ssao_texel,
                         bones_std140: None,
+                        blend_weights: &[],
                         audio: &audio_snap,
                     };
                     let vs_bg = if let (Some(ubo), Some(bg)) = (&di.vs_ubo, &di.vs_bind_group) {
@@ -4449,8 +4952,11 @@ impl SceneRenderer {
                                 tex0_translation: [0.0, 0.0],
                                 tex0_rotation: [1.0, 0.0, 0.0, 1.0],
                                 lights: &self.lights,
-                                shadow_matrix,
+                                shadow_matrices,
+                                shadow_atlas_info,
+                                ssao_texel,
                                 bones_std140: bones_slice,
+                                blend_weights: &[],
                                 audio: &audio_snap,
                             };
                             if let Some(ubo) = &sub.pass.vs_ubo {
@@ -4789,8 +5295,11 @@ impl SceneRenderer {
                             [1.0, 0.0, 0.0, 1.0]
                         },
                         lights: &self.lights,
-                        shadow_matrix,
+                        shadow_matrices,
+                        shadow_atlas_info,
+                        ssao_texel,
                         bones_std140: bones_slice,
+                        blend_weights: &[],
                         audio: &audio_snap,
                     };
 
@@ -4941,6 +5450,118 @@ impl SceneRenderer {
                                 PassGeometry::NdcQuad => {
                                     rpass.set_vertex_buffer(0, self.ndc_quad_vb.slice(..));
                                     rpass.draw(0..6, 0..1);
+                                }
+                            }
+                            drop(rpass);
+                            // Composite `puppettexturechannels` onto `ping_a` immediately after
+                            // pass 0 (`base_pass`) and before downstream effects / skeletal warp.
+                            if pass_idx == 0 && !layer.secondary_puppets.is_empty() {
+                                let mut blend_weights_buf: Vec<f32> = Vec::new();
+                                if let Some(rig) = &layer.puppet_rig {
+                                    rig.evaluate_blend_weights(
+                                        time_sec,
+                                        &puppet_blend_overrides,
+                                        &mut blend_weights_buf,
+                                    );
+                                }
+                                if blend_weights_buf.iter().any(|&w| w > 1e-4) {
+                                    for ch in &layer.secondary_puppets {
+                                        let sub = &ch.submesh;
+                                        let cm_vp = [
+                                            ch.target_rt.texture_size.0 as f32,
+                                            ch.target_rt.texture_size.1 as f32,
+                                        ];
+                                        let sub_ctx = UniformEvalContext {
+                                            mvp: ch.ortho,
+                                            effect_mvp: ch.ortho,
+                                            model: Mat4::identity(),
+                                            normal_mat3: Mat4::identity().normal_mat3_std140(),
+                                            vp: ch.ortho,
+                                            eye_position,
+                                            view_right,
+                                            view_up,
+                                            view_forward,
+                                            color: [1.0, 1.0, 1.0],
+                                            brightness: 1.0,
+                                            alpha: 1.0,
+                                            time_sec,
+                                            viewport: cm_vp,
+                                            pointer: [mouse_x, 1.0 - mouse_y],
+                                            textures: &sub.pass.textures,
+                                            constants: &sub.pass.constants,
+                                            scripted_constants: &[],
+                                            ambient_color: self.ambient_color,
+                                            skylight_color: self.skylight_color,
+                                            fog_distance_color: self.fog_distance_color,
+                                            fog_distance_params: self.fog_distance_params,
+                                            tex0_translation: [0.0, 0.0],
+                                            tex0_rotation: [1.0, 0.0, 0.0, 1.0],
+                                            lights: &self.lights,
+                                            shadow_matrices,
+                                            shadow_atlas_info,
+                                            ssao_texel,
+                                            bones_std140: None,
+                                            blend_weights: &blend_weights_buf,
+                                            audio: &audio_snap,
+                                        };
+                                        if let Some(ubo) = &sub.pass.vs_ubo {
+                                            pack_uniform_buffer_into(
+                                                &sub.pass.vs_uniforms.uniforms,
+                                                sub.pass.vs_uniforms.buffer_size,
+                                                &sub_ctx,
+                                                &mut ubo_buf,
+                                            );
+                                            upload_ubo_if_changed(
+                                                gpu.queue(),
+                                                ubo,
+                                                &sub.pass.last_vs_ubo,
+                                                &ubo_buf,
+                                            );
+                                        }
+                                        if let Some(ubo) = &sub.pass.fs_ubo {
+                                            pack_uniform_buffer_into(
+                                                &sub.pass.fs_uniforms.uniforms,
+                                                sub.pass.fs_uniforms.buffer_size,
+                                                &sub_ctx,
+                                                &mut ubo_buf,
+                                            );
+                                            upload_ubo_if_changed(
+                                                gpu.queue(),
+                                                ubo,
+                                                &sub.pass.last_fs_ubo,
+                                                &ubo_buf,
+                                            );
+                                        }
+                                        let mut cm_pass = encoder.begin_render_pass(
+                                            &wgpu::RenderPassDescriptor {
+                                                label: Some("scene-puppet-channelmap-pass"),
+                                                color_attachments: &[Some(
+                                                    wgpu::RenderPassColorAttachment {
+                                                        view: &ch.target_rt.view,
+                                                        depth_slice: None,
+                                                        resolve_target: None,
+                                                        ops: wgpu::Operations {
+                                                            load: wgpu::LoadOp::Load,
+                                                            store: wgpu::StoreOp::Store,
+                                                        },
+                                                    },
+                                                )],
+                                                depth_stencil_attachment: None,
+                                                occlusion_query_set: None,
+                                                timestamp_writes: None,
+                                                multiview_mask: None,
+                                            },
+                                        );
+                                        cm_pass.set_pipeline(&sub.pass.pipeline);
+                                        cm_pass.set_bind_group(0, &sub.pass.vs_bind_group, &[]);
+                                        cm_pass.set_bind_group(1, &sub.pass.fs_bind_group, &[]);
+                                        cm_pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                                        cm_pass.set_index_buffer(
+                                            sub.index_buffer.slice(..),
+                                            wgpu::IndexFormat::Uint16,
+                                        );
+                                        cm_pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                                    }
                                 }
                             }
                         }
@@ -6491,6 +7112,7 @@ fn build_layer_effect_passes(
                 scripted_constants,
                 pass_format,
                 pass_blend,
+                wgpu::ColorWrites::ALL,
                 pass_depth,
                 // 2D image/compose layers can be horizontally or vertically mirrored via negative
                 // `scale` (e.g. `scale.x < 0`), flipping triangle winding — never backface-cull them.
@@ -6568,6 +7190,7 @@ fn build_layer_effect_passes(
                 Vec::new(),
                 final_output_format,
                 blend,
+                wgpu::ColorWrites::ALL,
                 final_depth,
                 None,
                 PassGeometry::LayerQuad,
@@ -6616,6 +7239,7 @@ fn compile_model3d_submesh_pass(
     has_depth: bool,
     fog_distance_enabled: bool,
     shadow_map_enabled: bool,
+    ssao_enabled: bool,
     rig: Option<&PuppetRig>,
     fallback_white: &Arc<GpuTexture>,
     stats: &mut LoadStats,
@@ -6627,7 +7251,7 @@ fn compile_model3d_submesh_pass(
     // Enable direct PBR lighting on 3D meshes unless explicitly disabled by the material.
     combos.entry("LIGHTING".to_string()).or_insert(1);
     combos.insert("REFLECTION".to_string(), 0);
-    combos.insert("SCENESSAO".to_string(), 0);
+    combos.insert("SCENESSAO".to_string(), i64::from(ssao_enabled));
     combos.insert("SOFTBLENDING".to_string(), 0);
     combos.insert("LIGHTS_SHADOW_MAPPING".to_string(), 0);
     combos.insert("LIGHTS_SHADOW_MAPPING_QUALITY".to_string(), 0);
@@ -6822,6 +7446,15 @@ fn compile_model3d_submesh_pass(
         }
     };
     let cull_str = mat_pass.cullmode.as_deref().or(Some("normal"));
+    let write_mask = if mat_pass
+        .alphawriting
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("disabled"))
+    {
+        wgpu::ColorWrites::COLOR
+    } else {
+        wgpu::ColorWrites::ALL
+    };
 
     build_compiled_pass(
         gpu.device(),
@@ -6834,6 +7467,7 @@ fn compile_model3d_submesh_pass(
         scripted_constants,
         target_format,
         blend,
+        write_mask,
         make_depth_stencil(has_depth, depth_write, depth_compare),
         cull_str,
         PassGeometry::PuppetMesh,
@@ -6881,6 +7515,16 @@ fn compile_material_pass(
         PassGeometry::NdcQuad
     });
 
+    let write_mask = if mat_pass
+        .alphawriting
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("disabled"))
+    {
+        wgpu::ColorWrites::COLOR
+    } else {
+        wgpu::ColorWrites::ALL
+    };
+
     build_compiled_pass(
         gpu.device(),
         label,
@@ -6892,6 +7536,7 @@ fn compile_material_pass(
         Vec::new(),
         target_format,
         blend,
+        write_mask,
         depth_stencil,
         mat_pass.cullmode.as_deref(),
         geometry,
@@ -6929,6 +7574,7 @@ fn build_compiled_pass(
     scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)>,
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
+    write_mask: wgpu::ColorWrites,
     depth_stencil: Option<wgpu::DepthStencilState>,
     cullmode: Option<&str>,
     geometry: PassGeometry,
@@ -7012,7 +7658,7 @@ fn build_compiled_pass(
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
                 blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
@@ -7080,13 +7726,19 @@ fn upload_ubo_if_changed(
     queue.write_buffer(ubo, 0, packed);
 }
 
-fn create_shadow_map_pass(gpu: &GpuContext) -> ShadowMapPass {
+fn create_shadow_map_pass(gpu: &GpuContext, shadow_light_count: usize) -> ShadowMapPass {
     let device = gpu.device();
+    let tile_dim = SHADOW_TILE_DIM;
+    let atlas_dim = if shadow_light_count > 1 {
+        tile_dim * 2
+    } else {
+        tile_dim
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene-shadow-map-rt"),
         size: wgpu::Extent3d {
-            width: SHADOW_MAP_DIM,
-            height: SHADOW_MAP_DIM,
+            width: atlas_dim,
+            height: atlas_dim,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -7111,8 +7763,8 @@ fn create_shadow_map_pass(gpu: &GpuContext) -> ShadowMapPass {
         texture,
         view,
         sampler,
-        texture_size: (SHADOW_MAP_DIM, SHADOW_MAP_DIM),
-        image_size: (SHADOW_MAP_DIM, SHADOW_MAP_DIM),
+        texture_size: (atlas_dim, atlas_dim),
+        image_size: (atlas_dim, atlas_dim),
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
         format: wgpu::TextureFormat::Rgba16Float,
@@ -7122,8 +7774,8 @@ fn create_shadow_map_pass(gpu: &GpuContext) -> ShadowMapPass {
     let d_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene-shadow-map-depth"),
         size: wgpu::Extent3d {
-            width: SHADOW_MAP_DIM,
-            height: SHADOW_MAP_DIM,
+            width: atlas_dim,
+            height: atlas_dim,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -7136,7 +7788,7 @@ fn create_shadow_map_pass(gpu: &GpuContext) -> ShadowMapPass {
     });
     let d_view = d_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_attach = DepthTarget {
-        size: (SHADOW_MAP_DIM, SHADOW_MAP_DIM),
+        size: (atlas_dim, atlas_dim),
         _texture: d_tex,
         view: d_view,
     };
@@ -7231,11 +7883,289 @@ fn create_shadow_map_pass(gpu: &GpuContext) -> ShadowMapPass {
         cache: None,
     });
     ShadowMapPass {
+        atlas_dim,
+        tile_dim,
         depth_tex,
         depth_attach,
         pipeline,
         ubo,
         bind_group,
+    }
+}
+
+fn create_ssao_pass(
+    gpu: &GpuContext,
+    size: (u32, u32),
+    strength: f32,
+    radius_px: f32,
+    bias: f32,
+) -> SsaoPass {
+    let device = gpu.device();
+    let (w, h) = (size.0.max(1), size.1.max(1));
+
+    let make_rg16_rt = |label: &str, filter: wgpu::FilterMode| -> Arc<GpuTexture> {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(&format!("{label}-sampler")),
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        Arc::new(GpuTexture {
+            texture,
+            view,
+            sampler,
+            texture_size: (w, h),
+            image_size: (w, h),
+            uv_scale: [1.0, 1.0],
+            is_bc_compressed: false,
+            format: wgpu::TextureFormat::Rgba16Float,
+            we_format_id: 0,
+        })
+    };
+
+    let depth_tex = make_rg16_rt("scene-ssao-depth-rt", wgpu::FilterMode::Nearest);
+    let ao_tex = make_rg16_rt("scene-ssao-ao-rt", wgpu::FilterMode::Linear);
+
+    let d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene-ssao-zbuf"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let d_view = d_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_attach = DepthTarget {
+        size: (w, h),
+        _texture: d_tex,
+        view: d_view,
+    };
+
+    let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene-ssao-depth-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: std::num::NonZeroU64::new(64),
+            },
+            count: None,
+        }],
+    });
+    let depth_ubo = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scene-ssao-depth-ubo"),
+        size: SHADOW_UBO_STRIDE * SHADOW_MAX_DRAWS as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene-ssao-depth-bg"),
+        layout: &depth_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &depth_ubo,
+                offset: 0,
+                size: std::num::NonZeroU64::new(64),
+            }),
+        }],
+    });
+    let depth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene-ssao-depth-shader"),
+        source: wgpu::ShaderSource::Wgsl(SSAO_DEPTH_WGSL.into()),
+    });
+    let depth_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene-ssao-depth-pl"),
+        bind_group_layouts: &[Some(&depth_bgl)],
+        immediate_size: 0,
+    });
+    let vert_attrs = [wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    }];
+    let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene-ssao-depth-rp"),
+        layout: Some(&depth_pl),
+        vertex: wgpu::VertexState {
+            module: &depth_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<SceneVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vert_attrs,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &depth_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let params_data: [f32; 8] = [
+        1.0 / w as f32,
+        1.0 / h as f32,
+        strength,
+        radius_px,
+        bias,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    let params_bytes: Vec<u8> = params_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let params_ubo = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scene-ssao-params-ubo"),
+        size: params_bytes.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue().write_buffer(&params_ubo, 0, &params_bytes);
+
+    let ao_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene-ssao-ao-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(32),
+                },
+                count: None,
+            },
+        ],
+    });
+    let ao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene-ssao-ao-bg"),
+        layout: &ao_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&depth_tex.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&depth_tex.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: params_ubo.as_entire_binding(),
+            },
+        ],
+    });
+    let ao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene-ssao-ao-shader"),
+        source: wgpu::ShaderSource::Wgsl(SSAO_COMPUTE_WGSL.into()),
+    });
+    let ao_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene-ssao-ao-pl"),
+        bind_group_layouts: &[Some(&ao_bgl)],
+        immediate_size: 0,
+    });
+    let ao_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene-ssao-ao-rp"),
+        layout: Some(&ao_pl),
+        vertex: wgpu::VertexState {
+            module: &ao_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &ao_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    SsaoPass {
+        size: (w, h),
+        depth_tex,
+        depth_attach,
+        depth_pipeline,
+        depth_ubo,
+        depth_bg,
+        ao_tex,
+        ao_pipeline,
+        ao_bg,
     }
 }
 
@@ -7701,8 +8631,11 @@ struct UniformEvalContext<'a> {
     tex0_translation: [f32; 2],
     tex0_rotation: [f32; 4],
     lights: &'a [SceneLight],
-    shadow_matrix: Mat4,
+    shadow_matrices: [Mat4; 4],
+    shadow_atlas_info: [f32; 4],
+    ssao_texel: [f32; 4],
     bones_std140: Option<&'a [u8]>,
+    blend_weights: &'a [f32],
     audio: &'a AudioSpectrumSnapshot,
 }
 
@@ -7731,7 +8664,21 @@ fn pack_uniform_buffer_into(
             "g_ViewProjectionMatrix" | "g_AltViewProjectionMatrix" => {
                 write_bytes(buf, off, ctx.vp.as_bytes())
             }
-            "g_ShadowMatrix" => write_bytes(buf, off, ctx.shadow_matrix.as_bytes()),
+            "g_ShadowMatrix" => write_bytes(buf, off, ctx.shadow_matrices[0].as_bytes()),
+            "g_ShadowMatrices" => {
+                let slots = (u.size as usize / 64).min(4);
+                for (i, mat) in ctx.shadow_matrices.iter().enumerate().take(slots) {
+                    write_bytes(buf, off + i * 64, mat.as_bytes());
+                }
+            }
+            "g_ShadowAtlasInfo" => write_f32s(buf, off, &ctx.shadow_atlas_info),
+            "g_TextureSSAOTexel" => write_f32s(buf, off, &ctx.ssao_texel),
+            "g_BlendMap" => {
+                let cap = (u.size as usize / 4).min(ctx.blend_weights.len());
+                if cap > 0 {
+                    write_f32s(buf, off, &ctx.blend_weights[..cap]);
+                }
+            }
             "g_EyePosition" => write_f32s(buf, off, &ctx.eye_position),
             "g_ViewRight" | "g_OrientationRight" => write_f32s(buf, off, &ctx.view_right),
             "g_ViewUp" | "g_OrientationUp" => write_f32s(buf, off, &ctx.view_up),
@@ -8089,11 +9036,14 @@ fn create_stage_bind_group_with_layout(
         });
     }
     for s in &shader.samplers {
-        let slot = s
-            .name
-            .strip_prefix("g_Texture")
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0);
+        let slot = if s.name == "g_TextureSSAO" {
+            8
+        } else {
+            s.name
+                .strip_prefix("g_Texture")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
         let tex = layer_textures.get(slot).unwrap_or(fallback_white);
         bg_entries.push(wgpu::BindGroupEntry {
             binding: s.texture_binding,
@@ -9515,8 +10465,18 @@ void main() {
         let cfg = GpuContextConfig::default();
         let instance = GpuContext::create_instance(cfg);
         let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
-        let sm = create_shadow_map_pass(&gpu);
-        assert_eq!(sm.depth_tex.texture_size, (SHADOW_MAP_DIM, SHADOW_MAP_DIM));
+        let sm1 = create_shadow_map_pass(&gpu, 1);
+        assert_eq!(
+            sm1.depth_tex.texture_size,
+            (SHADOW_TILE_DIM, SHADOW_TILE_DIM)
+        );
+        let sm4 = create_shadow_map_pass(&gpu, 3);
+        assert_eq!(
+            sm4.depth_tex.texture_size,
+            (SHADOW_TILE_DIM * 2, SHADOW_TILE_DIM * 2)
+        );
+        let ssao = create_ssao_pass(&gpu, (320, 180), 1.0, 12.0, 0.02);
+        assert_eq!(ssao.ao_tex.texture_size, (320, 180));
 
         let vert = r#"
 uniform mat4 g_ModelMatrix;
@@ -9548,12 +10508,55 @@ void main() {
         let (_vs, fs) = translate_we_shader_pair(vert, frag, &combos, |_| None)
             .expect("shadow shader compiles");
         assert!(
-            fs.uniforms.iter().any(|u| u.name == "g_ShadowMatrix"),
-            "g_ShadowMatrix uniform should be reflected"
+            fs.uniforms.iter().any(|u| u.name == "g_ShadowMatrices"),
+            "g_ShadowMatrices uniform should be reflected"
+        );
+        assert!(
+            fs.uniforms.iter().any(|u| u.name == "g_ShadowAtlasInfo"),
+            "g_ShadowAtlasInfo uniform should be reflected"
         );
         assert!(
             fs.samplers.iter().any(|s| s.name == "g_Texture7"),
             "g_Texture7 shadow atlas sampler should be reflected"
+        );
+    }
+
+    #[test]
+    fn puppet_channelmap_shader_and_blend_weights_pack_cleanly() {
+        let vert = r#"
+// [COMBO] {"combo":"BLENDROWCOUNT","default":1}
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_BlendMap[BLENDROWCOUNT];
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute uint4 a_BlendIndices;
+varying vec3 v_TexCoordBlend;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoordBlend = vec3(a_TexCoordVec4.xy, g_BlendMap[0].x);
+}
+"#;
+        let frag = r#"
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec3 v_TexCoordBlend;
+void main() {
+    vec4 albedo = texSample2D(g_Texture0, v_TexCoordBlend.xy);
+    albedo.rgb *= g_Color4 * max(1.0, v_TexCoordBlend.z);
+    gl_FragColor = albedo;
+}
+"#;
+        let mut combos = BTreeMap::new();
+        combos.insert("BLENDROWCOUNT".to_string(), 1);
+        let (vs, fs) = translate_we_shader_pair(vert, frag, &combos, |_| None)
+            .expect("puppettexturechannels-like shader compiles");
+        assert!(
+            vs.uniforms.iter().any(|u| u.name == "g_BlendMap"),
+            "g_BlendMap uniform should be reflected"
+        );
+        assert!(
+            fs.samplers.iter().any(|s| s.name == "g_Texture0"),
+            "g_Texture0 sampler should be reflected"
         );
     }
 }

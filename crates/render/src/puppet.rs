@@ -216,6 +216,64 @@ impl PuppetRig {
         self.layers.iter().map(|l| l.source_index).collect()
     }
 
+    /// Evaluates active blend-channel curves (`MDLA extra_tracks`) across active animation layers
+    /// for `puppettexturechannels` (`uniform vec4 g_BlendMap[BLENDROWCOUNT]`), writing
+    /// `4 * ceil(channels / 4)` floats into `out`.
+    pub fn evaluate_blend_weights(
+        &self,
+        time_sec: f32,
+        blend_overrides: &[Option<f32>],
+        out: &mut Vec<f32>,
+    ) {
+        let max_channels = self
+            .animations
+            .values()
+            .map(|a| a.extra_tracks.len())
+            .max()
+            .unwrap_or(0);
+        let padded = max_channels.max(1).div_ceil(4) * 4;
+        out.clear();
+        out.resize(padded, 0.0);
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let Some(clip) = self.animations.get(&layer.animation_id) else {
+                continue;
+            };
+            if clip.extra_tracks.is_empty() {
+                continue;
+            }
+            let weight = blend_overrides
+                .get(layer_idx)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| layer.blend.eval(time_sec))
+                .clamp(0.0, 1.0);
+            if weight <= 1e-5 {
+                continue;
+            }
+            let raw_frame = time_sec * layer.rate * clip.fps.max(0.0);
+            let frame = if clip.frame_count > 0 {
+                wrap_frame(raw_frame, clip.frame_count as f32, clip.mode)
+            } else {
+                0.0
+            };
+            for (ch_idx, track) in clip.extra_tracks.iter().enumerate() {
+                if track.is_empty() || ch_idx >= out.len() {
+                    continue;
+                }
+                let idx0 = (frame.floor().max(0.0) as usize).min(track.len() - 1);
+                let idx1 = (idx0 + 1).min(track.len() - 1);
+                let frac = (frame - frame.floor()).clamp(0.0, 1.0);
+                let sample = track[idx0] + (track[idx1] - track[idx0]) * frac;
+                if layer.additive {
+                    out[ch_idx] += sample * weight;
+                } else {
+                    out[ch_idx] = out[ch_idx] + (sample - out[ch_idx]) * weight;
+                }
+            }
+        }
+    }
+
     /// Evaluates all bone skinning matrices at `time_sec` and returns them packed as
     /// GLSL `std140` `mat4x3[BONECOUNT]` (`64 * bone_count` bytes).
     #[must_use]
@@ -710,5 +768,53 @@ mod tests {
         for i in 0..16 {
             assert!((prod[i] - id[i]).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn evaluate_blend_weights_samples_extra_tracks_with_interpolation() {
+        let mut anims = HashMap::new();
+        anims.insert(
+            100,
+            MdlAnimation {
+                id: 100,
+                name: "Blink".to_string(),
+                mode: MdlAnimationMode::Loop,
+                fps: 10.0,
+                frame_count: 2,
+                bone_tracks: Vec::new(),
+                extra_tracks: vec![vec![1.0, 0.5, 0.0]],
+            },
+        );
+        let rig = PuppetRig {
+            parents: vec![-1],
+            inv_bind_world: vec![identity_mat4()],
+            default_local_trs: vec![BoneTrs::default()],
+            animations: anims,
+            layers: vec![PuppetAnimLayer {
+                source_index: 0,
+                animation_id: 100,
+                additive: false,
+                rate: 1.0,
+                blend: BlendCurve::Constant(1.0),
+            }],
+            scratch: RefCell::new(PuppetScratch {
+                cur_trs: vec![BoneTrs::default()],
+                local_mats: vec![identity_mat4()],
+                world_pose: vec![identity_mat4()],
+                visit_state: vec![0],
+                out_bytes: vec![0; 64],
+            }),
+        };
+
+        let mut weights = Vec::new();
+        rig.evaluate_blend_weights(0.0, &[], &mut weights);
+        assert_eq!(weights.len(), 4);
+        assert!((weights[0] - 1.0).abs() < 1e-5);
+
+        rig.evaluate_blend_weights(0.05, &[], &mut weights);
+        assert!((weights[0] - 0.75).abs() < 1e-5);
+
+        rig.evaluate_blend_weights(0.1, &[Some(0.5)], &mut weights);
+        assert!((weights[0] - 0.25).abs() < 1e-5);
     }
 }

@@ -1,9 +1,13 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: `v1.0.5` Self-Contained LGPL `libmpv-2.dll` + Static-CRT Release, Zero-Worker-Error Hardening, Smooth UI & Single-Instance** — Complete & Published!
+- **Milestone: Final Deferred Graphics Parity (Puppet Texture Channelmaps, 4-Light Shadow Atlas & On-Demand `SCENESSAO`)** — Complete!
 
 ## Completed
+- **Final Deferred Graphics Parity (`puppettexturechannels`, 4-Light Shadow Atlas & On-Demand `SCENESSAO`)**:
+  - **Multi-Submesh Puppet Texture Channelmaps (`crates/render/src/{puppet,scene_renderer,we_shader}.rs`, `crates/scene/src/material.rs`)**: Implemented `PuppetRig::evaluate_blend_weights` sampling `MDLA extra_tracks` blend-channel curves across active `animationlayers` into `uniform vec4 g_BlendMap[BLENDROWCOUNT]`, added `MaterialPass.alphawriting` (`ColorWrites::COLOR` when `"disabled"`), added `vec3 *= vec4` uniform narrowing in `we_shader.rs` for WE's `puppettexturechannels.frag`, and wired `MdlFile::submeshes[1..]` to composite in texture space onto `ping_a` (`LoadOp::Load`, skipped automatically when all channel weights `<= 1e-4`) right before downstream effects and skeletal deformation. Visually verified on `3085606089` (*Stray Feline*): `we_translated=22, fallback=0, skipped=0` — crisp open eyes at `t=2.0s` and pixel-aligned hand-painted closed eyelid blinks at `t=0.0s`.
+  - **4-Light Real-Time 3D Shadow Atlas (`crates/render/src/{scene_renderer,we_shader}.rs`)**: Upgraded `ShadowMapPass` and `CLEAN_ROOM_LIGHTING_V1_GLSL` to support up to 4 simultaneous `castshadow: true` lights (`1024×1024` single tile for 1 light, `2048×2048` 2×2 quadrant atlas for 2–4 lights rendered in one `RenderPass` via `set_viewport` + `set_scissor_rect`), evaluating per-light 9-tap PCF shadows via `g_ShadowMatrices[4]` + `g_ShadowAtlasInfo`. Zero VRAM/GPU cost on 2D scenes or 3D scenes without shadow-casting lights.
+  - **On-Demand Half-Resolution `SCENESSAO` (`crates/scene/src/scene.rs`, `crates/render/src/scene_renderer.rs`)**: Parsed `general.ssao`, `ssaostrength`, `ssaoradius`, and `ssaobias`; implemented `SsaoPass` (`SSAO_DEPTH_WGSL` clip-`w` pre-pass + `SSAO_COMPUTE_WGSL` 8-tap spiral AO writing `(visibility, sqrt(clip_w))` in `.rg` matching WE's `common_scene_ssao.h` bilateral upsample contract) bound to `g_TextureSSAO` (slot `8`) and `g_TextureSSAOTexel`, strictly allocated only when a 3D scene enables `ssao: true` (`0` bytes VRAM / `0` GPU passes otherwise).
 - **`v1.0.5` Self-Contained Release, UI Responsiveness & Thumbnail Lock**:
   - **100% Self-Contained Windows Binaries (`+crt-static` + LGPL `bin/libmpv-2.dll`)**: Enabled static MSVC CRT (`-C target-feature=+crt-static`) in release builds (`frame-rust.exe` & `bin/frame-tools.exe` import **0** `VCRUNTIME140`/`MSVCP140` DLLs) and bundled verified LGPL-2.1 `bin/libmpv-2.dll` (`zhongfly/mpv-winbuild`, `-Dgpl=false`, `vo=gpu-next`, `hwdec=d3d11va` verified live on 4K MP4) + `THIRD_PARTY_NOTICES.txt`.
   - **Bulletproof Thumbnail Grid (`styles.css`, `app.js`, `ipc.rs`)**: Locked `.wp-card` / `.wp-card-media-slot` / `.wp-card-img` with `position: absolute; inset: 0; min-width: 0; min-height: 0; contain: layout paint style`, added `?v=<len>_<mtime>` preview cache fingerprints and 1-shot `onerror` retry, and preserved keyed `libraryCardCache` DOM reconciliation.
@@ -133,9 +137,8 @@
 
 ## Next Up
 1. Gather real-world user feedback on `v1.0.5` across diverse hardware and Workshop wallpapers.
-2. Optional future graphics polish: multi-light shadow atlases, `SCENESSAO`, and secondary puppet channelmap passes.
+2. Package & publish next release when requested by the owner.
 
 ## Known Bugs & Open Risks
-- **Still deferred (explicitly reported, never silent)**:
-  - **Screen-space ambient occlusion (`SCENESSAO`) & multi-light shadow atlases**: Primary shadow-casting light uses real-time `1024×1024` 9-tap PCF shadow maps (`FRAME_SHADOW_MAP`); multi-light shadow atlases and `SCENESSAO` remain disabled (`0`).
-  - **Puppet secondary channelmap pass (`puppettexturechannels`, e.g., `Cat 5_channelmap.json`)**: parsed into `MdlFile::submeshes[1]`, deferred (eye blinking on `3085606089` already animates via `Blink Puppet` skeletal rig).
+- No deferred graphics features remain; all planned Scene, Video, Web, Application, Audio, SceneScript, Particle, Puppet (including `puppettexturechannels`), 3D PBR/Shadow Atlas, and `SCENESSAO` pipelines are implemented.
+- Ongoing real-world parity verification against diverse Workshop shaders and hardware configurations continues as new wallpapers are tested.

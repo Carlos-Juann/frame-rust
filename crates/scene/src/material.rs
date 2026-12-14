@@ -84,6 +84,9 @@ pub struct MaterialPass {
     /// Blend mode (`normal`, `additive`, `translucent`, `multiply`, `screen`, ...).
     #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub blending: Option<String>,
+    /// Optional alpha-channel write toggle (`"disabled"` -> `ColorWrites::COLOR`).
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub alphawriting: Option<String>,
     /// Face culling mode (`nocull`, `normal`, ...).
     #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub cullmode: Option<String>,

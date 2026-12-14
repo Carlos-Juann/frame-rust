@@ -419,6 +419,18 @@ pub struct SceneGeneral {
     /// Distance fog density at end distance (`0.0..1.0`).
     #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub fogdistanceenddensity: Option<f32>,
+    /// Enable screen-space ambient occlusion (`SCENESSAO`).
+    #[serde(default)]
+    pub ssao: Option<DynamicValue>,
+    /// SSAO occlusion strength (`default: 1.0`).
+    #[serde(default)]
+    pub ssaostrength: Option<DynamicValue>,
+    /// SSAO sampling radius in view/world units.
+    #[serde(default)]
+    pub ssaoradius: Option<DynamicValue>,
+    /// SSAO depth bias preventing self-occlusion.
+    #[serde(default)]
+    pub ssaobias: Option<DynamicValue>,
     /// Any unmodeled `general` fields.
     #[serde(flatten)]
     pub unknown_fields: BTreeMap<String, Value>,
