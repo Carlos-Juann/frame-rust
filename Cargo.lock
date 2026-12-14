@@ -757,6 +757,7 @@ version = "1.0.5"
 dependencies = [
  "frame-desktop-host",
  "frame-scene",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",

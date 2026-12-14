@@ -807,6 +807,33 @@
   // Persistent DOM cache keyed by stable wallpaper key (`wp_<16-hex>`) so adding/updating
   // wallpapers while the app is open NEVER tears down, reloads, or scrambles existing thumbnails.
   const libraryCardCache = new Map();
+  let hoveredAnimCard = null;
+  let hoverAnimTimer = null;
+
+  function stopHoverAnimation(card) {
+    if (hoverAnimTimer) {
+      clearTimeout(hoverAnimTimer);
+      hoverAnimTimer = null;
+    }
+    const target = card || hoveredAnimCard;
+    if (!target) return;
+    const refs = target._refs;
+    if (refs && refs.img && refs.thumbUrl && refs.img.src !== refs.thumbUrl) {
+      refs.img.src = refs.thumbUrl;
+    }
+    if (hoveredAnimCard === target) hoveredAnimCard = null;
+  }
+
+  function updateCardSelection(prevKey, nextKey) {
+    if (prevKey && prevKey !== nextKey) {
+      const oldCard = libraryCardCache.get(prevKey);
+      if (oldCard) oldCard.classList.remove("is-selected");
+    }
+    if (nextKey) {
+      const newCard = libraryCardCache.get(nextKey);
+      if (newCard) newCard.classList.add("is-selected");
+    }
+  }
 
   function createWallpaperCard(wp) {
     const card = document.createElement("div");
@@ -839,12 +866,38 @@
     footer.appendChild(titleEl);
     card.appendChild(footer);
 
+    // Animate GIF previews ONLY on the single card currently hovered (after 140ms debounce
+    // so rapid scrolling across 100+ cards never triggers unnecessary GIF decodes).
+    card.addEventListener("mouseenter", () => {
+      const cur = card._wpData;
+      const refs = card._refs;
+      if (!cur || !cur.previewIsAnimated || !cur.previewUrl || !refs || !refs.img) return;
+      stopHoverAnimation();
+      hoverAnimTimer = setTimeout(() => {
+        hoverAnimTimer = null;
+        if (card.matches(":hover") && card._refs && card._refs.img && cur.previewUrl) {
+          hoveredAnimCard = card;
+          card._refs.img.src = cur.previewUrl;
+        }
+      }, 140);
+    });
+    card.addEventListener("mouseleave", () => {
+      if (hoverAnimTimer) {
+        clearTimeout(hoverAnimTimer);
+        hoverAnimTimer = null;
+      }
+      if (hoveredAnimCard === card) {
+        stopHoverAnimation(card);
+      }
+    });
+
     card.addEventListener("click", () => {
       const cur = card._wpData;
       if (cur && state.selectedKey !== cur.key) {
+        const prevKey = state.selectedKey;
         state.selectedKey = cur.key;
         resetDraftFromSelected();
-        renderGrid();
+        updateCardSelection(prevKey, cur.key);
         renderInspector();
       }
     });
@@ -852,7 +905,9 @@
     card.addEventListener("dblclick", () => {
       const cur = card._wpData;
       if (cur) {
+        const prevKey = state.selectedKey;
         state.selectedKey = cur.key;
+        updateCardSelection(prevKey, cur.key);
         applySelectedWallpaper(true);
       }
     });
@@ -862,15 +917,25 @@
       if (!cur) return;
       e.preventDefault();
       e.stopPropagation();
+      const prevKey = state.selectedKey;
       state.selectedKey = cur.key;
       state.ctxTargetKey = cur.key;
       resetDraftFromSelected();
-      renderGrid();
+      updateCardSelection(prevKey, cur.key);
       renderInspector();
       openContextMenu(e.clientX, e.clientY, cur);
     });
 
-    card._refs = { mediaSlot, favBtn, liveDot, titleEl, previewUrl: null, placeholderType: null };
+    card._refs = {
+      mediaSlot,
+      favBtn,
+      liveDot,
+      titleEl,
+      img: null,
+      thumbUrl: null,
+      previewUrl: null,
+      placeholderType: null,
+    };
     return card;
   }
 
@@ -879,35 +944,45 @@
     const { mediaSlot, favBtn, liveDot, titleEl } = card._refs;
     card.classList.toggle("is-selected", wp.key === state.selectedKey);
 
-    if (wp.previewUrl) {
-      if (card._refs.previewUrl !== wp.previewUrl) {
+    const staticUrl = wp.previewThumbUrl || wp.previewUrl || null;
+    if (staticUrl) {
+      if (card._refs.thumbUrl !== staticUrl) {
+        if (hoveredAnimCard === card) stopHoverAnimation(card);
         mediaSlot.innerHTML = "";
         const img = document.createElement("img");
         img.className = "wp-card-img";
+        img.loading = "lazy";
         img.decoding = "async";
         img.alt = wp.title;
         img.addEventListener("error", () => {
           if (!img.dataset.retried) {
             img.dataset.retried = "1";
             setTimeout(() => {
-              if (card._refs.previewUrl === wp.previewUrl) {
-                const sep = wp.previewUrl.includes("?") ? "&" : "?";
-                img.src = `${wp.previewUrl}${sep}r=${Date.now()}`;
+              if (card._refs.thumbUrl === staticUrl) {
+                const sep = staticUrl.includes("?") ? "&" : "?";
+                img.src = `${staticUrl}${sep}r=${Date.now()}`;
               }
             }, 1200);
           }
         });
-        img.src = wp.previewUrl;
+        img.src = staticUrl;
         mediaSlot.appendChild(img);
-        card._refs.previewUrl = wp.previewUrl;
+        card._refs.img = img;
+        card._refs.thumbUrl = staticUrl;
+        card._refs.previewUrl = wp.previewUrl || null;
         card._refs.placeholderType = null;
+      } else {
+        card._refs.previewUrl = wp.previewUrl || null;
       }
-    } else if (card._refs.placeholderType !== wp.wallpaperType || card._refs.previewUrl !== null) {
+    } else if (card._refs.placeholderType !== wp.wallpaperType || card._refs.thumbUrl !== null) {
+      if (hoveredAnimCard === card) stopHoverAnimation(card);
       mediaSlot.innerHTML = "";
       const ph = document.createElement("div");
       ph.className = "wp-card-placeholder";
       ph.textContent = wp.wallpaperType;
       mediaSlot.appendChild(ph);
+      card._refs.img = null;
+      card._refs.thumbUrl = null;
       card._refs.previewUrl = null;
       card._refs.placeholderType = wp.wallpaperType;
     }
@@ -1053,8 +1128,13 @@
       card.appendChild(footer);
 
       card.addEventListener("click", () => {
-        ws.selectedId = item.id;
-        renderWorkshop();
+        if (ws.selectedId !== item.id) {
+          ws.selectedId = item.id;
+          for (const el of grid.children) {
+            el.classList.toggle("is-selected", el === card);
+          }
+          renderWorkshopInspector();
+        }
       });
 
       card.addEventListener("dblclick", () => {
@@ -2020,6 +2100,11 @@
         e.preventDefault();
         post({ cmd: "togglePause" });
       }
+    });
+
+    window.addEventListener("blur", () => stopHoverAnimation());
+    document.querySelectorAll(".grid-scroll").forEach((el) => {
+      el.addEventListener("scroll", () => stopHoverAnimation(), { passive: true });
     });
 
     window.addEventListener("resize", () => {

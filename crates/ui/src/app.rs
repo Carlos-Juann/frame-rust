@@ -17,7 +17,10 @@ use frame_desktop_host::{
 use frame_scene::{AppSettings, normalize_wallpaper_key, scan_wallpaper_library};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{
+    MemoryUsageLevel, Rect, Theme, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows,
+};
 
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
 use crate::instance::SingleInstanceGuard;
@@ -95,14 +98,22 @@ impl Drop for ComApartmentGuard {
 
 /// Active WebView2 UI window session.
 ///
-/// Field drop order is critical: `webview` MUST drop before `window` so WebView2 detaches
-/// cleanly before the parent Win32 HWND is destroyed. Dropping `UiSession` frees 100% of
-/// UI browser memory while the tray icon and live wallpaper worker remain running.
+/// Field drop order is critical: `webview` MUST drop before `_web_context` and `window` so
+/// WebView2 detaches cleanly before the parent Win32 HWND is destroyed. Dropping `UiSession`
+/// frees 100% of UI browser memory while the tray icon and live wallpaper worker remain running.
 struct UiSession {
     webview: Rc<WebView>,
+    _web_context: WebContext,
     window: UiWindow,
     webview_visible: bool,
     last_bounds: (u32, u32),
+}
+
+fn ui_webview_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("webview-ui")
 }
 
 impl Drop for UiSession {
@@ -125,11 +136,28 @@ impl UiSession {
             size: PhysicalSize::new(w, h).into(),
         };
 
-        let webview = WebViewBuilder::new()
+        let data_dir = ui_webview_data_dir();
+        let _ = std::fs::create_dir_all(&data_dir);
+        let mut web_context = WebContext::new(Some(data_dir));
+
+        let ui_browser_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-sync \
+             --disable-default-apps \
+             --disable-extensions \
+             --disable-speech-api \
+             --js-flags=--max-old-space-size=128";
+
+        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(bounds)
-            .with_background_color((32, 32, 32, 255))
+            .with_background_color((28, 31, 36, 255))
             .with_devtools(devtools)
+            .with_default_context_menus(devtools)
+            .with_browser_accelerator_keys(devtools)
+            .with_theme(Theme::Dark)
             .with_https_scheme(true)
+            .with_additional_browser_args(ui_browser_args)
             .with_custom_protocol(UI_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_ui_request(&previews, &req)
             })
@@ -161,6 +189,7 @@ impl UiSession {
 
         Ok(Self {
             webview,
+            _web_context: web_context,
             window,
             webview_visible: true,
             last_bounds: (w, h),
@@ -172,6 +201,8 @@ impl UiSession {
             WindowSyncEvent::Minimized => {
                 if self.webview_visible {
                     let _ = self.webview.set_visible(false);
+                    let _ = self.webview.set_memory_usage_level(MemoryUsageLevel::Low);
+                    trim_process_working_set();
                     self.webview_visible = false;
                 }
             }
@@ -179,6 +210,9 @@ impl UiSession {
                 let became_visible = !self.webview_visible;
                 let size_changed = self.last_bounds != (width, height);
                 if became_visible {
+                    let _ = self
+                        .webview
+                        .set_memory_usage_level(MemoryUsageLevel::Normal);
                     let _ = self.webview.set_visible(true);
                     self.webview_visible = true;
                 }

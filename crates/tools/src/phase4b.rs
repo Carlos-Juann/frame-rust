@@ -471,6 +471,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut last_pause_check = Instant::now();
     let mut rendered_frames = 0u64;
     let mut paused_ticks = 0u64;
+    let mut was_all_paused = false;
     let mut next_frame = Instant::now();
     let mut prev_lbutton_down = false;
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
@@ -583,14 +584,22 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 let _ = bundle.renderer.take_sound_specs();
             }
             if manual_paused || ev.all_monitors_paused() {
+                if !was_all_paused {
+                    was_all_paused = true;
+                    // Drain in-flight GPU work and trim working set once on pause transition
+                    // so fullscreen games get maximum free RAM/VRAM immediately.
+                    bundle.gpu.wait_idle();
+                    trim_process_working_set();
+                }
                 if let Some(ref mut sp) = sound_player {
                     sp.set_paused(true);
                 }
                 paused_ticks += 1;
-                host.wait_for_events(250);
+                host.wait_for_events(500);
                 next_frame = Instant::now();
                 continue;
             }
+            was_all_paused = false;
 
             if now >= next_frame {
                 break ev;

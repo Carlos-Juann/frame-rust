@@ -258,8 +258,12 @@ pub struct UiWallpaperItem {
     pub path: String,
     /// Normalized lowercase path key for matching assignments.
     pub norm_key: String,
-    /// Custom-protocol URL for `preview.gif` / `preview.jpg`, if available.
+    /// Custom-protocol URL for full-res / animated `preview.gif` / `preview.jpg`, if available.
     pub preview_url: Option<String>,
+    /// Custom-protocol URL for cached static JPEG grid thumbnail (`?mode=thumb`).
+    pub preview_thumb_url: Option<String>,
+    /// Whether the underlying preview file is animated (e.g. `.gif`, `.webp`), enabling hover-only playback.
+    pub preview_is_animated: bool,
     /// Whether this wallpaper supports audio reactivity.
     pub audio_reactive: bool,
     /// Whether this wallpaper supports media/SMTC integration.
@@ -397,11 +401,22 @@ pub fn build_library_items(
     for entry in &scan.entries {
         let norm_key = normalize_wallpaper_key(&entry.dir);
         let key = stable_wallpaper_key(&norm_key);
-        let preview_url = entry.preview_path.as_ref().map(|p| {
-            previews.insert(key.clone(), p.clone());
-            format_preview_url(&key, p)
-        });
-        let item = wallpaper_entry_to_ui(&key, entry, preview_url, settings);
+        let (preview_url, preview_thumb_url, preview_is_animated) =
+            if let Some(p) = entry.preview_path.as_ref() {
+                previews.insert(key.clone(), p.clone());
+                let (full, thumb, anim) = format_preview_urls(&key, p);
+                (Some(full), Some(thumb), anim)
+            } else {
+                (None, None, false)
+            };
+        let item = wallpaper_entry_to_ui(
+            &key,
+            entry,
+            preview_url,
+            preview_thumb_url,
+            preview_is_animated,
+            settings,
+        );
         seen_norm.insert(item.norm_key.clone());
         items.push(item);
     }
@@ -424,9 +439,9 @@ pub fn build_library_items(
     (items, previews)
 }
 
-/// Formats a cache-busted preview URL using file length + modified timestamp so
-/// freshly written Steam previews reload automatically while unchanged previews stay cached.
-fn format_preview_url(key: &str, path: &Path) -> String {
+/// Formats cache-busted `(full_url, thumb_url, is_animated)` preview URLs using file length +
+/// modified timestamp so unchanged thumbnails hit WebView2's immutable cache cleanly.
+fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
     let stamp = std::fs::metadata(path).ok().map(|m| {
         let mtime = m
             .modified()
@@ -435,9 +450,21 @@ fn format_preview_url(key: &str, path: &Path) -> String {
             .map_or(0, |d| d.as_secs());
         format!("{}_{}", m.len(), mtime)
     });
+    let is_animated = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"));
     match stamp {
-        Some(v) => format!("https://frameui.localhost/preview/{key}?v={v}"),
-        None => format!("https://frameui.localhost/preview/{key}"),
+        Some(v) => (
+            format!("https://frameui.localhost/preview/{key}?v={v}"),
+            format!("https://frameui.localhost/preview/{key}?mode=thumb&v={v}"),
+            is_animated,
+        ),
+        None => (
+            format!("https://frameui.localhost/preview/{key}"),
+            format!("https://frameui.localhost/preview/{key}?mode=thumb"),
+            is_animated,
+        ),
     }
 }
 
@@ -500,10 +527,13 @@ fn imported_path_to_ui(
                     .map(|f| path.join(f))
                     .find(|p| p.is_file())
             });
-        let preview_url = preview_path.map(|p| {
+        let (preview_url, preview_thumb_url, preview_is_animated) = if let Some(p) = preview_path {
             previews.insert(key.to_string(), p.clone());
-            format_preview_url(key, &p)
-        });
+            let (full, thumb, anim) = format_preview_urls(key, &p);
+            (Some(full), Some(thumb), anim)
+        } else {
+            (None, None, false)
+        };
         let mut properties: Vec<UiPropertyItem> = project
             .as_ref()
             .map(|p| {
@@ -525,6 +555,8 @@ fn imported_path_to_ui(
             path: path.to_string_lossy().into_owned(),
             norm_key: norm_key.to_string(),
             preview_url,
+            preview_thumb_url,
+            preview_is_animated,
             audio_reactive: project
                 .as_ref()
                 .is_some_and(|p| p.general.supportsaudioprocessing),
@@ -561,11 +593,12 @@ fn imported_path_to_ui(
         .and_then(|s| s.to_str())
         .unwrap_or("Imported")
         .to_string();
-    let preview_url = if is_previewable_image {
+    let (preview_url, preview_thumb_url, preview_is_animated) = if is_previewable_image {
         previews.insert(key.to_string(), path.to_path_buf());
-        Some(format!("https://frameui.localhost/preview/{key}"))
+        let (full, thumb, anim) = format_preview_urls(key, path);
+        (Some(full), Some(thumb), anim)
     } else {
-        None
+        (None, None, false)
     };
 
     Some(UiWallpaperItem {
@@ -577,6 +610,8 @@ fn imported_path_to_ui(
         path: path.to_string_lossy().into_owned(),
         norm_key: norm_key.to_string(),
         preview_url,
+        preview_thumb_url,
+        preview_is_animated,
         audio_reactive: false,
         media_integration: false,
         is_favorite: settings.is_favorite(path),
@@ -595,6 +630,8 @@ fn wallpaper_entry_to_ui(
     key: &str,
     entry: &WallpaperLibraryEntry,
     preview_url: Option<String>,
+    preview_thumb_url: Option<String>,
+    preview_is_animated: bool,
     settings: &AppSettings,
 ) -> UiWallpaperItem {
     let mut properties: Vec<UiPropertyItem> = entry
@@ -624,6 +661,8 @@ fn wallpaper_entry_to_ui(
         path: entry.dir.to_string_lossy().into_owned(),
         norm_key: normalize_wallpaper_key(&entry.dir),
         preview_url,
+        preview_thumb_url,
+        preview_is_animated,
         audio_reactive: entry.project.general.supportsaudioprocessing,
         media_integration: entry.project.general.supportsmultimedia,
         is_favorite: settings.is_favorite(&entry.dir),

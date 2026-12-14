@@ -275,6 +275,15 @@ impl GpuContext {
         self.device_lost.load(Ordering::Acquire)
     }
 
+    /// Drains in-flight GPU submissions cleanly (bounded wait) so completed command buffers
+    /// and transient staging memory can be reclaimed when pausing for fullscreen apps.
+    pub fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(200)),
+        });
+    }
+
     /// Returns `true` if the active GPU device supports hardware BC1/BC2/BC3 texture compression.
     #[must_use]
     pub fn supports_bc_compression(&self) -> bool {

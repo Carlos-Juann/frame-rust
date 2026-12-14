@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use raw_window_handle::HasWindowHandle;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Request, Response, StatusCode, header};
-use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{
+    MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows,
+};
 
 use crate::error::{Result, WebError};
 
@@ -339,6 +342,14 @@ impl MediaWallpaperView {
 
         let mut args = String::from(
             "--autoplay-policy=no-user-gesture-required \
+             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-sync \
+             --disable-default-apps \
+             --disable-extensions \
+             --disable-speech-api \
+             --js-flags=--max-old-space-size=64 \
              --disable-background-timer-throttling \
              --disable-renderer-backgrounding \
              --disable-backgrounding-occluded-windows",
@@ -351,6 +362,8 @@ impl MediaWallpaperView {
             .with_bounds(bounds)
             .with_background_color((0, 0, 0, 255))
             .with_devtools(false)
+            .with_default_context_menus(false)
+            .with_browser_accelerator_keys(false)
             .with_https_scheme(true)
             .with_additional_browser_args(&args)
             .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
@@ -362,6 +375,10 @@ impl MediaWallpaperView {
             .build_as_child(parent_window)
             .map_err(|e| WebError::WebView(e.to_string()))?;
 
+        if is_image {
+            let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+        }
+
         Ok(Self {
             webview,
             _web_context: web_context,
@@ -370,7 +387,7 @@ impl MediaWallpaperView {
         })
     }
 
-    /// Pauses or resumes video playback (no-op for static images).
+    /// Pauses or resumes video playback and lowers WebView2 memory target while paused.
     pub fn set_paused(&mut self, paused: bool) {
         if self.paused == paused {
             return;
@@ -382,6 +399,12 @@ impl MediaWallpaperView {
                 if paused { "true" } else { "false" }
             );
             let _ = self.webview.evaluate_script(&js);
+            let _ = self.webview.set_visible(!paused);
+            let _ = self.webview.set_memory_usage_level(if paused {
+                MemoryUsageLevel::Low
+            } else {
+                MemoryUsageLevel::Normal
+            });
         }
     }
 

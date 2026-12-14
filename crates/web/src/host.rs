@@ -8,7 +8,10 @@ use frame_scene::WallpaperProject;
 use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{
+    MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows,
+};
 
 use crate::error::{Result, WebError};
 use crate::protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, serve_local_asset};
@@ -120,15 +123,28 @@ impl WebWallpaperView {
             .with_background_color((0, 0, 0, 255))
             .with_autoplay(true)
             .with_devtools(config.devtools)
+            .with_default_context_menus(config.devtools)
+            .with_browser_accelerator_keys(config.devtools)
             .with_https_scheme(true)
             .with_initialization_script(&preload_js)
             .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
                 serve_local_asset(&root_for_protocol, &req)
             });
         // Prevent Chromium from throttling or stalling animation frames when the WebView2
-        // child sits behind desktop icons (`Progman`/`SHELLDLL_DefView`).
+        // child sits behind desktop icons (`Progman`/`SHELLDLL_DefView`), while stripping
+        // unused browser services to minimize background RAM/CPU overhead.
         let mut browser_args = String::from(
-            "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+            "--autoplay-policy=no-user-gesture-required \
+             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-sync \
+             --disable-default-apps \
+             --disable-extensions \
+             --disable-speech-api \
+             --disable-background-timer-throttling \
+             --disable-renderer-backgrounding \
+             --disable-backgrounding-occluded-windows",
         );
         if config.muted {
             browser_args.push_str(" --mute-audio");
@@ -200,6 +216,11 @@ impl WebWallpaperView {
         self.webview
             .set_visible(!paused)
             .map_err(|e| WebError::WebView(e.to_string()))?;
+        let _ = self.webview.set_memory_usage_level(if paused {
+            MemoryUsageLevel::Low
+        } else {
+            MemoryUsageLevel::Normal
+        });
         self.paused = paused;
         Ok(())
     }

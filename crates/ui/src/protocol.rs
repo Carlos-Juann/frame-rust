@@ -4,9 +4,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
 
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageReader, Rgb, RgbImage};
 use wry::http::{Request, Response, StatusCode, header};
 
 /// Custom scheme registered with `wry` (`https://frameui.localhost/`).
@@ -73,7 +77,7 @@ pub fn serve_ui_request(
             .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice()))),
         other => {
             if let Some(encoded_key) = other.strip_prefix("preview/") {
-                serve_preview(previews, encoded_key)
+                serve_preview(previews, encoded_key, request.uri().query())
             } else {
                 not_found("Resource not found")
             }
@@ -81,7 +85,95 @@ pub fn serve_ui_request(
     }
 }
 
-fn serve_preview(previews: &PreviewRegistry, encoded_key: &str) -> Response<Cow<'static, [u8]>> {
+/// Directory storing on-disk static JPEG grid thumbnails (`%LOCALAPPDATA%\frame-rust\thumbs`).
+fn thumbnail_cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("frame-rust").join("thumbs")
+}
+
+/// Computes a compact `<len>_<mtime_secs>` fingerprint for an on-disk preview image.
+fn file_stamp(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some(format!("{}_{}", meta.len(), mtime))
+}
+
+/// Encodes the first frame of `path` into a compact `<= 384x216` static JPEG thumbnail
+/// composited over the dark card background (`#171a20`).
+pub fn build_static_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "svg" {
+        return None;
+    }
+    let decoded: DynamicImage = ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let thumb = if decoded.width() > 384 || decoded.height() > 216 {
+        decoded.thumbnail(384, 216)
+    } else {
+        decoded
+    };
+    let rgba = thumb.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = RgbImage::new(w, h);
+    const BG: [u16; 3] = [0x17, 0x1a, 0x20];
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            rgb.put_pixel(x, y, Rgb([px[0], px[1], px[2]]));
+        } else if a == 0 {
+            rgb.put_pixel(x, y, Rgb([BG[0] as u8, BG[1] as u8, BG[2] as u8]));
+        } else {
+            let inv = 255 - a;
+            let r = ((u16::from(px[0]) * a + BG[0] * inv + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + BG[1] * inv + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + BG[2] * inv + 127) / 255) as u8;
+            rgb.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    let mut out = Vec::with_capacity(12 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut out), 82);
+    enc.encode_image(&rgb).ok()?;
+    Some(out)
+}
+
+fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
+    let stamp = file_stamp(path)?;
+    let cache_dir = thumbnail_cache_dir();
+    let cache_file = cache_dir.join(format!("{key}_{stamp}.jpg"));
+    if let Ok(cached) = fs::read(&cache_file)
+        && !cached.is_empty()
+    {
+        return Some(cached);
+    }
+    let jpeg = build_static_thumbnail_jpeg(path)?;
+    if fs::create_dir_all(&cache_dir).is_ok() {
+        let tmp = cache_dir.join(format!("{key}_{stamp}.{}.tmp", std::process::id()));
+        if fs::write(&tmp, &jpeg).is_ok() {
+            let _ = fs::rename(&tmp, &cache_file);
+        }
+    }
+    Some(jpeg)
+}
+
+fn serve_preview(
+    previews: &PreviewRegistry,
+    encoded_key: &str,
+    query: Option<&str>,
+) -> Response<Cow<'static, [u8]>> {
     let key = percent_decode(encoded_key);
     if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
         return Response::builder()
@@ -94,6 +186,25 @@ fn serve_preview(previews: &PreviewRegistry, encoded_key: &str) -> Response<Cow<
     let Some(path) = previews.get(&key) else {
         return not_found("Preview not registered");
     };
+
+    let want_thumb =
+        query.is_some_and(|q| q.split('&').any(|kv| kv.eq_ignore_ascii_case("mode=thumb")));
+    let has_version = query.is_some_and(|q| q.split('&').any(|kv| kv.starts_with("v=")));
+    let cache_control = if has_version {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+
+    if want_thumb && let Some(jpeg) = load_or_build_thumbnail(&key, &path) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(header::CACHE_CONTROL, cache_control)
+            .body(Cow::Owned(jpeg))
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())));
+    }
+
     let Ok(bytes) = fs::read(&path) else {
         return not_found("Preview file missing");
     };
@@ -101,7 +212,7 @@ fn serve_preview(previews: &PreviewRegistry, encoded_key: &str) -> Response<Cow<
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_for_image(&path))
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, cache_control)
         .body(Cow::Owned(bytes))
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
 }
@@ -236,6 +347,32 @@ mod tests {
             "image/gif"
         );
         assert_eq!(&prev_resp.body()[..], sample);
+
+        // Verify `?mode=thumb&v=...` downscales a real PNG into a compact static JPEG with immutable caching.
+        let png_path = dir.join("big.png");
+        let img = RgbImage::from_fn(800, 450, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        img.save(&png_path).unwrap();
+        let mut map2 = HashMap::new();
+        map2.insert("thumb_test".to_string(), png_path.clone());
+        registry.replace_all(map2);
+
+        let thumb_req = Request::builder()
+            .uri("https://frameui.localhost/preview/thumb_test?mode=thumb&v=1_1")
+            .body(Vec::new())
+            .unwrap();
+        let thumb_resp = serve_ui_request(&registry, &thumb_req);
+        assert_eq!(thumb_resp.status(), StatusCode::OK);
+        assert_eq!(
+            thumb_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert_eq!(
+            thumb_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(thumb_resp.body().starts_with(&[0xFF, 0xD8, 0xFF]));
 
         let _ = fs::remove_dir_all(&dir);
     }

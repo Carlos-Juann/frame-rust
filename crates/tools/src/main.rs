@@ -830,6 +830,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
     let mut logged_stats = false;
+    let mut was_all_paused = false;
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -891,9 +892,18 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             }
         }
 
+        if events.all_monitors_paused() {
+            if !was_all_paused {
+                was_all_paused = true;
+                frame_desktop_host::trim_process_working_set();
+            }
+        } else {
+            was_all_paused = false;
+        }
+
         // Video decoding/presentation runs on mpv's own GPU thread; host thread sleeps
         // cleanly in the OS kernel with ~0.0% CPU usage!
-        host.wait_for_events(250);
+        host.wait_for_events(500);
     }
 
     // Strict drop ordering: tear down mpv players BEFORE destroying HWNDs!
@@ -966,6 +976,7 @@ fn run_media_with_builtin_webview(
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
+    let mut was_all_paused = false;
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1009,7 +1020,16 @@ fn run_media_with_builtin_webview(
             let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
             view.set_paused(should_pause);
         }
-        host.wait_for_events(50);
+        if events.all_monitors_paused() {
+            if !was_all_paused {
+                was_all_paused = true;
+                frame_desktop_host::trim_process_working_set();
+            }
+            host.wait_for_events(500);
+        } else {
+            was_all_paused = false;
+            host.wait_for_events(250);
+        }
     }
 
     drop(views);
