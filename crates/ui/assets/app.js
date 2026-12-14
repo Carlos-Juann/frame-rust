@@ -381,7 +381,7 @@
     const ext = src && state.external[src];
     if (!ext) return;
     ext.loading = false;
-    ext.loaded = true;
+    ext.loaded = !res.error;
     ext.page = res.page || 1;
     ext.totalPages = res.totalPages || 1;
     ext.totalCount = res.totalCount || 0;
@@ -874,6 +874,7 @@
     const empty = document.getElementById("ws-empty");
     const emptyTitle = document.getElementById("ws-empty-title");
     const emptySub = document.getElementById("ws-empty-sub");
+    const retryBtn = document.getElementById("ws-btn-retry");
 
     loading.textContent = meta.loadingText;
     loading.hidden = !ext.loading;
@@ -887,6 +888,7 @@
     grid.innerHTML = "";
     if (ext.loading) {
       empty.hidden = true;
+      if (retryBtn) retryBtn.hidden = true;
       renderExternalInspector(src);
       return;
     }
@@ -895,10 +897,12 @@
       empty.hidden = false;
       emptyTitle.textContent = `Could not load ${meta.label}`;
       emptySub.textContent = ext.error;
+      if (retryBtn) retryBtn.hidden = false;
       renderExternalInspector(src);
       return;
     }
 
+    if (retryBtn) retryBtn.hidden = true;
     empty.hidden = ext.items.length > 0;
     if (ext.items.length === 0) {
       emptyTitle.textContent = meta.emptyTitle;
@@ -917,6 +921,7 @@
         img.className = "wp-card-img";
         img.loading = "lazy";
         img.decoding = "async";
+        img.referrerPolicy = "no-referrer";
         img.src = item.previewUrl;
         img.alt = item.title;
         card.appendChild(img);
@@ -981,6 +986,7 @@
     body.hidden = false;
 
     const img = document.getElementById("ws-insp-preview");
+    img.referrerPolicy = "no-referrer";
     if (img.src !== item.previewUrl) img.src = item.previewUrl;
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
@@ -1061,6 +1067,8 @@
     const grid = document.getElementById("ws-grid");
     const loading = document.getElementById("ws-loading");
     const empty = document.getElementById("ws-empty");
+    const retryBtn = document.getElementById("ws-btn-retry");
+    if (retryBtn) retryBtn.hidden = true;
     loading.hidden = true;
     grid.innerHTML = "";
     empty.hidden = state.catalog.length > 0;
@@ -1495,6 +1503,7 @@
     const empty = document.getElementById("ws-empty");
     const emptyTitle = document.getElementById("ws-empty-title");
     const emptySub = document.getElementById("ws-empty-sub");
+    const retryBtn = document.getElementById("ws-btn-retry");
     const ws = state.workshop;
 
     loading.textContent = "Loading Steam Workshop catalog…";
@@ -1509,6 +1518,7 @@
     grid.innerHTML = "";
     if (ws.loading) {
       empty.hidden = true;
+      if (retryBtn) retryBtn.hidden = true;
       renderWorkshopInspector();
       return;
     }
@@ -1517,10 +1527,12 @@
       empty.hidden = false;
       emptyTitle.textContent = "Could not load Steam Workshop";
       emptySub.textContent = ws.error;
+      if (retryBtn) retryBtn.hidden = false;
       renderWorkshopInspector();
       return;
     }
 
+    if (retryBtn) retryBtn.hidden = true;
     empty.hidden = ws.items.length > 0;
     if (ws.items.length === 0) {
       emptyTitle.textContent = "No matching Workshop wallpapers";
@@ -1539,6 +1551,7 @@
         img.className = "wp-card-img";
         img.loading = "lazy";
         img.decoding = "async";
+        img.referrerPolicy = "no-referrer";
         img.src = item.previewUrl;
         img.alt = item.title;
         card.appendChild(img);
@@ -1601,6 +1614,7 @@
     body.hidden = false;
 
     const img = document.getElementById("ws-insp-preview");
+    img.referrerPolicy = "no-referrer";
     if (img.src !== item.previewUrl) img.src = item.previewUrl;
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
@@ -2104,6 +2118,11 @@
     modal.hidden = !ob.open;
     if (!ob.open) return;
 
+    const fill = document.getElementById("ob-progress-fill");
+    if (fill) {
+      fill.style.width = `${Math.round((ob.step / 3) * 1000) / 10}%`;
+    }
+
     for (const stepNum of [1, 2, 3]) {
       const pane = document.getElementById(`ob-step-${stepNum}`);
       if (pane) pane.hidden = ob.step !== stepNum;
@@ -2111,6 +2130,8 @@
       if (dot) {
         dot.classList.toggle("is-active", ob.step === stepNum);
         dot.classList.toggle("is-done", ob.step > stepNum);
+        const numEl = dot.querySelector(".ob-step-num");
+        if (numEl) numEl.textContent = ob.step > stepNum ? "✓" : String(stepNum);
       }
     }
 
@@ -2439,6 +2460,10 @@
       runDiscoverSearch(1);
     });
     document.getElementById("ws-btn-search").addEventListener("click", () => runDiscoverSearch(1));
+    const wsRetryBtn = document.getElementById("ws-btn-retry");
+    if (wsRetryBtn) {
+      wsRetryBtn.addEventListener("click", () => runDiscoverSearch(1));
+    }
     wsSearchInp.addEventListener("keydown", (e) => { if (e.key === "Enter") runDiscoverSearch(1); });
     document.getElementById("ws-sort").addEventListener("change", () => fetchWorkshop(1));
     document.getElementById("ext-sort").addEventListener("change", () => fetchExternalSource("wallhaven", 1));

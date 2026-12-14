@@ -17,10 +17,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::PCWSTR;
 
@@ -440,7 +442,8 @@ fn parse_nasa_response(
             .and_then(|l| l.get("href"))
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string();
+            .replace("http://", "https://")
+            .replace(' ', "%20");
         let manifest_url = format!(
             "https://images-api.nasa.gov/asset/{}",
             url_encode_component(nasa_id)
@@ -503,7 +506,7 @@ fn resolve_nasa_mp4_url(manifest_url: &str) -> Result<String, String> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|it| it.get("href").and_then(Value::as_str))
-                .map(|s| s.replace("http://", "https://"))
+                .map(|s| s.replace("http://", "https://").replace(' ', "%20"))
                 .filter(|s| s.to_ascii_lowercase().ends_with(".mp4"))
                 .collect()
         })
@@ -764,16 +767,54 @@ fn http_get_stream<F>(
 where
     F: FnMut(&[u8]) -> Result<(), String>,
 {
+    // Try automatic proxy first; if Windows AutoProxy / VPN triggers a transport error before
+    // any bytes are delivered, fall back cleanly to direct (`NO_PROXY`).
+    let mut delivered_any = false;
+    let first = http_get_stream_once(
+        host,
+        path,
+        max_bytes,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        |chunk| {
+            delivered_any = true;
+            on_chunk(chunk)
+        },
+    );
+    match first {
+        Ok(()) => Ok(()),
+        Err(first_err) if !delivered_any => http_get_stream_once(
+            host,
+            path,
+            max_bytes,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            on_chunk,
+        )
+        .map_err(|_| first_err),
+        Err(err) => Err(err),
+    }
+}
+
+fn http_get_stream_once<F>(
+    host: &str,
+    path: &str,
+    max_bytes: usize,
+    access_type: WINHTTP_ACCESS_TYPE,
+    mut on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
     let ua_w = encode_wide(USER_AGENT);
     let host_w = encode_wide(host);
-    let path_w = encode_wide(path);
+    let safe_path = path.replace(' ', "%20");
+    let path_w = encode_wide(&safe_path);
     let verb_w = encode_wide("GET");
 
     // SAFETY: All wide buffers outlive the WinHTTP calls; handles are closed on `Drop`.
     unsafe {
         let h_session = WinHttpOpen(
             PCWSTR::from_raw(ua_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -782,6 +823,7 @@ where
             return Err("WinHttpOpen failed".to_string());
         }
         let session = WinHttpHandle(h_session);
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
 
         let h_connect = WinHttpConnect(session.0, PCWSTR::from_raw(host_w.as_ptr()), 443, 0);
         if h_connect.is_null() {
@@ -802,6 +844,15 @@ where
             return Err(format!("WinHttpOpenRequest({host}) failed"));
         }
         let req = WinHttpHandle(h_req);
+
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS.to_le_bytes();
+        let _ = WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy),
+        );
+        let accept_hdr = encode_wide("Accept: application/json, */*\r\n");
+        let _ = WinHttpAddRequestHeaders(req.0, &accept_hdr[..accept_hdr.len() - 1], 0);
 
         WinHttpSendRequest(req.0, None, None, 0, 0, 0)
             .map_err(|e| format!("HTTP request to {host} failed: {e}"))?;
@@ -891,7 +942,7 @@ fn split_https_url(url: &str) -> Result<(String, String), String> {
     if host.is_empty() || host.contains('@') || host.contains(' ') {
         return Err(format!("Malformed HTTPS host in `{url}`"));
     }
-    Ok((host.to_string(), path.to_string()))
+    Ok((host.to_string(), path.replace(' ', "%20")))
 }
 
 fn encode_wide(s: &str) -> Vec<u16> {
@@ -1099,5 +1150,15 @@ mod tests {
         assert_eq!(wm_res.items[0].title, "Ocean Wave Loop");
         assert_eq!(wm_res.items[0].author, "Jane Doe");
         assert_eq!(wm_res.items[0].license, "CC0");
+
+        let (nasa_host, nasa_path) = split_https_url(
+            "https://images-assets.nasa.gov/video/Artemis I Stacking/Artemis I~medium.mp4",
+        )
+        .unwrap();
+        assert_eq!(nasa_host, "images-assets.nasa.gov");
+        assert_eq!(
+            nasa_path,
+            "/video/Artemis%20I%20Stacking/Artemis%20I~medium.mp4"
+        );
     }
 }

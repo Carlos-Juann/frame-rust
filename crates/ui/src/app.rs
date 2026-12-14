@@ -492,11 +492,17 @@ impl UiApp {
 
             // 4. Drain completed background Steam Workshop, external free sources, update check, and MSI download results.
             while let Ok(page_res) = self.workshop_rx.try_recv() {
+                if let Some(ref err) = page_res.error {
+                    tracing::warn!("steam workshop fetch failed: {err}");
+                }
                 if let Some(ref session) = self.session {
                     session.push_workshop_page(&page_res);
                 }
             }
             while let Ok(ext_res) = self.external_rx.try_recv() {
+                if let Some(ref err) = ext_res.error {
+                    tracing::warn!("external source `{}` failed: {err}", ext_res.source);
+                }
                 if let Some(ref session) = self.session {
                     session.push_external_page(&ext_res);
                 }
@@ -536,13 +542,19 @@ impl UiApp {
                         };
                         (true, toast)
                     }
-                    Err(err) => (
-                        false,
-                        UiToast {
-                            kind: "error".into(),
-                            message: err,
-                        },
-                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            "external wallpaper download `{}` failed: {err}",
+                            outcome.id
+                        );
+                        (
+                            false,
+                            UiToast {
+                                kind: "error".into(),
+                                message: err,
+                            },
+                        )
+                    }
                 };
                 if let Some(ref session) = self.session {
                     session.push_external_download_done(&outcome.id, ok);

@@ -404,6 +404,7 @@
               <div class="empty-state" id="ws-empty" hidden>
                 <div class="empty-title" id="ws-empty-title">No Workshop results</div>
                 <div class="empty-sub" id="ws-empty-sub">Try a different keyword or reset filters.</div>
+                <button class="win-btn btn-sm" id="ws-btn-retry" hidden>Retry</button>
               </div>
             </div>
           </div>
@@ -863,10 +864,15 @@
             <div class="ob-sub" id="ob-sub">Choose your preferred quality and power balance. You can change anything later in Settings.</div>
           </div>
         </div>
-        <div class="ob-stepper" id="ob-stepper">
-          <span class="ob-step-pill is-active" data-ob-dot="1">1. Quality</span>
-          <span class="ob-step-pill" data-ob-dot="2">2. Power</span>
-          <span class="ob-step-pill" data-ob-dot="3">3. Library</span>
+        <div class="ob-progress-wrap">
+          <div class="ob-progress-track" aria-hidden="true">
+            <div class="ob-progress-fill" id="ob-progress-fill"></div>
+          </div>
+          <div class="ob-stepper" id="ob-stepper">
+            <span class="ob-step-pill is-active" data-ob-dot="1"><span class="ob-step-num">1</span><span>Quality</span></span>
+            <span class="ob-step-pill" data-ob-dot="2"><span class="ob-step-num">2</span><span>Power</span></span>
+            <span class="ob-step-pill" data-ob-dot="3"><span class="ob-step-num">3</span><span>Library</span></span>
+          </div>
         </div>
       </div>
 
