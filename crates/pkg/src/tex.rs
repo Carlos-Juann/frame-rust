@@ -439,7 +439,10 @@ impl TexFile {
     /// Decodes image `image_index` (top mipmap level 0) into tightly packed RGBA8 pixels,
     /// cropping power-of-two GPU padding back to `image_width x image_height` when applicable.
     pub fn decode_image_to_rgba(&self, image_index: usize) -> Result<DecodedRgbaImage> {
-        if self.is_video_mp4 || (self.header.is_video_flag() && self.free_image_format < 0) {
+        if self.is_video_mp4
+            || (self.header.is_video_flag() && self.free_image_format < 0)
+            || self.video_mp4_bytes().is_some()
+        {
             return Err(PkgError::EmbeddedVideoTexture);
         }
 
@@ -832,5 +835,19 @@ mod tests {
         let parsed = TexFile::from_bytes(&buf).expect("parse TEXB0004 MP4");
         assert!(parsed.is_video_mp4);
         assert_eq!(parsed.video_mp4_bytes(), Some(fake_mp4.as_slice()));
+
+        // Embedded MP4 stored inside TEXB0003 without `is_video_mp4` or video flag must still
+        // be recognized as video and never reinterpreted as raw RGBA8888 noise.
+        let unflagged_mp4_tex = build_synthetic_tex_v3(0, 0, 2, 2, 2, 2, -1, false, fake_mp4);
+        let parsed_unflagged = TexFile::from_bytes(&unflagged_mp4_tex).expect("parse unflagged");
+        assert!(!parsed_unflagged.is_video_mp4);
+        assert_eq!(
+            parsed_unflagged.video_mp4_bytes(),
+            Some(fake_mp4.as_slice())
+        );
+        assert!(matches!(
+            parsed_unflagged.decode_image_to_rgba(0),
+            Err(PkgError::EmbeddedVideoTexture)
+        ));
     }
 }

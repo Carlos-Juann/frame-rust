@@ -8681,9 +8681,12 @@ fn preload_scene_textures_parallel(
                     let Ok(tf) = TexFile::from_bytes(bytes) else {
                         continue;
                     };
-                    // Leave embedded MP4 video streams (COM STA Media Foundation) and multi-page
+                    // Leave embedded MP4 video streams (COM STA Media Foundation) and
                     // spritesheets for the main layer loader.
-                    if tf.is_video_mp4 || tf.images.len() > 1 {
+                    if tf.video_mp4_bytes().is_some()
+                        || tf.images.len() > 1
+                        || tf.spritesheet.is_some()
+                    {
                         continue;
                     }
                     if let Ok(gpu_tex) =
