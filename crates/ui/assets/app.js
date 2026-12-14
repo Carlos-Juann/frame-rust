@@ -804,6 +804,116 @@
     return list;
   }
 
+  // Persistent DOM cache keyed by stable wallpaper key (`wp_<16-hex>`) so adding/updating
+  // wallpapers while the app is open NEVER tears down, reloads, or scrambles existing thumbnails.
+  const libraryCardCache = new Map();
+
+  function createWallpaperCard(wp) {
+    const card = document.createElement("div");
+    card.className = "wp-card";
+    card.dataset.wpKey = wp.key;
+    card.tabIndex = 0;
+
+    const mediaSlot = document.createElement("div");
+    mediaSlot.className = "wp-card-media-slot";
+    mediaSlot.style.width = "100%";
+    mediaSlot.style.height = "100%";
+    card.appendChild(mediaSlot);
+
+    const favBtn = document.createElement("button");
+    favBtn.className = "card-fav-btn";
+    favBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2L9.75 5.75L13.7 6.32L10.85 9.1L11.52 13.02L8 11.17L4.48 13.02L5.15 9.1L2.3 6.32L6.25 5.75L8 2.2Z" stroke-linejoin="round"/></svg>';
+    favBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cur = card._wpData;
+      if (cur) post({ cmd: "toggleFavorite", path: cur.path });
+    });
+    card.appendChild(favBtn);
+
+    const footer = document.createElement("div");
+    footer.className = "wp-card-footer";
+    const liveDot = document.createElement("span");
+    liveDot.className = "card-live-dot";
+    liveDot.hidden = true;
+    footer.appendChild(liveDot);
+    const titleEl = document.createElement("div");
+    titleEl.className = "wp-card-title";
+    footer.appendChild(titleEl);
+    card.appendChild(footer);
+
+    card.addEventListener("click", () => {
+      const cur = card._wpData;
+      if (cur && state.selectedKey !== cur.key) {
+        state.selectedKey = cur.key;
+        resetDraftFromSelected();
+        renderGrid();
+        renderInspector();
+      }
+    });
+
+    card.addEventListener("dblclick", () => {
+      const cur = card._wpData;
+      if (cur) {
+        state.selectedKey = cur.key;
+        applySelectedWallpaper(true);
+      }
+    });
+
+    card.addEventListener("contextmenu", (e) => {
+      const cur = card._wpData;
+      if (!cur) return;
+      e.preventDefault();
+      e.stopPropagation();
+      state.selectedKey = cur.key;
+      state.ctxTargetKey = cur.key;
+      resetDraftFromSelected();
+      renderGrid();
+      renderInspector();
+      openContextMenu(e.clientX, e.clientY, cur);
+    });
+
+    card._refs = { mediaSlot, favBtn, liveDot, titleEl, previewUrl: null, placeholderType: null };
+    return card;
+  }
+
+  function syncWallpaperCard(card, wp, activeNorm) {
+    card._wpData = wp;
+    const { mediaSlot, favBtn, liveDot, titleEl } = card._refs;
+    card.classList.toggle("is-selected", wp.key === state.selectedKey);
+
+    if (wp.previewUrl) {
+      if (card._refs.previewUrl !== wp.previewUrl) {
+        mediaSlot.innerHTML = "";
+        const img = document.createElement("img");
+        img.className = "wp-card-img";
+        img.decoding = "async";
+        img.src = wp.previewUrl;
+        img.alt = wp.title;
+        mediaSlot.appendChild(img);
+        card._refs.previewUrl = wp.previewUrl;
+        card._refs.placeholderType = null;
+      }
+    } else if (card._refs.placeholderType !== wp.wallpaperType || card._refs.previewUrl !== null) {
+      mediaSlot.innerHTML = "";
+      const ph = document.createElement("div");
+      ph.className = "wp-card-placeholder";
+      ph.textContent = wp.wallpaperType;
+      mediaSlot.appendChild(ph);
+      card._refs.previewUrl = null;
+      card._refs.placeholderType = wp.wallpaperType;
+    }
+
+    favBtn.classList.toggle("is-fav", Boolean(wp.isFavorite));
+    favBtn.title = wp.isFavorite ? "Remove from Favorites" : "Add to Favorites";
+
+    const isLive = Boolean(activeNorm && wp.normKey === activeNorm && state.status.state !== "stopped");
+    liveDot.hidden = !isLive;
+    liveDot.className = "card-live-dot" + (state.status.paused ? " is-paused" : "");
+    if (titleEl.textContent !== wp.title) {
+      titleEl.textContent = wp.title;
+    }
+  }
+
   function renderGrid() {
     const grid = document.getElementById("wallpaper-grid");
     const empty = document.getElementById("empty-state");
@@ -813,7 +923,6 @@
     const activeNorm = normPath(state.status.activePath);
 
     grid.className = `wallpaper-grid is-${state.density}`;
-    grid.innerHTML = "";
     empty.hidden = items.length > 0;
     if (items.length === 0) {
       if (state.view === "favorites") {
@@ -825,79 +934,40 @@
       }
     }
 
-    const frag = document.createDocumentFragment();
-    for (const wp of items) {
-      const card = document.createElement("div");
-      card.className = "wp-card";
-      if (wp.key === state.selectedKey) card.classList.add("is-selected");
-      card.tabIndex = 0;
-
-      if (wp.previewUrl) {
-        const img = document.createElement("img");
-        img.className = "wp-card-img";
-        img.loading = "lazy";
-        img.decoding = "async";
-        img.src = wp.previewUrl;
-        img.alt = wp.title;
-        card.appendChild(img);
-      } else {
-        const ph = document.createElement("div");
-        ph.className = "wp-card-placeholder";
-        ph.textContent = wp.wallpaperType;
-        card.appendChild(ph);
+    // Prune cache entries for wallpapers removed from the library entirely.
+    const allLibraryKeys = new Set(state.library.map((w) => w.key));
+    for (const cachedKey of [...libraryCardCache.keys()]) {
+      if (!allLibraryKeys.has(cachedKey)) {
+        const el = libraryCardCache.get(cachedKey);
+        if (el && el.parentNode === grid) grid.removeChild(el);
+        libraryCardCache.delete(cachedKey);
       }
-
-      const favBtn = document.createElement("button");
-      favBtn.className = "card-fav-btn" + (wp.isFavorite ? " is-fav" : "");
-      favBtn.title = wp.isFavorite ? "Remove from Favorites" : "Add to Favorites";
-      favBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2L9.75 5.75L13.7 6.32L10.85 9.1L11.52 13.02L8 11.17L4.48 13.02L5.15 9.1L2.3 6.32L6.25 5.75L8 2.2Z" stroke-linejoin="round"/></svg>';
-      favBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        post({ cmd: "toggleFavorite", path: wp.path });
-      });
-      card.appendChild(favBtn);
-
-      const footer = document.createElement("div");
-      footer.className = "wp-card-footer";
-      if (activeNorm && wp.normKey === activeNorm && state.status.state !== "stopped") {
-        const dot = document.createElement("span");
-        dot.className = "card-live-dot" + (state.status.paused ? " is-paused" : "");
-        footer.appendChild(dot);
-      }
-      const t = document.createElement("div");
-      t.className = "wp-card-title";
-      t.textContent = wp.title;
-      footer.appendChild(t);
-      card.appendChild(footer);
-
-      card.addEventListener("click", () => {
-        if (state.selectedKey !== wp.key) {
-          state.selectedKey = wp.key;
-          resetDraftFromSelected();
-          renderGrid();
-          renderInspector();
-        }
-      });
-
-      card.addEventListener("dblclick", () => {
-        state.selectedKey = wp.key;
-        applySelectedWallpaper(true);
-      });
-
-      card.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        state.selectedKey = wp.key;
-        state.ctxTargetKey = wp.key;
-        resetDraftFromSelected();
-        renderGrid();
-        renderInspector();
-        openContextMenu(e.clientX, e.clientY, wp);
-      });
-
-      frag.appendChild(card);
     }
-    grid.appendChild(frag);
+
+    // Reconcile visible cards in exact sorted order without recreating existing <img> nodes.
+    const visibleKeys = new Set(items.map((w) => w.key));
+    for (let child = grid.firstElementChild; child; ) {
+      const next = child.nextElementSibling;
+      if (!visibleKeys.has(child.dataset.wpKey)) {
+        grid.removeChild(child);
+      }
+      child = next;
+    }
+
+    let cursor = grid.firstElementChild;
+    for (const wp of items) {
+      let card = libraryCardCache.get(wp.key);
+      if (!card) {
+        card = createWallpaperCard(wp);
+        libraryCardCache.set(wp.key, card);
+      }
+      syncWallpaperCard(card, wp, activeNorm);
+      if (card === cursor) {
+        cursor = cursor.nextElementSibling;
+      } else {
+        grid.insertBefore(card, cursor);
+      }
+    }
   }
 
   function renderWorkshop() {

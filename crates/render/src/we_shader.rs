@@ -1224,7 +1224,11 @@ fn rewrite_to_glsl_450(
     }
 
     let mut rewritten_body = rewrite_hlsl_compat(
-        &rewrite_reserved_identifiers(&rewrite_tex_sample_calls(&body, &sampler_kinds)),
+        &rewrite_reserved_identifiers(&rewrite_tex_sample_calls(
+            &body,
+            &sampler_kinds,
+            &local_varying_types,
+        )),
         &final_combos,
     );
     rewritten_body = rewrite_narrowing_varying_assignments(&rewritten_body, &local_varying_types);
@@ -1388,7 +1392,11 @@ fn rewrite_reserved_identifiers(src: &str) -> String {
 
 /// Rewrites `texSample2D*` / `texSample2DCube` calls without C `##` token pasting,
 /// which `naga`'s GLSL preprocessor (`pp-rs`) does not support.
-fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<String, (String, bool)>) -> String {
+fn rewrite_tex_sample_calls(
+    src: &str,
+    sampler_kinds: &HashMap<String, (String, bool)>,
+    varying_types: &BTreeMap<String, String>,
+) -> String {
     const CALLS: &[(&str, &str)] = &[
         ("texSample2DBackBuffer", "texture"),
         ("texSample2DGrad", "textureGrad"),
@@ -1397,7 +1405,13 @@ fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<String, (String, 
         ("texSample2DCompare", "texture"),
         ("texSample2D", "texture"),
         ("texSampleCube", "texture"),
+        ("texture2D", "texture"),
+        ("texture", "texture"),
     ];
+    let vec4_varyings: HashSet<&str> = varying_types
+        .iter()
+        .filter_map(|(k, v)| (v == "vec4").then_some(k.as_str()))
+        .collect();
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len() + 256);
     let mut i = 0;
@@ -1451,22 +1465,56 @@ fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<String, (String, 
             }
             if let Some(comma) = first_comma {
                 let first_arg = src[arg_start..comma].trim();
-                out.push_str(glsl_fn);
-                out.push('(');
-                if let Some((canon, is_cube)) = sampler_kinds.get(first_arg) {
-                    let ctor = if *is_cube { "samplerCube" } else { "sampler2D" };
-                    out.push_str(ctor);
+                let sampler_hit = sampler_kinds.get(first_arg);
+                // Only rewrite raw `texture(...)` when arg0 is a known bare sampler identifier;
+                // leave already-combined `texture(sampler2D(...), ...)` calls untouched.
+                if sampler_hit.is_some() || !src[i..lparen].trim().eq("texture") {
+                    out.push_str(glsl_fn);
                     out.push('(');
-                    out.push_str(canon);
-                    out.push_str(", ");
-                    out.push_str(canon);
-                    out.push_str("_sampler)");
-                } else {
-                    out.push_str(first_arg);
+                    let is_2d_sampler = if let Some((canon, is_cube)) = sampler_hit {
+                        let ctor = if *is_cube { "samplerCube" } else { "sampler2D" };
+                        out.push_str(ctor);
+                        out.push('(');
+                        out.push_str(canon);
+                        out.push_str(", ");
+                        out.push_str(canon);
+                        out.push_str("_sampler)");
+                        !*is_cube
+                    } else {
+                        out.push_str(first_arg);
+                        false
+                    };
+                    if is_2d_sampler && !vec4_varyings.is_empty() {
+                        // Find end of the 2nd (UV) argument so bare `vec4` varyings (like
+                        // `texSample2D(g_Texture0, v_TexCoord - vec2(...))` in HLSL FXAA) narrow
+                        // to `.xy` cleanly without touching `.z`/`.w`/`.xy` swizzles.
+                        let mut end_k = comma + 1;
+                        let mut d = 0usize;
+                        while end_k < bytes.len() {
+                            match bytes[end_k] {
+                                b'(' => d += 1,
+                                b')' => {
+                                    if d == 0 {
+                                        break;
+                                    }
+                                    d -= 1;
+                                }
+                                b',' if d == 0 => break,
+                                _ => {}
+                            }
+                            end_k += 1;
+                        }
+                        let uv_arg = &src[comma + 1..end_k];
+                        let fixed_uv = narrow_bare_vec4_idents_to_xy(uv_arg, &vec4_varyings);
+                        out.push(',');
+                        out.push_str(&fixed_uv);
+                        i = end_k;
+                        continue;
+                    }
+                    // Resume right at `,` so nested calls in remaining arguments are also rewritten.
+                    i = comma;
+                    continue;
                 }
-                // Resume right at `,` so nested calls in remaining arguments are also rewritten.
-                i = comma;
-                continue;
             }
         }
 
@@ -1475,6 +1523,40 @@ fn rewrite_tex_sample_calls(src: &str, sampler_kinds: &HashMap<String, (String, 
         i += ch.len_utf8();
     }
 
+    out
+}
+
+/// Replaces bare `vec4` varying identifiers (not followed by `.`) inside a 2D UV expression
+/// with `<ident>.xy` so HLSL calls like `texSample2D(g_Texture0, v_TexCoord - vec2(0, v_TexCoord.w))`
+/// compile cleanly in Vulkan GLSL 450 (`naga`).
+fn narrow_bare_vec4_idents_to_xy(expr: &str, vec4_idents: &HashSet<&str>) -> String {
+    let bytes = expr.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 16);
+    let mut i = 0;
+    while i < n {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < n && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let prev_is_dot = start > 0 && bytes[start - 1] == b'.';
+            let mut next_non_ws = i;
+            while next_non_ws < n && bytes[next_non_ws].is_ascii_whitespace() {
+                next_non_ws += 1;
+            }
+            let next_is_dot = next_non_ws < n && bytes[next_non_ws] == b'.';
+            out.push_str(ident);
+            if !prev_is_dot && !next_is_dot && vec4_idents.contains(ident) {
+                out.push_str(".xy");
+            }
+        } else {
+            let ch = expr[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
     out
 }
 
@@ -1683,7 +1765,8 @@ fn rewrite_combo_ternary_in_line(code: &str, combos: &BTreeMap<String, i64>) -> 
     out
 }
 
-/// Rewrites `float <ident> = texture(...);` (with no swizzle) -> `float <ident> = texture(...).r;`.
+/// Rewrites `float <ident> = <vec-producing call>(...);` (with no swizzle) -> `... .r;` / `.x;`,
+/// covering HLSL implicit narrowing on `texture(...)`, `CAST2/3/4(...)`, and `vec2/3/4(...)`.
 fn rewrite_float_texture_init(code: &str) -> String {
     let trimmed = code.trim();
     if !trimmed.starts_with("float ") || !trimmed.ends_with(");") {
@@ -1693,34 +1776,45 @@ fn rewrite_float_texture_init(code: &str) -> String {
         return code.to_string();
     };
     let rhs = code[eq_idx + 1..].trim();
-    if rhs.starts_with("texture(")
+    let suffix = if rhs.starts_with("texture(")
         || rhs.starts_with("textureLod(")
         || rhs.starts_with("textureGrad(")
     {
-        // Verify the opening `(` of `texture(...)` matches the final `)` right before `;`.
-        if let Some(open_rel) = rhs.find('(') {
-            let mut depth = 0usize;
-            let mut closes_at_end = false;
-            for (idx, b) in rhs.bytes().enumerate().skip(open_rel) {
-                match b {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            closes_at_end = idx + 2 == rhs.len() && rhs.ends_with(");");
-                            break;
-                        }
+        ".r"
+    } else if rhs.starts_with("CAST2(")
+        || rhs.starts_with("CAST3(")
+        || rhs.starts_with("CAST4(")
+        || rhs.starts_with("vec2(")
+        || rhs.starts_with("vec3(")
+        || rhs.starts_with("vec4(")
+    {
+        ".x"
+    } else {
+        return code.to_string();
+    };
+    // Verify the opening `(` of the call matches the final `)` right before `;`.
+    if let Some(open_rel) = rhs.find('(') {
+        let mut depth = 0usize;
+        let mut closes_at_end = false;
+        for (idx, b) in rhs.bytes().enumerate().skip(open_rel) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        closes_at_end = idx + 2 == rhs.len() && rhs.ends_with(");");
+                        break;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            if closes_at_end && let Some(semi_idx) = code.rfind(';') {
-                let mut fixed = String::with_capacity(code.len() + 2);
-                fixed.push_str(&code[..semi_idx]);
-                fixed.push_str(".r");
-                fixed.push_str(&code[semi_idx..]);
-                return fixed;
-            }
+        }
+        if closes_at_end && let Some(semi_idx) = code.rfind(';') {
+            let mut fixed = String::with_capacity(code.len() + suffix.len());
+            fixed.push_str(&code[..semi_idx]);
+            fixed.push_str(suffix);
+            fixed.push_str(&code[semi_idx..]);
+            return fixed;
         }
     }
     code.to_string()
@@ -2359,6 +2453,31 @@ void main() {
             naga::front::wgsl::parse_str(&fs_fidx.wgsl).is_ok(),
             "float subscript WGSL must parse cleanly:\n{}",
             fs_fidx.wgsl
+        );
+
+        // 7. FXAA-style vec4 UV arithmetic inside `texSample2D` + `float x = CAST2(...)` narrowing.
+        let fxaa_frag = r#"
+uniform sampler2D g_Texture0;
+uniform float u_spanMax;
+varying vec4 v_TexCoord;
+void main() {
+    float mask = texSample2D(g_Texture0, v_TexCoord - vec2(0.0, v_TexCoord.w)).r;
+    float span = CAST2(mask * u_spanMax);
+    gl_FragColor = vec4(vec3(span), 1.0);
+}
+"#;
+        let fs_fxaa = translate_we_shader(
+            fxaa_frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("FXAA vec4 UV narrowing + float = CAST2(...) translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_fxaa.wgsl).is_ok(),
+            "FXAA WGSL must parse cleanly:\n{}",
+            fs_fxaa.wgsl
         );
     }
 }

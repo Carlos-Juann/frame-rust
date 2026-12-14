@@ -2878,7 +2878,7 @@ impl SceneRenderer {
                     obj.color_blend_mode,
                     mat_pass.blending.as_deref(),
                 ));
-                let puppet_pass = compile_material_pass(
+                let puppet_pass = match compile_material_pass(
                     gpu,
                     assets,
                     &format!("puppet-{}", obj.name),
@@ -2894,7 +2894,19 @@ impl SceneRenderer {
                     &mut tex_cache,
                     &fallback_white,
                     &mut stats,
-                )?;
+                ) {
+                    Ok(pass) => pass,
+                    Err(err) => {
+                        tracing::warn!(
+                            layer = %obj.name,
+                            error = %err,
+                            "skipping puppet layer whose material failed to compile"
+                        );
+                        skipped_layers
+                            .push(format!("[{idx}] {:?} (puppet compile: {err})", obj.name));
+                        continue;
+                    }
+                };
                 prepared_passes.push(puppet_pass);
                 puppet_vb = Some(pvb);
                 puppet_ib = Some(pib);
@@ -2916,7 +2928,7 @@ impl SceneRenderer {
                 } else {
                     make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual)
                 };
-                let base_pass = compile_material_pass(
+                let base_pass = match compile_material_pass(
                     gpu,
                     assets,
                     &format!("base-{}", obj.name),
@@ -2932,7 +2944,19 @@ impl SceneRenderer {
                     &mut tex_cache,
                     &fallback_white,
                     &mut stats,
-                )?;
+                ) {
+                    Ok(pass) => pass,
+                    Err(err) => {
+                        tracing::warn!(
+                            layer = %obj.name,
+                            error = %err,
+                            "skipping layer whose base material failed to compile"
+                        );
+                        skipped_layers
+                            .push(format!("[{idx}] {:?} (base compile: {err})", obj.name));
+                        continue;
+                    }
+                };
                 prepared_passes.push(base_pass);
             }
 

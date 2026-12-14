@@ -20,6 +20,7 @@ use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
+use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
     build_monitor_items, resolve_existing_dir,
@@ -34,7 +35,7 @@ use crate::updater::{
 };
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
-    pick_wallpaper_file_dialog, read_windows_accent_palette, wait_for_ui_messages,
+    pick_wallpaper_file_dialog, read_windows_accent_palette, wait_for_ui_messages_or_event,
 };
 use crate::workshop::{
     WorkshopFolderWatcher, WorkshopPageResult, detect_workshop_dir, fetch_workshop_page,
@@ -252,6 +253,7 @@ pub struct UiApp {
     we_installed: bool,
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
+    single_instance: Option<SingleInstanceGuard>,
     running: bool,
     // Dropped last so STA COM remains initialized until WebView2 and Win32 windows are torn down.
     _com: ComApartmentGuard,
@@ -309,6 +311,7 @@ impl UiApp {
             we_installed,
             watcher,
             accent,
+            single_instance: None,
             running: true,
             _com: com,
         };
@@ -548,9 +551,19 @@ impl UiApp {
                 }
             }
 
-            // Event-driven Win32 wait: 0 ms latency for input/resize/minimize, near-0% idle CPU.
+            // Event-driven Win32 wait: 0 ms latency for input/resize/minimize and duplicate-launch
+            // single-instance activation, with near-0% idle CPU.
             let timeout_ms = if self.session.is_some() { 50 } else { 250 };
-            wait_for_ui_messages(timeout_ms);
+            let wake_handle = self
+                .single_instance
+                .as_ref()
+                .map(SingleInstanceGuard::activate_event);
+            if wait_for_ui_messages_or_event(timeout_ms, wake_handle) {
+                tracing::info!("duplicate frame-rust launch detected; restoring existing window");
+                if let Err(err) = self.open_or_focus_window() {
+                    tracing::error!("failed to restore UI window on activation: {err}");
+                }
+            }
         }
 
         // Strict teardown order: destroy WebView2 UI -> remove tray -> terminate worker Job Object.
@@ -558,6 +571,12 @@ impl UiApp {
         self.tray = None;
         self.supervisor.stop();
         Ok(())
+    }
+
+    /// Attaches a [`SingleInstanceGuard`] so duplicate launches wake and restore this window.
+    pub fn with_single_instance(mut self, guard: SingleInstanceGuard) -> Self {
+        self.single_instance = Some(guard);
+        self
     }
 
     fn open_or_focus_window(&mut self) -> Result<(), String> {

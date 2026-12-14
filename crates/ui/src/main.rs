@@ -115,7 +115,31 @@ fn main() {
         config_path: parse_str_flag(&args, "--config").map(PathBuf::from),
     };
 
-    match UiApp::start(config).and_then(UiApp::run) {
+    // Enforce single-instance for normal desktop launches: if another frame-rust is already
+    // running (even minimized to tray), wake & focus it and exit this duplicate process cleanly.
+    let instance_guard = if config.max_seconds.is_none() {
+        match frame_ui::instance::SingleInstanceGuard::acquire() {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                tracing::info!(
+                    "frame-rust is already running; signaled existing instance to focus"
+                );
+                return;
+            }
+            Err(err) => {
+                tracing::warn!("single-instance check failed ({err}); continuing launch");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let start_res = UiApp::start(config).map(|app| match instance_guard {
+        Some(g) => app.with_single_instance(g),
+        None => app,
+    });
+    match start_res.and_then(UiApp::run) {
         Ok(()) => {}
         Err(err) => {
             eprintln!("frame-ui error: {err}");

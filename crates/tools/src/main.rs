@@ -713,7 +713,27 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|e| e.to_string())?;
+    let force_builtin_media = has_flag(flag_args, "--builtin-media");
+    let mpv_lib = if force_builtin_media || frame_web::is_image_media_path(&media_path) {
+        None
+    } else {
+        MpvLibrary::load(mpv_dll).ok()
+    };
+    let Some(mpv_lib) = mpv_lib else {
+        return run_media_with_builtin_webview(
+            &media_path,
+            project_title.as_deref(),
+            scale_mode,
+            muted,
+            volume,
+            speed,
+            composition_hint,
+            pause_policy,
+            synthetic,
+            parse_str_flag(flag_args, "--monitor").map(str::to_string),
+            max_seconds,
+        );
+    };
     let stop = install_ctrlc_flag()?;
 
     let mut host = DesktopHost::new(DesktopHostConfig {
@@ -833,6 +853,118 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         "Stopped video wallpaper cleanly after {:.2}s. Desktop surface restored.",
         start.elapsed().as_secs_f32()
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_media_with_builtin_webview(
+    media_path: &Path,
+    project_title: Option<&str>,
+    scale_mode: VideoScaleMode,
+    muted: bool,
+    volume: f64,
+    speed: f64,
+    composition_hint: SurfaceCompositionHint,
+    pause_policy: PausePolicy,
+    synthetic: bool,
+    target_monitor: Option<String>,
+    max_seconds: Option<u64>,
+) -> Result<(), String> {
+    let _ = enable_per_monitor_dpi_awareness();
+    let stop = install_ctrlc_flag()?;
+    let mut host = DesktopHost::new(DesktopHostConfig {
+        composition_hint,
+        pause_policy,
+        enable_raw_mouse_input: false,
+        synthetic_host: synthetic,
+        target_monitor,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let object_fit = match scale_mode {
+        VideoScaleMode::Fill => "cover",
+        VideoScaleMode::Fit => "contain",
+        VideoScaleMode::Stretch => "fill",
+        VideoScaleMode::Center => "none",
+    };
+    let vol_norm = (volume / 100.0).clamp(0.0, 1.0);
+    let mut views: HashMap<String, frame_web::MediaWallpaperView> = HashMap::new();
+    for win in host.windows() {
+        let cfg = frame_web::MediaWallpaperConfig {
+            media_path: media_path.to_path_buf(),
+            width: win.monitor().bounds.width(),
+            height: win.monitor().bounds.height(),
+            object_fit: object_fit.to_string(),
+            muted: muted || synthetic,
+            volume: vol_norm,
+            speed,
+        };
+        let view =
+            frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
+        views.insert(win.monitor().device_name.clone(), view);
+    }
+
+    println!(
+        "frame-rust built-in zero-DLL media wallpaper running ({} monitor(s), title={:?}, media=`{}`, fit={}, mode={:?}). Press Ctrl-C to stop.",
+        views.len(),
+        project_title.unwrap_or("<direct file>"),
+        media_path.display(),
+        object_fit,
+        host.embed_target().mode,
+    );
+
+    let start = Instant::now();
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(secs) = max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break;
+        }
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = Instant::now();
+        }
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+        if !events.topology_diff.is_empty() {
+            for removed in &events.topology_diff.removed {
+                views.remove(removed);
+            }
+            for win in host.windows() {
+                let dev = &win.monitor().device_name;
+                if let Some(view) = views.get(dev) {
+                    view.resize(win.monitor().bounds.width(), win.monitor().bounds.height());
+                } else {
+                    let cfg = frame_web::MediaWallpaperConfig {
+                        media_path: media_path.to_path_buf(),
+                        width: win.monitor().bounds.width(),
+                        height: win.monitor().bounds.height(),
+                        object_fit: object_fit.to_string(),
+                        muted: muted || synthetic,
+                        volume: vol_norm,
+                        speed,
+                    };
+                    if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
+                        views.insert(dev.clone(), view);
+                    }
+                }
+            }
+        }
+        for (name, view) in &mut views {
+            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            view.set_paused(should_pause);
+        }
+        host.wait_for_events(50);
+    }
+
+    drop(views);
+    drop(host);
+    println!("Stopped built-in media wallpaper cleanly.");
     Ok(())
 }
 

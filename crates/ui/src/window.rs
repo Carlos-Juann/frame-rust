@@ -354,10 +354,36 @@ impl UiWindow {
 ///
 /// Delivers 0 ms input/resize responsiveness with near-0% idle CPU usage.
 pub fn wait_for_ui_messages(timeout_ms: u32) {
+    let _ = wait_for_ui_messages_or_event(timeout_ms, None);
+}
+
+/// Sleeps efficiently until a Win32 UI/tray message arrives, `wake_event` is signaled (e.g.
+/// by a duplicate launch of `frame-rust.exe`), or `timeout_ms` elapses. Returns `true` when
+/// `wake_event` was signaled.
+pub fn wait_for_ui_messages_or_event(
+    timeout_ms: u32,
+    wake_event: Option<windows::Win32::Foundation::HANDLE>,
+) -> bool {
+    if let Some(ev) = wake_event
+        && !ev.is_invalid()
+    {
+        let handles = [ev];
+        // SAFETY: `ev` is a valid kernel event handle passed in a 1-element slice.
+        let res = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                timeout_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        return res == windows::Win32::Foundation::WAIT_OBJECT_0;
+    }
     // SAFETY: `MsgWaitForMultipleObjectsEx` with 0 kernel handles safely sleeps on the thread message queue.
     unsafe {
         let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
+    false
 }
 
 /// Opens a native Windows File Explorer dialog (`IFileOpenDialog`) filtered to wallpaper files

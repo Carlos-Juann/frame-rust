@@ -323,22 +323,35 @@ impl SceneAssetSource {
     }
 
     /// Resolves a `.tex` texture referenced by a material pass (e.g. `"bg"` -> `"materials/bg.tex"`).
+    ///
+    /// Preserves meaningful leading/trailing spaces in texture stems (e.g. `"FPE Sunny School Day "`
+    /// -> `"materials/FPE Sunny School Day .tex"`), falling back to a trimmed lookup if needed.
     #[must_use]
     pub fn read_texture_bytes(&self, tex_ref: &str) -> Option<(String, Vec<u8>)> {
-        let clean = tex_ref.trim().replace('\\', "/");
-        if clean.is_empty() || clean.starts_with("_rt_") || clean.starts_with("_alias_") {
+        let raw = tex_ref
+            .trim_matches(|c| matches!(c, '\r' | '\n' | '\t'))
+            .replace('\\', "/");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("_rt_") || trimmed.starts_with("_alias_") {
             return None;
         }
-        let mut candidates = Vec::with_capacity(4);
-        if clean.ends_with(".tex") {
-            candidates.push(clean.clone());
-            if !clean.starts_with("materials/") {
-                candidates.push(format!("materials/{clean}"));
+        let mut variants = Vec::with_capacity(2);
+        variants.push(raw.as_str());
+        if trimmed != raw.as_str() {
+            variants.push(trimmed);
+        }
+        let mut candidates = Vec::with_capacity(8);
+        for v in variants {
+            if v.to_ascii_lowercase().ends_with(".tex") {
+                candidates.push(v.to_string());
+                if !v.to_ascii_lowercase().starts_with("materials/") {
+                    candidates.push(format!("materials/{v}"));
+                }
+            } else {
+                candidates.push(format!("materials/{v}.tex"));
+                candidates.push(format!("{v}.tex"));
+                candidates.push(v.to_string());
             }
-        } else {
-            candidates.push(format!("materials/{clean}.tex"));
-            candidates.push(format!("{clean}.tex"));
-            candidates.push(clean);
         }
         for c in candidates {
             if let Some(bytes) = self.read_bytes(&c) {
@@ -389,10 +402,14 @@ fn find_scene_pkg_in_dir(scene_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Normalizes a virtual scene path to forward slashes and rejects directory traversal (`..`).
+///
+/// Preserves spaces in filenames/stems (e.g. `materials/My Layer .tex`).
 pub(crate) fn normalize_virtual_path(path: &str) -> Option<String> {
-    let replaced = path.trim().replace('\\', "/");
+    let replaced = path
+        .trim_matches(|c| matches!(c, '\r' | '\n' | '\t'))
+        .replace('\\', "/");
     let stripped = replaced.trim_start_matches('/');
-    if stripped.is_empty() {
+    if stripped.trim().is_empty() {
         return None;
     }
     let mut parts = Vec::new();
@@ -462,5 +479,28 @@ mod tests {
         let src = SceneAssetSource::open(&dir, None).expect("open custom gifscene.pkg");
         assert_eq!(src.read_scene_json().as_deref(), Some(r#"{"objects":[]}"#));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_trailing_spaces_in_texture_and_model_filenames() {
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                (
+                    "models/Layer Name .json",
+                    br#"{"material":"materials/Layer Name .json"}"#,
+                ),
+                ("materials/Layer Name .tex", b"SPACEDTEX"),
+            ],
+        );
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let src = SceneAssetSource::from_parts(Some(pkg), None, None);
+
+        assert!(src.read_text("models/Layer Name .json").is_some());
+        let (path, bytes) = src
+            .read_texture_bytes("Layer Name ")
+            .expect("trailing space in texture stem must resolve");
+        assert_eq!(path, "materials/Layer Name .tex");
+        assert_eq!(bytes, b"SPACEDTEX");
     }
 }

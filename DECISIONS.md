@@ -248,5 +248,16 @@ Record every non-trivial architectural, tooling, or dependency choice here with 
   4. **Embedded Windows `.ico` (`winresource v0.1.34`, MIT) & Single-EXE Release Layout**:
      - Added build-time-only `winresource v0.1.34` in `crates/ui/build.rs` to embed multi-size `app.ico` and PE metadata into `frame-ui.exe`, and updated `resolve_worker_executable()` to search `bin/frame-tools.exe` first so portable releases expose a single top-level `frame-rust.exe`.
 
+### ADR-022 — Zero-DLL Built-In Video/Image Player (`MediaWallpaperView`), Keyed DOM Reconciliation & Win32 Single-Instance Guard
+- **Date**: 2026-12-14
+- **Status**: Accepted & Verified via CI + Live Testing (`3854914404`, `3852059381`, `3852548067`, `3853462606`, `3852962727`, `3853088521`)
+- **Decision**:
+  1. **Zero-DLL Built-In Video & Image/GIF Playback (`crates/web/src/media_host.rs`)**:
+     - Kept `libmpv` (`ADR-008`) as the zero-copy D3D11VA primary path when `libmpv-2.dll` is present, and added an automatic built-in fallback using WebView2 (`https://framemedia.localhost/media`) with full RFC 9110 `HTTP 206 Partial Content` 2 MiB chunk streaming (`File::seek`) so Video and Image/GIF wallpapers work out-of-the-box on clean `.msi` installations with zero external DLLs and zero full-file RAM buffering.
+  2. **Win32 RAII Single-Instance Guard (`crates/ui/src/instance.rs`)**:
+     - Used a per-session named mutex (`Local\frame-rust-ui-single-instance-v1`) paired with an auto-reset activation event (`Local\frame-rust-ui-activate-v1`) waited directly inside `MsgWaitForMultipleObjectsEx` (`0%` polling overhead). Secondary launches call `AllowSetForegroundWindow(ASFW_ANY)`, signal the event, and exit `0`, waking the primary UI window (even when hidden to tray).
+  3. **Keyed Card DOM Reconciliation (`crates/ui/assets/app.js`)**:
+     - Maintained a `Map<wp.key, HTMLElement>` (`libraryCardCache`) in `renderGrid()` so existing cards and their `<img>` elements are reordered/updated in place without tearing down the grid or scrambling thumbnails when live Workshop downloads trigger a library refresh.
+
 ## Pending Decisions (Require Owner Input / Later Benchmarks)
 - None currently open (`PD-001` through `PD-006` are all resolved).
