@@ -769,6 +769,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     } else {
         MpvLibrary::load(mpv_dll).ok()
     };
+    let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
     let Some(mpv_lib) = mpv_lib else {
         return run_media_with_builtin_webview(
             &media_path,
@@ -781,6 +782,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             pause_policy,
             synthetic,
             parse_str_flag(flag_args, "--monitor").map(str::to_string),
+            ready_event.as_deref(),
             max_seconds,
         );
     };
@@ -825,6 +827,11 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         backend,
         scale_mode,
     );
+
+    if let Some(ev) = ready_event.as_deref() {
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
 
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
@@ -928,6 +935,7 @@ fn run_media_with_builtin_webview(
     pause_policy: PausePolicy,
     synthetic: bool,
     target_monitor: Option<String>,
+    ready_event: Option<&str>,
     max_seconds: Option<u64>,
 ) -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
@@ -972,6 +980,11 @@ fn run_media_with_builtin_webview(
         object_fit,
         host.embed_target().mode,
     );
+
+    if let Some(ev) = ready_event {
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
 
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);

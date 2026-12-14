@@ -50,6 +50,41 @@ pub fn trim_process_working_set() {
     }
 }
 
+/// Drops the calling worker process to `BELOW_NORMAL_PRIORITY_CLASS` once initial heavy
+/// asset/shader loading has finished, so steady-state wallpaper rendering yields gracefully
+/// to foreground games and `frame-ui` while initial switches still run at full CPU speed.
+pub fn lower_process_priority_below_normal() {
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle for the current process.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+/// Signals an existing named Win32 event (used by background wallpaper workers to notify
+/// `WallpaperSupervisor` that frame 1 has presented so any retiring worker can exit with
+/// zero blank-desktop gap).
+pub fn signal_named_event(name: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::PCWSTR;
+
+    if name.is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 valid across the `OpenEventW` call; if a valid
+    // handle is returned we signal it and close it immediately before returning.
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(wide.as_ptr())) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]
 pub const fn crate_name() -> &'static str {

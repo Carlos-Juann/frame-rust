@@ -586,8 +586,13 @@ impl UiApp {
             }
 
             // Event-driven Win32 wait: 0 ms latency for input/resize/minimize and duplicate-launch
-            // single-instance activation, with near-0% idle CPU.
-            let timeout_ms = 250;
+            // single-instance activation, with near-0% idle CPU. Poll faster briefly during overlap
+            // wallpaper hotswaps so the retiring worker exits within ~25 ms of frame 1.
+            let timeout_ms = if self.supervisor.has_retiring() {
+                25
+            } else {
+                250
+            };
             let wake_handle = self
                 .single_instance
                 .as_ref()

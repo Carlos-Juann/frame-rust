@@ -11,20 +11,22 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use frame_scene::AppSettings;
 use serde::Serialize;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const RETIRING_WORKER_MAX_WAIT: Duration = Duration::from_secs(5);
 
 /// Serializable playback status pushed to the desktop UI.
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +57,43 @@ struct WorkerSlot {
     wallpaper_path: PathBuf,
     title: String,
     child: Option<Child>,
+}
+
+/// RAII Win32 manual-reset named event used to detect when a newly spawned wallpaper worker
+/// has painted its first frame so the previous worker can be retired with zero blank gap.
+struct OwnedNamedEvent(HANDLE);
+
+impl OwnedNamedEvent {
+    fn create(name: &str) -> Option<Self> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string valid for the `CreateEventW` call.
+        let handle =
+            unsafe { CreateEventW(None, true, false, PCWSTR::from_raw(wide.as_ptr())) }.ok()?;
+        Some(Self(handle))
+    }
+
+    fn is_signaled(&self) -> bool {
+        // SAFETY: `self.0` is a live kernel event handle owned until `Drop`.
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for OwnedNamedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Releases the event handle owned by this RAII guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct RetiringWorker {
+    child: Child,
+    monitor_key: String,
+    ready_event: Option<OwnedNamedEvent>,
+    started_at: Instant,
 }
 
 /// RAII Win32 Job Object ensuring all spawned wallpaper workers terminate on drop.
@@ -111,6 +150,8 @@ pub struct WallpaperSupervisor {
     worker_exe: PathBuf,
     job: Option<OwnedJobObject>,
     workers: BTreeMap<String, WorkerSlot>,
+    retiring: Vec<RetiringWorker>,
+    next_event_seq: u64,
     paused: bool,
     last_error: Option<String>,
 }
@@ -125,6 +166,8 @@ impl WallpaperSupervisor {
             worker_exe,
             job,
             workers: BTreeMap::new(),
+            retiring: Vec::new(),
+            next_event_seq: 1,
             paused: false,
             last_error: None,
         }
@@ -151,19 +194,6 @@ impl WallpaperSupervisor {
             monitor_key.trim().to_string()
         };
 
-        if key == "default" {
-            self.terminate_all_children();
-            self.workers.clear();
-        } else {
-            // Switching from an all-displays `"default"` worker to per-monitor mode stops `"default"`.
-            if let Some(mut old_default) = self.workers.remove("default") {
-                terminate_slot(&mut old_default);
-            }
-            if let Some(mut old_slot) = self.workers.remove(&key) {
-                terminate_slot(&mut old_slot);
-            }
-        }
-
         let resolved_title = title.unwrap_or_else(|| {
             wallpaper_path
                 .file_name()
@@ -175,7 +205,68 @@ impl WallpaperSupervisor {
         self.paused = false;
         self.last_error = None;
 
-        let child = self.spawn_worker_process(&key, &wallpaper_path, settings)?;
+        // Collect previously active children so they stay visible on the desktop while the
+        // new worker initializes, then retire cleanly the instant frame 1 signals readiness.
+        let mut old_children: Vec<Child> = Vec::new();
+        if key == "default" {
+            for (_, mut slot) in std::mem::take(&mut self.workers) {
+                if let Some(c) = slot.child.take() {
+                    old_children.push(c);
+                }
+            }
+        } else {
+            if let Some(mut old_default) = self.workers.remove("default")
+                && let Some(c) = old_default.child.take()
+            {
+                old_children.push(c);
+            }
+            if let Some(mut old_slot) = self.workers.remove(&key)
+                && let Some(c) = old_slot.child.take()
+            {
+                old_children.push(c);
+            }
+        }
+
+        // Only attach an overlap ready-event when there is at least one previous worker to retire.
+        let (event_name, ready_event) = if old_children.is_empty() {
+            (None, None)
+        } else {
+            let seq = self.next_event_seq;
+            self.next_event_seq = self.next_event_seq.wrapping_add(1);
+            let name = format!("Local\\frame-rust-ready-{}-{seq}", std::process::id());
+            let ev = OwnedNamedEvent::create(&name);
+            (ev.as_ref().map(|_| name), ev)
+        };
+
+        let child =
+            match self.spawn_worker_process(&key, &wallpaper_path, settings, event_name.as_deref())
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    // New spawn failed immediately: tear down displaced workers cleanly.
+                    for mut c in old_children {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    return Err(err);
+                }
+            };
+
+        // Keep at most the latest displaced worker(s) overlapping; kill any older stale retiring ones.
+        self.terminate_retiring_children();
+        if !old_children.is_empty() {
+            let mut ready_opt = ready_event;
+            let now = Instant::now();
+            for c in old_children {
+                self.retiring.push(RetiringWorker {
+                    child: c,
+                    monitor_key: key.clone(),
+                    ready_event: ready_opt.take(),
+                    started_at: now,
+                });
+            }
+        }
+
         self.workers.insert(
             key.clone(),
             WorkerSlot {
@@ -220,7 +311,7 @@ impl WallpaperSupervisor {
             let keys: Vec<String> = self.workers.keys().cloned().collect();
             for key in keys {
                 let path = self.workers[&key].wallpaper_path.clone();
-                let child = self.spawn_worker_process(&key, &path, settings)?;
+                let child = self.spawn_worker_process(&key, &path, settings, None)?;
                 if let Some(slot) = self.workers.get_mut(&key) {
                     slot.child = Some(child);
                 }
@@ -239,7 +330,7 @@ impl WallpaperSupervisor {
         let keys: Vec<String> = self.workers.keys().cloned().collect();
         for key in keys {
             let path = self.workers[&key].wallpaper_path.clone();
-            let child = self.spawn_worker_process(&key, &path, settings)?;
+            let child = self.spawn_worker_process(&key, &path, settings, None)?;
             if let Some(slot) = self.workers.get_mut(&key) {
                 slot.child = Some(child);
             }
@@ -270,7 +361,14 @@ impl WallpaperSupervisor {
         self.paused
     }
 
-    /// Polls liveness of all active worker children; returns `true` if any worker exited.
+    /// Returns `true` while an overlap-hotswap transition still has a previous worker waiting to retire.
+    #[must_use]
+    pub fn has_retiring(&self) -> bool {
+        !self.retiring.is_empty()
+    }
+
+    /// Polls liveness of all active worker children and retires overlap-hotswap workers once the
+    /// replacement signals readiness; returns `true` if any active worker exited.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         for slot in self.workers.values_mut() {
@@ -302,7 +400,38 @@ impl WallpaperSupervisor {
                 }
             }
         }
+        self.poll_retiring();
         changed
+    }
+
+    fn poll_retiring(&mut self) {
+        if self.retiring.is_empty() {
+            return;
+        }
+        let any_signaled = self.retiring.iter().any(|r| {
+            r.ready_event
+                .as_ref()
+                .is_some_and(OwnedNamedEvent::is_signaled)
+        });
+        let mut idx = 0;
+        while idx < self.retiring.len() {
+            let r = &mut self.retiring[idx];
+            let replacement_gone = self
+                .workers
+                .get(&r.monitor_key)
+                .is_none_or(|s| s.child.is_none());
+            let timed_out = r.started_at.elapsed() >= RETIRING_WORKER_MAX_WAIT;
+            let already_exited = matches!(r.child.try_wait(), Ok(Some(_)) | Err(_));
+            if already_exited || any_signaled || replacement_gone || timed_out {
+                let mut retired = self.retiring.swap_remove(idx);
+                if !already_exited {
+                    let _ = retired.child.kill();
+                    let _ = retired.child.wait();
+                }
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     /// Queries total live Working Set memory across all running workers in MiB.
@@ -378,6 +507,7 @@ impl WallpaperSupervisor {
         monitor_key: &str,
         wallpaper_path: &Path,
         settings: &AppSettings,
+        ready_event_name: Option<&str>,
     ) -> Result<Child, String> {
         if !self.worker_exe.is_file() {
             let msg = format!(
@@ -400,6 +530,9 @@ impl WallpaperSupervisor {
         if monitor_key != "default" {
             cmd.arg("--monitor").arg(monitor_key);
         }
+        if let Some(ev_name) = ready_event_name {
+            cmd.arg("--ready-event").arg(ev_name);
+        }
         if effective_muted {
             cmd.arg("--mute");
         } else {
@@ -414,10 +547,13 @@ impl WallpaperSupervisor {
         let stderr_stdio = open_worker_stderr_log()
             .map(Stdio::from)
             .unwrap_or_else(Stdio::null);
+        // Spawn at normal CPU priority so initial `.tex` decoding and DX12 shader setup finish
+        // as fast as possible; the worker drops itself to `BELOW_NORMAL_PRIORITY_CLASS` once
+        // frame 1 has presented.
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr_stdio)
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+            .creation_flags(CREATE_NO_WINDOW);
 
         let child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to launch wallpaper worker: {e}");
@@ -430,7 +566,15 @@ impl WallpaperSupervisor {
         Ok(child)
     }
 
+    fn terminate_retiring_children(&mut self) {
+        for mut r in self.retiring.drain(..) {
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+    }
+
     fn terminate_all_children(&mut self) {
+        self.terminate_retiring_children();
         for slot in self.workers.values_mut() {
             terminate_slot(slot);
         }

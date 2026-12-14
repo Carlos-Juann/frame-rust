@@ -472,6 +472,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut rendered_frames = 0u64;
     let mut paused_ticks = 0u64;
     let mut was_all_paused = false;
+    let mut ready_event = parse_str_flag(args, "--ready-event").map(str::to_string);
+    let mut priority_lowered = false;
     let mut next_frame = Instant::now();
     let mut prev_lbutton_down = false;
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
@@ -584,6 +586,13 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 let _ = bundle.renderer.take_sound_specs();
             }
             if manual_paused || ev.all_monitors_paused() {
+                if let Some(ev_name) = ready_event.take() {
+                    frame_desktop_host::signal_named_event(&ev_name);
+                }
+                if !priority_lowered {
+                    priority_lowered = true;
+                    frame_desktop_host::lower_process_priority_below_normal();
+                }
                 if !was_all_paused {
                     was_all_paused = true;
                     // Drain in-flight GPU work and trim working set once on pause transition
@@ -681,6 +690,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
         if any_rendered {
             rendered_frames += 1;
+            if rendered_frames == 1 {
+                if let Some(ev_name) = ready_event.take() {
+                    frame_desktop_host::signal_named_event(&ev_name);
+                }
+                if !priority_lowered {
+                    priority_lowered = true;
+                    frame_desktop_host::lower_process_priority_below_normal();
+                }
+            }
         }
         if let Some(ref mut sp) = sound_player {
             for sfx_name in bundle.renderer.take_sound_triggers() {

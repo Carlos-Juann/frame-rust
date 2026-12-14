@@ -1761,6 +1761,17 @@ impl SceneRenderer {
         ));
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         let mut stats = LoadStats::default();
+        preload_scene_textures_parallel(
+            gpu,
+            assets,
+            &doc,
+            &obj_by_id,
+            &user_props,
+            has_dynamic_layer_scripts,
+            max_uncompressed_tex_dim,
+            &mut tex_cache,
+            &mut stats,
+        );
         let mut skipped_layers = Vec::new();
         let mut nodes: Vec<SceneNode> = Vec::new();
         let mut node_doc_indices: Vec<usize> = Vec::new();
@@ -8471,6 +8482,140 @@ fn resolve_rt_ref(
             .or_else(|| Some(Arc::clone(prev_or_next_rt)));
     }
     fbo_map.get(name).map(Arc::clone)
+}
+
+/// Pre-decodes and uploads all static `.tex` files referenced by visible scene layers and
+/// effects in parallel across CPU cores (`std::thread::scope`), eliminating single-threaded
+/// LZ4/PNG/JPEG/downscale stalls when switching wallpapers.
+#[allow(clippy::too_many_arguments)]
+fn preload_scene_textures_parallel(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    doc: &SceneDocument,
+    obj_by_id: &HashMap<u64, &SceneObject>,
+    user_props: &BTreeMap<String, Value>,
+    has_dynamic_layer_scripts: bool,
+    max_uncompressed_dim: Option<u32>,
+    tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    stats: &mut LoadStats,
+) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut refs: Vec<String> = Vec::new();
+    let mut push_ref = |r: &str| {
+        if !r.is_empty() && !r.starts_with("_rt_") && seen.insert(r.to_string()) {
+            refs.push(r.to_string());
+        }
+    };
+
+    for obj in &doc.objects {
+        let vis = has_dynamic_layer_scripts
+            || (obj
+                .visible
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, user_props))
+                .unwrap_or(true)
+                && is_ancestor_visible(obj.parent, obj_by_id, user_props));
+        if !vis {
+            continue;
+        }
+        if let Some(model_path) = obj
+            .image
+            .as_deref()
+            .or(obj.model.as_deref())
+            .or(obj.sprite.as_deref())
+            && let Some(model_txt) = assets.read_text(model_path)
+            && let Ok(model_def) = ModelDefinition::parse_str(&model_txt)
+            && let Some(mat_path) = model_def.material.as_deref()
+            && let Some(mat_txt) = assets.read_text(mat_path)
+            && let Ok(mat_def) = MaterialDefinition::parse_str(&mat_txt)
+        {
+            for pass in &mat_def.passes {
+                for t in pass.textures.iter().flatten() {
+                    push_ref(t);
+                }
+            }
+        }
+        for eff in &obj.effects {
+            let eff_vis = eff
+                .visible
+                .as_ref()
+                .and_then(|d| dynamic_to_bool(d, user_props))
+                .unwrap_or(true);
+            if !eff_vis {
+                continue;
+            }
+            for pass in &eff.passes {
+                for t in pass.textures.iter().flatten() {
+                    push_ref(t);
+                }
+            }
+        }
+    }
+
+    if refs.len() < 2 {
+        return;
+    }
+
+    // Read raw compressed bytes sequentially from `SceneAssetSource` (fast memory/file I/O),
+    // then fan out CPU-heavy LZ4/PNG/JPEG/WebP decode + resize + GPU upload across cores.
+    let jobs: Vec<(String, String, Vec<u8>)> = refs
+        .into_iter()
+        .filter_map(|tex_ref| {
+            let (resolved, bytes) = assets.read_texture_bytes(&tex_ref)?;
+            Some((tex_ref, resolved, bytes))
+        })
+        .collect();
+    if jobs.len() < 2 {
+        return;
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(8)
+        .min(jobs.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(String, Arc<GpuTexture>)>> =
+        std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    let (ref tex_ref, ref resolved, ref bytes) = jobs[i];
+                    let Ok(tf) = TexFile::from_bytes(bytes) else {
+                        continue;
+                    };
+                    // Leave embedded MP4 video streams (COM STA Media Foundation) and multi-page
+                    // spritesheets for the main layer loader.
+                    if tf.is_video_mp4 || tf.images.len() > 1 {
+                        continue;
+                    }
+                    if let Ok(gpu_tex) =
+                        GpuTexture::from_tex_file_capped(gpu, &tf, resolved, max_uncompressed_dim)
+                        && let Ok(mut guard) = results.lock()
+                    {
+                        guard.push((tex_ref.clone(), Arc::new(gpu_tex)));
+                    }
+                }
+            });
+        }
+    });
+
+    if let Ok(decoded) = results.into_inner() {
+        for (tex_ref, arc) in decoded {
+            if arc.is_bc_compressed {
+                stats.bc_textures += 1;
+            } else {
+                stats.uncompressed_textures += 1;
+            }
+            tex_cache.insert(tex_ref, arc);
+        }
+    }
 }
 
 fn try_load_or_cache_texture(

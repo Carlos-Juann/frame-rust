@@ -185,6 +185,12 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
     println!("System Tray  : {}", tray.is_some());
     println!("Press Ctrl-C or right-click the tray icon -> Exit to stop cleanly.");
 
+    let ready_event = parse_str_flag(args, "--ready-event");
+    if let Some(ev) = ready_event {
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
+
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -396,6 +402,10 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
     if let Some(mon) = parse_str_flag(src, "--monitor") {
         dst.push("--monitor".into());
         dst.push(mon.to_string());
+    }
+    if let Some(ev) = parse_str_flag(src, "--ready-event") {
+        dst.push("--ready-event".into());
+        dst.push(ev.to_string());
     }
     for flag in ["--synthetic", "--no-pause", "--no-tray", "--devtools"] {
         if has_flag(src, flag) {

@@ -6,10 +6,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use naga::back::wgsl;
 use naga::front::glsl::{self, Frontend};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use serde::{Deserialize, Serialize};
+
+/// Bump whenever `we_shader.rs` translation/reflection semantics change so stale disk entries invalidate.
+const SHADER_CACHE_VERSION: &str = "v1";
 
 /// Shader pipeline stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +27,7 @@ pub enum WeShaderStage {
 }
 
 /// Extracted metadata for a non-sampler uniform hoisted into `layout(std140, binding = 0)`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflectedUniform {
     /// Uniform identifier (e.g. `g_ModelViewProjectionMatrix`, `g_Time`, `g_Brightness`).
     pub name: String,
@@ -40,7 +46,7 @@ pub struct ReflectedUniform {
 }
 
 /// Extracted metadata for a `sampler2D`/`samplerCube` split into `(texture, sampler)` bindings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReflectedSampler {
     /// Sampler identifier (e.g. `g_Texture0`).
     pub name: String,
@@ -117,9 +123,10 @@ pub fn extract_sampler_annotations(vert_source: &str, frag_source: &str) -> Vec<
 }
 
 /// Successfully translated and `naga`-validated shader output.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslatedShader {
-    /// Generated GLSL 450 source fed into `naga`.
+    /// Generated GLSL 450 source fed into `naga` (omitted from disk cache for compactness).
+    #[serde(default, skip_serializing)]
     pub glsl_450: String,
     /// Validated WGSL output ready for `wgpu::ShaderSource::Wgsl`.
     pub wgsl: String,
@@ -215,6 +222,22 @@ where
     let mut visited = HashSet::new();
     let expanded = expand_includes(source, &include_resolver, &mut visited, 0)?;
 
+    // Fast path: check disk-backed translated WGSL + reflection cache (bypassed in unit tests
+    // and when `FRAME_DISABLE_SHADER_CACHE=1` is set).
+    let cache_path = shader_cache_file_path(
+        stage,
+        &expanded,
+        combos,
+        varying_locations,
+        vs_varying_types,
+    );
+    if let Some(ref path) = cache_path
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(cached) = serde_json::from_slice::<TranslatedShader>(&bytes)
+    {
+        return Ok(cached);
+    }
+
     let discovered_combos = extract_combo_defaults(&expanded);
     let mut defines: HashMap<String, i64> = HashMap::new();
     defines.insert("GLSL".to_string(), 1);
@@ -289,7 +312,7 @@ where
         .map_err(|e| ShaderTranslateError::WgslEmit(e.to_string()))?;
     let wgsl = patch_wgsl_uniform_scalar_arrays(&raw_wgsl, &uniforms);
 
-    Ok(TranslatedShader {
+    let translated = TranslatedShader {
         glsl_450,
         wgsl,
         bind_group,
@@ -300,7 +323,95 @@ where
         varying_locations: final_varyings,
         varying_types: final_varying_types,
         attribute_locations,
+    };
+    if let Some(ref path) = cache_path
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Ok(json) = serde_json::to_vec(&translated)
+    {
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    Ok(translated)
+}
+
+fn shader_cache_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if cfg!(test) || std::env::var_os("FRAME_DISABLE_SHADER_CACHE").is_some() {
+            return None;
+        }
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Some(base.join("frame-rust").join("shader-cache"))
     })
+    .as_ref()
+}
+
+fn shader_cache_file_path(
+    stage: WeShaderStage,
+    expanded: &str,
+    combos: &BTreeMap<String, i64>,
+    varying_locations: Option<&BTreeMap<String, u32>>,
+    vs_varying_types: Option<&BTreeMap<String, String>>,
+) -> Option<PathBuf> {
+    let dir = shader_cache_dir()?;
+    let (h1, h2) =
+        compute_shader_cache_hash(stage, expanded, combos, varying_locations, vs_varying_types);
+    let prefix = match stage {
+        WeShaderStage::Vertex => "vs",
+        WeShaderStage::Fragment => "fs",
+    };
+    Some(dir.join(format!(
+        "{SHADER_CACHE_VERSION}_{prefix}_{h1:016x}{h2:016x}.json"
+    )))
+}
+
+fn compute_shader_cache_hash(
+    stage: WeShaderStage,
+    expanded: &str,
+    combos: &BTreeMap<String, i64>,
+    varying_locations: Option<&BTreeMap<String, u32>>,
+    vs_varying_types: Option<&BTreeMap<String, String>>,
+) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b).wrapping_add(0x9e37);
+        }
+        h1 ^= 0xff;
+        h2 ^= 0x55;
+    };
+    feed(SHADER_CACHE_VERSION.as_bytes());
+    feed(&[match stage {
+        WeShaderStage::Vertex => 1,
+        WeShaderStage::Fragment => 2,
+    }]);
+    feed(&(expanded.len() as u64).to_le_bytes());
+    feed(expanded.as_bytes());
+    for (k, v) in combos {
+        feed(k.as_bytes());
+        feed(&v.to_le_bytes());
+    }
+    if let Some(vlocs) = varying_locations {
+        for (k, v) in vlocs {
+            feed(k.as_bytes());
+            feed(&v.to_le_bytes());
+        }
+    }
+    if let Some(vtypes) = vs_varying_types {
+        for (k, v) in vtypes {
+            feed(k.as_bytes());
+            feed(v.as_bytes());
+        }
+    }
+    (h1, h2)
 }
 
 /// Convenience helper that translates a vertex + fragment shader pair while aligning

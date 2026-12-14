@@ -135,6 +135,11 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         host.embed_target().mode,
     );
 
+    if let Some(ev) = parse_str_flag(flag_args, "--ready-event") {
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
+
     run_web_event_loop(
         &mut host,
         &mut views,

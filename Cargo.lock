@@ -713,6 +713,7 @@ dependencies = [
  "naga",
  "pollster",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "tracing",
  "wgpu",
