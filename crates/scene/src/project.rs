@@ -1,6 +1,6 @@
 //! Clean-room `project.json` data model and loader for Wallpaper Engine wallpapers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -125,9 +125,12 @@ pub struct WallpaperProject {
     /// Optional Steam Workshop ID (serialized as string or number in some projects).
     #[serde(default)]
     pub workshopid: Option<Value>,
-    /// Optional preset target folder/file (for `"type": "preset"` wallpapers).
+    /// Optional base Workshop ID dependency (used by Steam Workshop presets).
     #[serde(default, deserialize_with = "crate::flex::opt_string")]
-    pub preset: Option<String>,
+    pub dependency: Option<String>,
+    /// Optional preset target folder/file (string) OR preset property overrides (JSON object).
+    #[serde(default)]
+    pub preset: Option<Value>,
     /// General capabilities and user-customizable properties.
     #[serde(default)]
     pub general: ProjectGeneral,
@@ -188,11 +191,14 @@ impl WallpaperProject {
     }
 
     /// Returns the typed [`WallpaperType`] parsed case-insensitively, inferring from `file`
-    /// extension when legacy Wallpaper Engine `project.json` files omit `"type"` (e.g. `techno`).
+    /// extension or preset metadata when `project.json` omits `"type"`.
     #[must_use]
     pub fn wallpaper_type(&self) -> WallpaperType {
         let parsed = WallpaperType::parse(&self.raw_type);
         if matches!(parsed, WallpaperType::Other(ref s) if s.trim().is_empty()) {
+            if self.preset_target().is_some() || !self.preset_overrides().is_empty() {
+                return WallpaperType::Preset;
+            }
             let ext = Path::new(self.file.trim())
                 .extension()
                 .and_then(|e| e.to_str())
@@ -207,6 +213,36 @@ impl WallpaperProject {
             };
         }
         parsed
+    }
+
+    /// Returns the referenced base wallpaper ID/path for a preset wallpaper (`dependency` or string `preset`).
+    #[must_use]
+    pub fn preset_target(&self) -> Option<&str> {
+        self.dependency
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.preset
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Extracts property overrides from a Workshop preset's `"preset": { ... }` object.
+    #[must_use]
+    pub fn preset_overrides(&self) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        if let Some(obj) = self.preset.as_ref().and_then(Value::as_object) {
+            for (k, v) in obj {
+                if !v.is_null() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Returns merged user properties (preferring `general.properties` over legacy root `properties`).
@@ -407,5 +443,27 @@ mod tests {
         let raw = r#"{ "title": "Techno", "file": "techno.json" }"#;
         let proj = WallpaperProject::parse_str(raw).expect("valid legacy project.json");
         assert_eq!(proj.wallpaper_type(), WallpaperType::Scene);
+    }
+
+    #[test]
+    fn parses_workshop_preset_dependency_and_property_overrides() {
+        let raw = r#"{
+            "title": "blue ness",
+            "dependency": "2156479578",
+            "preset": {
+                "background_color": "0 0.02 0.04",
+                "speed": 2.5,
+                "Texte": null
+            }
+        }"#;
+        let proj = WallpaperProject::parse_str(raw).expect("valid preset project.json");
+        assert_eq!(proj.wallpaper_type(), WallpaperType::Preset);
+        assert_eq!(proj.preset_target(), Some("2156479578"));
+        let overrides = proj.preset_overrides();
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(
+            overrides.get("background_color").and_then(Value::as_str),
+            Some("0 0.02 0.04")
+        );
     }
 }

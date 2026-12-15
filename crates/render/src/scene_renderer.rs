@@ -34,6 +34,7 @@ use crate::particles::{ParticleFrameContext, ParticleLayer};
 use crate::puppet::PuppetRig;
 use crate::text::TextQuadRenderer;
 use crate::texture::GpuTexture;
+use crate::timeline::{TimelineMode, TimelineTrack};
 use crate::video_tex::VideoTexturePlayer;
 use crate::we_shader::{
     ReflectedUniform, TranslatedShader, extract_sampler_annotations, translate_we_shader_pair,
@@ -1060,6 +1061,12 @@ impl SpriteSheetAnim {
     }
 }
 
+struct AnimatedConstant {
+    key: String,
+    track: TimelineTrack,
+    base: [f32; 4],
+}
+
 struct CompiledPass {
     pipeline: wgpu::RenderPipeline,
     vs_uniforms: CompactStageUniforms,
@@ -1080,6 +1087,8 @@ struct CompiledPass {
     constants: BTreeMap<String, Value>,
     /// Optional SceneScript-driven scalar `constantshadervalues` overrides evaluated per frame.
     scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)>,
+    /// Optional timeline-keyframe animated `constantshadervalues` overrides evaluated per frame.
+    animated_constants: Vec<AnimatedConstant>,
     geometry: PassGeometry,
     target: PassTarget,
     /// Optional GPU texture copy executed immediately before this pass (for `command: "copy"`).
@@ -1119,6 +1128,111 @@ struct LayerScripts {
     puppet_blends: Vec<(usize, ScriptedF32)>,
 }
 
+#[derive(Default)]
+struct LayerTimelines {
+    visible: Option<(TimelineTrack, bool)>,
+    alpha: Option<(TimelineTrack, f32)>,
+    color: Option<(TimelineTrack, [f32; 3])>,
+    origin: Option<(TimelineTrack, [f32; 3])>,
+    scale: Option<(TimelineTrack, [f32; 3])>,
+    angles: Option<(TimelineTrack, [f32; 3])>,
+}
+
+impl LayerTimelines {
+    fn from_object(
+        obj: &SceneObject,
+        initial_visible: bool,
+        origin: [f32; 3],
+        scale: [f32; 3],
+        angles: [f32; 3],
+        color: [f32; 3],
+        alpha: f32,
+    ) -> Self {
+        let parse = |dv: Option<&DynamicValue>| -> Option<TimelineTrack> {
+            let dv = dv?;
+            let anim = dv.animation_json()?;
+            let track = TimelineTrack::from_animation_json(anim)?;
+            // One-shot animations paired with a script referencing `getAnimation` are explicitly
+            // triggered by script events (e.g. `mediaPropertiesChanged`) rather than auto-played.
+            if track.mode() == TimelineMode::Single
+                && dv
+                    .script_binding()
+                    .is_some_and(|(src, _)| src.contains("getAnimation"))
+            {
+                return None;
+            }
+            Some(track)
+        };
+        Self {
+            visible: parse(obj.visible.as_ref()).map(|t| (t, initial_visible)),
+            alpha: parse(obj.alpha.as_ref()).map(|t| (t, alpha)),
+            color: parse(obj.color.as_ref()).map(|t| (t, color)),
+            origin: parse(obj.origin.as_ref()).map(|t| (t, origin)),
+            scale: parse(obj.scale.as_ref()).map(|t| (t, scale)),
+            angles: parse(obj.angles.as_ref()).map(|t| (t, angles)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_to(
+        &self,
+        time_sec: f32,
+        visible: &Cell<bool>,
+        alpha: &Cell<f32>,
+        color: &Cell<[f32; 3]>,
+        origin: &Cell<[f32; 3]>,
+        scale: &Cell<[f32; 3]>,
+        angles: &Cell<[f32; 3]>,
+    ) {
+        if let Some((t, base)) = &self.visible {
+            let v = t.eval_f32(time_sec, if *base { 1.0 } else { 0.0 });
+            visible.set(v >= 0.5);
+        }
+        if let Some((t, base)) = &self.alpha {
+            alpha.set(t.eval_f32(time_sec, *base).clamp(0.0, 1.0));
+        }
+        if let Some((t, base)) = &self.color {
+            color.set(t.eval_vec3(time_sec, *base));
+        }
+        if let Some((t, base)) = &self.origin {
+            origin.set(t.eval_vec3(time_sec, *base));
+        }
+        if let Some((t, base)) = &self.scale {
+            scale.set(t.eval_vec3(time_sec, *base));
+        }
+        if let Some((t, base)) = &self.angles {
+            angles.set(t.eval_vec3(time_sec, *base));
+        }
+    }
+}
+
+struct PreparedParticleNode {
+    name: String,
+    visible: Cell<bool>,
+    origin: Cell<[f32; 3]>,
+    scale: Cell<[f32; 3]>,
+    angles: Cell<[f32; 3]>,
+    color: Cell<[f32; 3]>,
+    alpha: Cell<f32>,
+    timelines: LayerTimelines,
+    scripts: LayerScripts,
+    layer: Box<ParticleLayer>,
+}
+
+/// Zero-GPU-allocation controller node for hidden (`visible: false`) scene objects that execute
+/// SceneScripts or timeline animations driving `shared.*` state or timers.
+struct PreparedScriptController {
+    name: String,
+    visible: Cell<bool>,
+    origin: Cell<[f32; 3]>,
+    scale: Cell<[f32; 3]>,
+    angles: Cell<[f32; 3]>,
+    color: Cell<[f32; 3]>,
+    alpha: Cell<f32>,
+    timelines: LayerTimelines,
+    scripts: LayerScripts,
+}
+
 struct PreparedTextLayer {
     name: String,
     visible: Cell<bool>,
@@ -1132,6 +1246,7 @@ struct PreparedTextLayer {
     alpha: Cell<f32>,
     runtime_text: RefCell<Option<String>>,
     renderer: TextQuadRenderer,
+    timelines: LayerTimelines,
     scripts: LayerScripts,
 }
 
@@ -1178,6 +1293,7 @@ struct PreparedLayer {
     spritesheet: Option<SpriteSheetAnim>,
     /// Optional live `Text` rasterizer backing an effect-bearing `Text` layer (`obj.effects` non-empty).
     text_source: Option<(TextQuadRenderer, RefCell<Option<String>>)>,
+    timelines: LayerTimelines,
     scripts: LayerScripts,
     passes: Vec<CompiledPass>,
 }
@@ -1216,6 +1332,7 @@ struct PreparedModel3D {
     reflected: bool,
     cast_shadow: bool,
     puppet_rig: Option<PuppetRig>,
+    timelines: LayerTimelines,
     scripts: LayerScripts,
     submeshes: Vec<PreparedModelSubmesh>,
 }
@@ -1312,8 +1429,9 @@ impl DynamicSceneNode {
 enum SceneNode {
     Image(Box<PreparedLayer>),
     Model3D(Box<PreparedModel3D>),
-    Particle(Box<ParticleLayer>),
+    Particle(Box<PreparedParticleNode>),
     Text(Box<PreparedTextLayer>),
+    ScriptController(Box<PreparedScriptController>),
 }
 
 /// Multi-layer, multi-pass, 3D mesh, particle, puppet, text, light, sound, and SceneScript Wallpaper Engine scene renderer.
@@ -1920,17 +2038,87 @@ impl SceneRenderer {
                 .unwrap_or(true);
             let initial_visible =
                 visible && is_ancestor_visible(obj.parent, &obj_by_id, &user_props);
-            if !initial_visible
-                && (!has_dynamic_layer_scripts
-                    || !matches!(
+            let can_become_visible = obj_can_become_visible(obj);
+            if !initial_visible {
+                let keep_drawable = (has_dynamic_layer_scripts || can_become_visible)
+                    && matches!(
                         obj.kind(),
                         SceneObjectKind::ImageOrModel
                             | SceneObjectKind::Text
                             | SceneObjectKind::Model3D
-                    ))
-            {
-                skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
-                continue;
+                            | SceneObjectKind::Particle
+                    );
+                if !keep_drawable {
+                    if obj_has_any_script(obj) {
+                        let origin = obj
+                            .origin
+                            .as_ref()
+                            .and_then(|d| dynamic_to_vec3(d, &user_props))
+                            .unwrap_or([0.0, 0.0, 0.0]);
+                        let scale = obj
+                            .scale
+                            .as_ref()
+                            .and_then(|d| dynamic_to_vec3(d, &user_props))
+                            .unwrap_or([1.0, 1.0, 1.0]);
+                        let angles = obj
+                            .angles
+                            .as_ref()
+                            .and_then(|d| dynamic_to_vec3(d, &user_props))
+                            .unwrap_or([0.0, 0.0, 0.0]);
+                        let color = obj
+                            .color
+                            .as_ref()
+                            .and_then(|d| dynamic_to_vec3(d, &user_props))
+                            .unwrap_or([1.0, 1.0, 1.0]);
+                        let alpha = obj
+                            .alpha
+                            .as_ref()
+                            .and_then(|d| dynamic_to_f32(d, &user_props))
+                            .unwrap_or(1.0);
+                        let timelines = LayerTimelines::from_object(
+                            obj,
+                            initial_visible,
+                            origin,
+                            scale,
+                            angles,
+                            color,
+                            alpha,
+                        );
+                        let scripts = compile_layer_scripts(
+                            &mut script_engine,
+                            (ortho_w, ortho_h),
+                            &user_props,
+                            &doc.objects,
+                            obj,
+                            initial_visible,
+                            origin,
+                            scale,
+                            angles,
+                            color,
+                            alpha,
+                            "",
+                            None,
+                            &mut stats,
+                        );
+                        node_doc_indices.push(doc_layer_idx);
+                        nodes.push(SceneNode::ScriptController(Box::new(
+                            PreparedScriptController {
+                                name: obj.name.clone(),
+                                visible: Cell::new(initial_visible),
+                                origin: Cell::new(origin),
+                                scale: Cell::new(scale),
+                                angles: Cell::new(angles),
+                                color: Cell::new(color),
+                                alpha: Cell::new(alpha),
+                                timelines,
+                                scripts,
+                            },
+                        )));
+                    } else {
+                        skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
+                    }
+                    continue;
+                }
             }
             if obj.kind() == SceneObjectKind::Model3D {
                 let Some(mdl_path) = obj.model.as_deref() else {
@@ -2182,6 +2370,8 @@ impl SceneRenderer {
                     .visible
                     .as_ref()
                     .map_or(initial_visible, |s| s.current.get());
+                let timelines =
+                    LayerTimelines::from_object(obj, init_vis, origin, scale, angles, color, alpha);
                 stats.models_3d_loaded += 1;
                 node_doc_indices.push(doc_layer_idx);
                 nodes.push(SceneNode::Model3D(Box::new(PreparedModel3D {
@@ -2198,6 +2388,7 @@ impl SceneRenderer {
                     reflected: obj.reflected == Some(true),
                     cast_shadow: obj.castshadow.unwrap_or(true),
                     puppet_rig: rig,
+                    timelines,
                     scripts,
                     submeshes,
                 })));
@@ -2284,8 +2475,42 @@ impl SceneRenderer {
                     } else {
                         stats.uncompressed_textures += 1;
                     }
+                    let scripts = compile_layer_scripts(
+                        &mut script_engine,
+                        (ortho_w, ortho_h),
+                        &user_props,
+                        &doc.objects,
+                        obj,
+                        initial_visible,
+                        origin,
+                        scale,
+                        angles,
+                        color,
+                        alpha,
+                        "",
+                        None,
+                        &mut stats,
+                    );
+                    let init_vis = scripts
+                        .visible
+                        .as_ref()
+                        .map_or(initial_visible, |s| s.current.get());
+                    let timelines = LayerTimelines::from_object(
+                        obj, init_vis, origin, scale, angles, color, alpha,
+                    );
                     node_doc_indices.push(doc_layer_idx);
-                    nodes.push(SceneNode::Particle(Box::new(pl)));
+                    nodes.push(SceneNode::Particle(Box::new(PreparedParticleNode {
+                        name: obj.name.clone(),
+                        visible: Cell::new(init_vis),
+                        origin: Cell::new(origin),
+                        scale: Cell::new(scale),
+                        angles: Cell::new(angles),
+                        color: Cell::new(color),
+                        alpha: Cell::new(alpha),
+                        timelines,
+                        scripts,
+                        layer: Box::new(pl),
+                    })));
                 } else {
                     skipped_layers.push(format!(
                         "[{idx}] {:?} (particle preset `{particle_path}` unavailable or empty)",
@@ -2462,6 +2687,9 @@ impl SceneRenderer {
                                     SceneVertex::slice_as_bytes(&quad_verts),
                                 );
                                 let local_ortho = Mat4::ortho_wgpu(x0, x1, y0, y1, -10.0, 10.0);
+                                let timelines = LayerTimelines::from_object(
+                                    obj, init_vis, origin, scale, angles, color, alpha,
+                                );
                                 stats.texts_loaded += 1;
                                 node_doc_indices.push(doc_layer_idx);
                                 nodes.push(SceneNode::Image(Box::new(PreparedLayer {
@@ -2490,12 +2718,16 @@ impl SceneRenderer {
                                     secondary_puppets: Vec::new(),
                                     spritesheet: None,
                                     text_source: Some((renderer, RefCell::new(None))),
+                                    timelines,
                                     scripts,
                                     passes: eff_passes,
                                 })));
                                 continue;
                             }
                             // If all effects failed to compile, fall back gracefully to plain Text draw.
+                            let timelines = LayerTimelines::from_object(
+                                obj, init_vis, origin, scale, angles, color, alpha,
+                            );
                             stats.texts_loaded += 1;
                             node_doc_indices.push(doc_layer_idx);
                             nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
@@ -2511,6 +2743,7 @@ impl SceneRenderer {
                                 alpha: Cell::new(alpha),
                                 runtime_text: RefCell::new(None),
                                 renderer,
+                                timelines,
                                 scripts,
                             })));
                         }
@@ -2532,6 +2765,9 @@ impl SceneRenderer {
                     &user_props,
                 ) {
                     Ok(renderer) => {
+                        let timelines = LayerTimelines::from_object(
+                            obj, init_vis, origin, scale, angles, color, alpha,
+                        );
                         stats.texts_loaded += 1;
                         node_doc_indices.push(doc_layer_idx);
                         nodes.push(SceneNode::Text(Box::new(PreparedTextLayer {
@@ -2547,6 +2783,7 @@ impl SceneRenderer {
                             alpha: Cell::new(alpha),
                             runtime_text: RefCell::new(None),
                             renderer,
+                            timelines,
                             scripts,
                         })));
                     }
@@ -3115,6 +3352,7 @@ impl SceneRenderer {
                                 &[],
                                 BTreeMap::new(),
                                 Vec::new(),
+                                Vec::new(),
                                 OFFSCREEN_FORMAT,
                                 wgpu::BlendState::REPLACE,
                                 wgpu::ColorWrites::ALL,
@@ -3529,6 +3767,8 @@ impl SceneRenderer {
                 .visible
                 .as_ref()
                 .map_or(initial_visible, |s| s.current.get());
+            let timelines =
+                LayerTimelines::from_object(obj, init_vis, origin, scale, angles, color, alpha);
 
             node_doc_indices.push(doc_layer_idx);
             nodes.push(SceneNode::Image(Box::new(PreparedLayer {
@@ -3557,6 +3797,7 @@ impl SceneRenderer {
                 secondary_puppets,
                 spritesheet: spritesheet_anim,
                 text_source: None,
+                timelines,
                 scripts,
                 passes: prepared_passes,
             })));
@@ -3670,7 +3911,7 @@ impl SceneRenderer {
                     .chain(s.pass.fs_uniforms.uniforms.iter())
                     .any(|u| u.name.starts_with("g_AudioSpectrum"))
             }),
-            SceneNode::Particle(_) | SceneNode::Text(_) => false,
+            SceneNode::Particle(_) | SceneNode::Text(_) | SceneNode::ScriptController(_) => false,
         });
         let script_uses_audio = script_engine
             .as_ref()
@@ -3914,10 +4155,131 @@ impl SceneRenderer {
         }
     }
 
+    fn step_layer_timelines(&self, time_sec: f32) {
+        for node in &self.nodes {
+            match node {
+                SceneNode::Image(layer) => layer.timelines.apply_to(
+                    time_sec,
+                    &layer.visible,
+                    &layer.alpha,
+                    &layer.color,
+                    &layer.origin,
+                    &layer.scale,
+                    &layer.angles,
+                ),
+                SceneNode::Model3D(m3d) => m3d.timelines.apply_to(
+                    time_sec,
+                    &m3d.visible,
+                    &m3d.alpha,
+                    &m3d.color,
+                    &m3d.origin,
+                    &m3d.scale,
+                    &m3d.angles,
+                ),
+                SceneNode::Text(tl) => tl.timelines.apply_to(
+                    time_sec,
+                    &tl.visible,
+                    &tl.alpha,
+                    &tl.color,
+                    &tl.origin,
+                    &tl.scale,
+                    &tl.angles,
+                ),
+                SceneNode::Particle(pn) => pn.timelines.apply_to(
+                    time_sec,
+                    &pn.visible,
+                    &pn.alpha,
+                    &pn.color,
+                    &pn.origin,
+                    &pn.scale,
+                    &pn.angles,
+                ),
+                SceneNode::ScriptController(sc) => sc.timelines.apply_to(
+                    time_sec,
+                    &sc.visible,
+                    &sc.alpha,
+                    &sc.color,
+                    &sc.origin,
+                    &sc.scale,
+                    &sc.angles,
+                ),
+            }
+        }
+    }
+
     fn step_layer_scripts(&self, gpu: &GpuContext, se: &mut SceneScriptEngine, time_sec: f32) {
         for node in &self.nodes {
             match node {
-                SceneNode::Particle(_) => {}
+                SceneNode::Particle(pn) => {
+                    if let Some(s) = &pn.scripts.visible {
+                        let v = se.update_bool(s.handle, pn.visible.get());
+                        s.current.set(v);
+                        pn.visible.set(v);
+                    }
+                    if let Some(s) = &pn.scripts.alpha {
+                        let v = se.update_f32(s.handle, pn.alpha.get());
+                        s.current.set(v);
+                        pn.alpha.set(v);
+                    }
+                    if let Some(s) = &pn.scripts.color {
+                        let v = se.update_vec3(s.handle, pn.color.get());
+                        s.current.set(v);
+                        pn.color.set(v);
+                    }
+                    if let Some(s) = &pn.scripts.origin {
+                        let v = se.update_vec3(s.handle, pn.origin.get());
+                        s.current.set(v);
+                        pn.origin.set(v);
+                    }
+                    if let Some(s) = &pn.scripts.scale {
+                        let v = se.update_vec3(s.handle, pn.scale.get());
+                        s.current.set(v);
+                        pn.scale.set(v);
+                    }
+                    if let Some(s) = &pn.scripts.angles {
+                        let a = pn.angles.get();
+                        let cur_deg = [a[0].to_degrees(), a[1].to_degrees(), a[2].to_degrees()];
+                        let v = se.update_vec3(s.handle, cur_deg);
+                        s.current.set(v);
+                        pn.angles
+                            .set([v[0].to_radians(), v[1].to_radians(), v[2].to_radians()]);
+                    }
+                }
+                SceneNode::ScriptController(sc) => {
+                    if let Some(s) = &sc.scripts.visible {
+                        let v = se.update_bool(s.handle, sc.visible.get());
+                        s.current.set(v);
+                        sc.visible.set(v);
+                    }
+                    if let Some(s) = &sc.scripts.alpha {
+                        let v = se.update_f32(s.handle, sc.alpha.get());
+                        s.current.set(v);
+                        sc.alpha.set(v);
+                    }
+                    if let Some(s) = &sc.scripts.color {
+                        let v = se.update_vec3(s.handle, sc.color.get());
+                        s.current.set(v);
+                        sc.color.set(v);
+                    }
+                    if let Some(s) = &sc.scripts.origin {
+                        let v = se.update_vec3(s.handle, sc.origin.get());
+                        s.current.set(v);
+                        sc.origin.set(v);
+                    }
+                    if let Some(s) = &sc.scripts.scale {
+                        let v = se.update_vec3(s.handle, sc.scale.get());
+                        s.current.set(v);
+                        sc.scale.set(v);
+                    }
+                    if let Some(s) = &sc.scripts.angles {
+                        let a = sc.angles.get();
+                        let cur_deg = [a[0].to_degrees(), a[1].to_degrees(), a[2].to_degrees()];
+                        let v = se.update_vec3(s.handle, cur_deg);
+                        s.current.set(v);
+                        sc.angles
+                            .set([v[0].to_radians(), v[1].to_radians(), v[2].to_radians()]);
+                    }
+                }
                 SceneNode::Text(tl) => {
                     if let Some(s) = &tl.scripts.visible {
                         let v = se.update_bool(s.handle, tl.visible.get());
@@ -4098,6 +4460,7 @@ impl SceneRenderer {
         for (tex, player) in &self.video_textures {
             player.advance_and_upload(gpu.queue(), &tex.texture, time_sec);
         }
+        self.step_layer_timelines(time_sec);
 
         let (scene_view, scene_w, scene_h) = if let Some(rt) = &self.scene_rt {
             (&rt.view, rt.texture_size.0, rt.texture_size.1)
@@ -4530,6 +4893,7 @@ impl SceneRenderer {
                         textures: &sub.pass.textures,
                         constants: &sub.pass.constants,
                         scripted_constants: &[],
+                        animated_constants: &[],
                         ambient_color: self.ambient_color,
                         skylight_color: self.skylight_color,
                         fog_distance_color: self.fog_distance_color,
@@ -4700,6 +5064,7 @@ impl SceneRenderer {
         let mut depth_cleared = false;
         let mut ubo_buf = self.ubo_scratch.borrow_mut();
         let mut pass_scripted_consts: Vec<(&str, f32)> = Vec::new();
+        let mut pass_anim_consts: Vec<(&str, [f32; 4])> = Vec::new();
 
         let flush_scene_draws = |draws: &mut Vec<SceneOutputDraw<'_>>,
                                  enc: &mut wgpu::CommandEncoder,
@@ -4896,6 +5261,7 @@ impl SceneRenderer {
                         textures: &tpl.pass.textures,
                         constants: &tpl.pass.constants,
                         scripted_constants: &[],
+                        animated_constants: &[],
                         ambient_color: self.ambient_color,
                         skylight_color: self.skylight_color,
                         fog_distance_color: self.fog_distance_color,
@@ -4967,7 +5333,12 @@ impl SceneRenderer {
                 }
             }
             let layer = match node {
-                SceneNode::Particle(pl) => {
+                SceneNode::ScriptController(_) => continue,
+                SceneNode::Particle(pn) => {
+                    if !pn.visible.get() || pn.alpha.get() <= 1e-4 {
+                        continue;
+                    }
+                    let pl = &pn.layer;
                     if pl.needs_scene_capture()
                         && let (Some(src_rt), Some(dst_rt)) = (&self.scene_rt, &self.refract_bg_rt)
                         && src_rt.texture_size == dst_rt.texture_size
@@ -4999,13 +5370,16 @@ impl SceneRenderer {
                             },
                         );
                     }
-                    let px = pl.origin[0] + parallax_dx * pl.parallax_depth[0];
-                    let py = pl.origin[1] + parallax_dy * pl.parallax_depth[1];
+                    let origin = pn.origin.get();
+                    let scale = pn.scale.get();
+                    let angles = pn.angles.get();
+                    let px = origin[0] + parallax_dx * pl.parallax_depth[0];
+                    let py = origin[1] + parallax_dy * pl.parallax_depth[1];
                     let local = Mat4::mul(
-                        Mat4::translate(px, py, pl.origin[2]),
+                        Mat4::translate(px, py, origin[2]),
                         Mat4::mul(
-                            Mat4::rotate_euler_xyz(pl.angles[0], pl.angles[1], pl.angles[2]),
-                            Mat4::scale(pl.scale[0], pl.scale[1], pl.scale[2]),
+                            Mat4::rotate_euler_xyz(angles[0], angles[1], angles[2]),
+                            Mat4::scale(scale[0], scale[1], scale[2]),
                         ),
                     );
                     let model = Mat4::mul(Mat4(pl.parent_transform), local);
@@ -5115,6 +5489,11 @@ impl SceneRenderer {
                                     pass_scripted_consts.push((key.as_str(), v));
                                 }
                             }
+                            pass_anim_consts.clear();
+                            for ac in &sub.pass.animated_constants {
+                                pass_anim_consts
+                                    .push((ac.key.as_str(), ac.track.eval_vec4(time_sec, ac.base)));
+                            }
                             let ctx = UniformEvalContext {
                                 mvp: world_mvp,
                                 effect_mvp: world_mvp,
@@ -5134,6 +5513,7 @@ impl SceneRenderer {
                                 textures: &sub.pass.textures,
                                 constants: &sub.pass.constants,
                                 scripted_constants: &pass_scripted_consts,
+                                animated_constants: &pass_anim_consts,
                                 ambient_color: self.ambient_color,
                                 skylight_color: self.skylight_color,
                                 fog_distance_color: self.fog_distance_color,
@@ -5408,6 +5788,11 @@ impl SceneRenderer {
                             pass_scripted_consts.push((key.as_str(), v));
                         }
                     }
+                    pass_anim_consts.clear();
+                    for ac in &cpass.animated_constants {
+                        pass_anim_consts
+                            .push((ac.key.as_str(), ac.track.eval_vec4(time_sec, ac.base)));
+                    }
 
                     let (pass_mvp, pass_viewport) = match (&cpass.target, cpass.geometry) {
                         (
@@ -5473,6 +5858,7 @@ impl SceneRenderer {
                         textures: &cpass.textures,
                         constants: &cpass.constants,
                         scripted_constants: &pass_scripted_consts,
+                        animated_constants: &pass_anim_consts,
                         ambient_color: self.ambient_color,
                         skylight_color: self.skylight_color,
                         fog_distance_color: self.fog_distance_color,
@@ -5679,6 +6065,7 @@ impl SceneRenderer {
                                             textures: &sub.pass.textures,
                                             constants: &sub.pass.constants,
                                             scripted_constants: &[],
+                                            animated_constants: &[],
                                             ambient_color: self.ambient_color,
                                             skylight_color: self.skylight_color,
                                             fog_distance_color: self.fog_distance_color,
@@ -6126,6 +6513,93 @@ fn scene_has_dynamic_layer_scripts(doc: &SceneDocument) -> bool {
     })
 }
 
+/// Returns `true` when `obj.visible` can change at runtime via a SceneScript or timeline animation.
+fn obj_can_become_visible(obj: &SceneObject) -> bool {
+    obj.visible
+        .as_ref()
+        .is_some_and(|d| d.has_script() || d.has_animation())
+}
+
+/// Returns `true` when `obj` carries any SceneScript on its transform, visibility, appearance,
+/// text, or effect parameters (even if `visible: false`, so hidden controller layers keep running!).
+fn obj_has_any_script(obj: &SceneObject) -> bool {
+    obj.visible.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.origin.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.scale.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.angles.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.alpha.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.color.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.text.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.effects.iter().any(|eff| {
+            eff.visible.as_ref().is_some_and(DynamicValue::has_script)
+                || eff.passes.iter().any(|p| {
+                    p.constantshadervalues
+                        .values()
+                        .any(|v| v.get("script").and_then(Value::as_str).is_some())
+                })
+        })
+}
+
+/// Extracts a timeline-animated shader constant from a raw `constantshadervalues` JSON value.
+fn extract_animated_constant(
+    key: &str,
+    raw_v: &Value,
+    resolved: &Value,
+) -> Option<AnimatedConstant> {
+    let anim = raw_v.get("animation")?;
+    let track = TimelineTrack::from_animation_json(anim)?;
+    if track.mode() == TimelineMode::Single
+        && raw_v
+            .get("script")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("getAnimation"))
+    {
+        return None;
+    }
+    let base = json_value_to_vec4(resolved);
+    Some(AnimatedConstant {
+        key: key.to_string(),
+        track,
+        base,
+    })
+}
+
+fn json_value_to_vec4(v: &Value) -> [f32; 4] {
+    match v {
+        Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(0.0) as f32;
+            [f, f, f, f]
+        }
+        Value::Bool(b) => {
+            let f = if *b { 1.0 } else { 0.0 };
+            [f, f, f, f]
+        }
+        Value::String(s) => {
+            let mut out = [0.0f32; 4];
+            let mut count = 0usize;
+            for tok in s.split_whitespace().take(4) {
+                if let Ok(f) = tok.parse::<f32>() {
+                    out[count] = f;
+                    count += 1;
+                }
+            }
+            if count == 1 {
+                [out[0], out[0], out[0], out[0]]
+            } else {
+                out
+            }
+        }
+        Value::Array(arr) => {
+            let mut out = [0.0f32; 4];
+            for (i, item) in arr.iter().take(4).enumerate() {
+                out[i] = item.as_f64().unwrap_or(0.0) as f32;
+            }
+            out
+        }
+        _ => [0.0; 4],
+    }
+}
+
 fn normalize_asset_key(path: &str) -> String {
     path.trim()
         .replace('\\', "/")
@@ -6424,7 +6898,34 @@ fn apply_layer_mutations(
     }
     for node in nodes {
         match node {
-            SceneNode::Particle(_) => {}
+            SceneNode::Particle(pn) => {
+                if let Some(m) = muts.get(&pn.name) {
+                    pn.visible.set(m.visible);
+                    pn.origin.set(m.origin);
+                    pn.scale.set(m.scale);
+                    pn.angles.set([
+                        m.angles[0].to_radians(),
+                        m.angles[1].to_radians(),
+                        m.angles[2].to_radians(),
+                    ]);
+                    pn.alpha.set(m.alpha);
+                    pn.color.set(m.color);
+                }
+            }
+            SceneNode::ScriptController(sc) => {
+                if let Some(m) = muts.get(&sc.name) {
+                    sc.visible.set(m.visible);
+                    sc.origin.set(m.origin);
+                    sc.scale.set(m.scale);
+                    sc.angles.set([
+                        m.angles[0].to_radians(),
+                        m.angles[1].to_radians(),
+                        m.angles[2].to_radians(),
+                    ]);
+                    sc.alpha.set(m.alpha);
+                    sc.color.set(m.color);
+                }
+            }
             SceneNode::Image(layer) => {
                 if let Some(m) = muts.get(&layer.name) {
                     layer.visible.set(m.visible);
@@ -7171,16 +7672,23 @@ fn build_layer_effect_passes(
             let mut constants: BTreeMap<String, Value> = BTreeMap::new();
             apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
             let mut raw_const_scripts: BTreeMap<String, Value> = BTreeMap::new();
+            let mut raw_const_anims: BTreeMap<String, Value> = BTreeMap::new();
             for (k, v) in &mat_pass.constantshadervalues {
                 constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
                 if v.get("script").and_then(Value::as_str).is_some() {
                     raw_const_scripts.insert(k.clone(), v.clone());
+                }
+                if v.get("animation").is_some() {
+                    raw_const_anims.insert(k.clone(), v.clone());
                 }
             }
             for (k, v) in &pass_spec.constantshadervalues {
                 constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
                 if v.get("script").and_then(Value::as_str).is_some() {
                     raw_const_scripts.insert(k.clone(), v.clone());
+                }
+                if v.get("animation").is_some() {
+                    raw_const_anims.insert(k.clone(), v.clone());
                 }
             }
             if let Some(ov) = scene_override {
@@ -7189,6 +7697,18 @@ fn build_layer_effect_passes(
                     if v.get("script").and_then(Value::as_str).is_some() {
                         raw_const_scripts.insert(k.clone(), v.clone());
                     }
+                    if v.get("animation").is_some() {
+                        raw_const_anims.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            let mut animated_constants: Vec<AnimatedConstant> = Vec::new();
+            for (k, raw_v) in &raw_const_anims {
+                if let Some(resolved) = constants.get(k)
+                    && let Some(ac) = extract_animated_constant(k, raw_v, resolved)
+                {
+                    animated_constants.push(ac);
                 }
             }
 
@@ -7302,6 +7822,7 @@ fn build_layer_effect_passes(
                 &[],
                 constants,
                 scripted_constants,
+                animated_constants,
                 pass_format,
                 pass_blend,
                 wgpu::ColorWrites::ALL,
@@ -7379,6 +7900,7 @@ fn build_layer_effect_passes(
                 vec![Arc::clone(&prev_rt)],
                 &[],
                 BTreeMap::new(),
+                Vec::new(),
                 Vec::new(),
                 final_output_format,
                 blend,
@@ -7503,9 +8025,13 @@ fn compile_model3d_submesh_pass(
     let mut constants = BTreeMap::new();
     apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
     let mut scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)> = Vec::new();
+    let mut animated_constants: Vec<AnimatedConstant> = Vec::new();
     let shader_label = mat_pass.shader.as_deref().unwrap_or("generic4");
     for (k, v) in &mat_pass.constantshadervalues {
         let resolved = resolve_maybe_dynamic(v, user_props);
+        if let Some(ac) = extract_animated_constant(k, v, &resolved) {
+            animated_constants.push(ac);
+        }
         if let Some(src) = v.get("script").and_then(Value::as_str)
             && let Some(se) =
                 ensure_script_engine(script_engine, canvas_size, user_props, all_objects)
@@ -7657,6 +8183,7 @@ fn compile_model3d_submesh_pass(
         &[],
         constants,
         scripted_constants,
+        animated_constants,
         target_format,
         blend,
         write_mask,
@@ -7696,9 +8223,14 @@ fn compile_material_pass(
     }
 
     let mut constants = BTreeMap::new();
+    let mut animated_constants = Vec::new();
     apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
     for (k, v) in &mat_pass.constantshadervalues {
-        constants.insert(k.clone(), resolve_maybe_dynamic(v, user_props));
+        let resolved = resolve_maybe_dynamic(v, user_props);
+        if let Some(ac) = extract_animated_constant(k, v, &resolved) {
+            animated_constants.push(ac);
+        }
+        constants.insert(k.clone(), resolved);
     }
 
     let geometry = geometry_override.unwrap_or(if uses_mvp {
@@ -7726,6 +8258,7 @@ fn compile_material_pass(
         spritesheet_pages,
         constants,
         Vec::new(),
+        animated_constants,
         target_format,
         blend,
         write_mask,
@@ -7764,6 +8297,7 @@ fn build_compiled_pass(
     spritesheet_pages: &[Arc<GpuTexture>],
     constants: BTreeMap<String, Value>,
     scripted_constants: Vec<(String, ScriptHandle, Cell<f32>)>,
+    animated_constants: Vec<AnimatedConstant>,
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
     write_mask: wgpu::ColorWrites,
@@ -7895,6 +8429,7 @@ fn build_compiled_pass(
         textures,
         constants,
         scripted_constants,
+        animated_constants,
         geometry,
         target,
         pre_copy,
@@ -8694,6 +9229,7 @@ fn preload_scene_textures_parallel(
 
     for obj in &doc.objects {
         let vis = has_dynamic_layer_scripts
+            || obj_can_become_visible(obj)
             || (obj
                 .visible
                 .as_ref()
@@ -8957,6 +9493,7 @@ struct UniformEvalContext<'a> {
     textures: &'a [Arc<GpuTexture>],
     constants: &'a BTreeMap<String, Value>,
     scripted_constants: &'a [(&'a str, f32)],
+    animated_constants: &'a [(&'a str, [f32; 4])],
     ambient_color: [f32; 3],
     skylight_color: [f32; 3],
     fog_distance_color: [f32; 3],
@@ -9193,6 +9730,27 @@ fn pack_uniform_buffer_into(
                             _ => 1,
                         };
                         let arr = [f32_v; 4];
+                        write_f32s(buf, off, &arr[..count]);
+                        continue;
+                    }
+                }
+                if !ctx.animated_constants.is_empty() {
+                    let stripped = other
+                        .strip_prefix("u_")
+                        .or_else(|| other.strip_prefix("g_"));
+                    let hit = ctx.animated_constants.iter().find_map(|&(k, val)| {
+                        let matches_mk = u.material_key.as_deref() == Some(k);
+                        let matches_name = k == other
+                            || stripped.is_some_and(|s| s == k || s.eq_ignore_ascii_case(k));
+                        (matches_mk || matches_name).then_some(val)
+                    });
+                    if let Some(arr) = hit {
+                        let count = match u.glsl_type.as_str() {
+                            "vec2" => 2,
+                            "vec3" => 3,
+                            "vec4" => 4,
+                            _ => 1,
+                        };
                         write_f32s(buf, off, &arr[..count]);
                         continue;
                     }

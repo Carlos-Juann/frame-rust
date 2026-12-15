@@ -93,11 +93,7 @@ impl WallpaperLibraryEntry {
         } else {
             project.title.trim().to_string()
         };
-        let wallpaper_type = if project.raw_type.trim().is_empty() {
-            infer_type_from_file(&project.file)
-        } else {
-            project.wallpaper_type()
-        };
+        let wallpaper_type = project.wallpaper_type();
         let entry_file = project
             .resolve_entry_path(dir)
             .unwrap_or_else(|_| dir.join(&project.file));
@@ -277,21 +273,6 @@ fn try_add_wallpaper_dir(
         Err(err) => out
             .warnings
             .push(format!("skipped `{}`: {err}", dir.display())),
-    }
-}
-
-fn infer_type_from_file(file: &str) -> WallpaperType {
-    let ext = Path::new(file.trim())
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "json" | "pkg" => WallpaperType::Scene,
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "gif" => WallpaperType::Video,
-        "html" | "htm" => WallpaperType::Web,
-        "exe" => WallpaperType::Application,
-        _ => WallpaperType::Other(String::new()),
     }
 }
 

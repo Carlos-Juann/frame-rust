@@ -108,6 +108,21 @@ impl DynamicValue {
         matches!(self, Self::Bound(b) if b.script.is_some())
     }
 
+    /// Returns `true` if this property carries a keyframe timeline animation block.
+    #[must_use]
+    pub fn has_animation(&self) -> bool {
+        matches!(self, Self::Bound(b) if b.animation.is_some())
+    }
+
+    /// Returns the raw keyframe timeline `"animation"` JSON object, if present.
+    #[must_use]
+    pub fn animation_json(&self) -> Option<&Value> {
+        match self {
+            Self::Bound(b) => b.animation.as_ref(),
+            Self::Literal(_) => None,
+        }
+    }
+
     /// Returns the inline SceneScript source and optional `scriptproperties` overrides, if present.
     #[must_use]
     pub fn script_binding(&self) -> Option<(&str, Option<&Value>)> {

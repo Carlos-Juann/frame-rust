@@ -42,6 +42,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(0.0);
     let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
+    let preset_dir = parse_str_flag(args, "--preset-dir").map(PathBuf::from);
     let high_perf = has_flag(args, "--high-perf");
     let demo_audio = has_flag(args, "--demo-audio");
     let demo_media = has_flag(args, "--demo-media");
@@ -60,8 +61,16 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let instance = GpuContext::create_instance(cfg);
     let gpu = GpuContext::new(instance, None, cfg).map_err(|e| e.to_string())?;
 
-    let assets =
+    let mut assets =
         SceneAssetSource::open(&scene_path, we_assets.as_deref()).map_err(|e| e.to_string())?;
+    if let Some(ref pdir) = preset_dir
+        && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
+    {
+        let preset_ov = pproj.preset_overrides();
+        if !preset_ov.is_empty() {
+            assets = assets.with_user_property_overrides(preset_ov);
+        }
+    }
     let t0 = Instant::now();
     let renderer = SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((width, height)))
         .map_err(|e| e.to_string())?;
@@ -234,6 +243,7 @@ impl SceneRenderBundle {
         gpu_cfg: GpuContextConfig,
         scene_path: &Path,
         we_assets: Option<&Path>,
+        preset_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
         let first_win = host
@@ -277,16 +287,25 @@ impl SceneRenderBundle {
         let mut assets =
             SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
         let mut quality = SceneQualityConfig::default();
+        let mut merged_overrides = std::collections::BTreeMap::new();
+        if let Some(pdir) = preset_dir
+            && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
+        {
+            merged_overrides.extend(pproj.preset_overrides());
+        }
         if let Ok(settings) =
             frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
         {
             quality = SceneQualityConfig::from_settings(&settings);
-            let disp = settings.display_override_for_path(scene_path);
+            let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
-            let overrides = settings.property_overrides_for_path(scene_path);
-            if !overrides.is_empty() {
-                assets = assets.with_user_property_overrides(overrides);
+            merged_overrides.extend(settings.property_overrides_for_path(scene_path));
+            if let Some(pdir) = preset_dir {
+                merged_overrides.extend(settings.property_overrides_for_path(pdir));
             }
+        }
+        if !merged_overrides.is_empty() {
+            assets = assets.with_user_property_overrides(merged_overrides);
         }
         let renderer = SceneRenderer::load_for_viewport_with_quality(
             &gpu,
@@ -360,6 +379,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut muted = has_flag(args, "--mute") || synthetic;
     let volume_pct = parse_u64_flag(args, "--volume", 100).min(100);
     let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
+    let preset_dir = parse_str_flag(args, "--preset-dir").map(PathBuf::from);
 
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
@@ -407,7 +427,13 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         },
         allow_software_fallback: true,
     };
-    let mut bundle = SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
+    let mut bundle = SceneRenderBundle::build(
+        &host,
+        gpu_cfg,
+        &scene_path,
+        we_assets.as_deref(),
+        preset_dir.as_deref(),
+    )?;
     let rep = bundle.renderer.report();
 
     println!("=== frame-rust Phase 4b Scene Runner ===");
@@ -566,6 +592,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                                 gpu_cfg,
                                 &scene_path,
                                 we_assets.as_deref(),
+                                preset_dir.as_deref(),
                             )?;
                             let specs = bundle.renderer.take_sound_specs();
                             sound_player = (!specs.is_empty()).then(|| {
@@ -601,8 +628,13 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             if bundle.gpu.is_device_lost() {
                 println!("GPU device lost detected; recreating scene GPU context...");
                 drop(bundle);
-                bundle =
-                    SceneRenderBundle::build(&host, gpu_cfg, &scene_path, we_assets.as_deref())?;
+                bundle = SceneRenderBundle::build(
+                    &host,
+                    gpu_cfg,
+                    &scene_path,
+                    we_assets.as_deref(),
+                    preset_dir.as_deref(),
+                )?;
                 // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
                 let _ = bundle.renderer.take_sound_specs();
             }

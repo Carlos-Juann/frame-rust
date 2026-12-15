@@ -297,9 +297,10 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             })?,
     };
 
-    // If the resolved directory is a Wallpaper Engine `"type": "preset"` referencing another
-    // wallpaper (by Workshop ID or relative path), follow it to the target wallpaper directory.
-    let (resolved_path, wp_type) = resolve_preset_and_type(&resolved_path, &settings)?;
+    // If the resolved directory is a Wallpaper Engine preset (`"type": "preset"` or `"dependency"`
+    // + `"preset": { ... }`), follow it to the target wallpaper directory while keeping the preset
+    // directory so its property overrides are applied on top of the base wallpaper.
+    let (resolved_path, wp_type, preset_dir) = resolve_preset_and_type(&resolved_path, &settings)?;
 
     // Merge CLI flags over persistent settings.
     let fps = parse_opt_u64_flag(flag_args, "--fps")
@@ -360,6 +361,10 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
                 fwd.push("--we-assets".into());
                 fwd.push(we);
             }
+            if let Some(ref pdir) = preset_dir {
+                fwd.push("--preset-dir".into());
+                fwd.push(pdir.to_string_lossy().into_owned());
+            }
             forward_common_flags(flag_args, &mut fwd);
             phase4b::cmd_run_scene(&fwd)
         }
@@ -381,6 +386,10 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             fwd.push(fps.to_string());
             if muted || volume == 0 {
                 fwd.push("--mute".into());
+            }
+            if let Some(ref pdir) = preset_dir {
+                fwd.push("--preset-dir".into());
+                fwd.push(pdir.to_string_lossy().into_owned());
             }
             forward_common_flags(flag_args, &mut fwd);
             phase3::cmd_run_web(&fwd)
@@ -444,16 +453,14 @@ fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBu
 fn resolve_preset_and_type(
     path: &Path,
     settings: &AppSettings,
-) -> Result<(PathBuf, WallpaperType), String> {
+) -> Result<(PathBuf, WallpaperType, Option<PathBuf>), String> {
     let ty = detect_wallpaper_type(path)?;
     if ty != WallpaperType::Preset || !path.is_dir() {
-        return Ok((path.to_path_buf(), ty));
+        return Ok((path.to_path_buf(), ty, None));
     }
     if let Ok(proj) = WallpaperProject::load_from_dir(path) {
         let target_hint = proj
-            .preset
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .preset_target()
             .or_else(|| (!proj.file.trim().is_empty()).then_some(proj.file.as_str()));
         if let Some(hint) = target_hint {
             let trimmed = hint.trim();
@@ -467,7 +474,7 @@ fn resolve_preset_and_type(
                 if let Ok(t) = detect_wallpaper_type(&target_dir)
                     && t != WallpaperType::Preset
                 {
-                    return Ok((target_dir, t));
+                    return Ok((target_dir, t, Some(path.to_path_buf())));
                 }
             }
             // Try matching a workshop ID or relative sibling directory inside workshop/431960.
@@ -481,7 +488,7 @@ fn resolve_preset_and_type(
                 && let Ok(t) = detect_wallpaper_type(&resolved)
                 && t != WallpaperType::Preset
             {
-                return Ok((resolved, t));
+                return Ok((resolved, t, Some(path.to_path_buf())));
             }
         }
     }
@@ -489,7 +496,7 @@ fn resolve_preset_and_type(
     if let Some(inferred) = WallpaperProject::load_or_infer_from_dir(path) {
         let inferred_ty = inferred.wallpaper_type();
         if !matches!(inferred_ty, WallpaperType::Preset | WallpaperType::Other(_)) {
-            return Ok((path.to_path_buf(), inferred_ty));
+            return Ok((path.to_path_buf(), inferred_ty, None));
         }
     }
     Err(format!(

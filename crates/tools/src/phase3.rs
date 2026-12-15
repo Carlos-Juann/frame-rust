@@ -79,12 +79,29 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     };
     let watch_other_audio = !synthetic && saved_settings.mute_on_other_audio;
 
-    // Apply any saved per-wallpaper user property overrides from settings.json.
+    // Apply any Workshop preset overrides and saved per-wallpaper user property overrides.
+    let preset_dir = parse_str_flag(flag_args, "--preset-dir").map(std::path::PathBuf::from);
     if let Some(ref mut proj) = project {
+        if let Some(ref pdir) = preset_dir
+            && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
+        {
+            for (k, v) in pproj.preset_overrides() {
+                if let Some(prop) = proj.general.properties.get_mut(&k) {
+                    prop.value = v;
+                }
+            }
+        }
         let overrides = saved_settings.property_overrides_for_path(&root_dir);
         for (k, v) in overrides {
             if let Some(prop) = proj.general.properties.get_mut(&k) {
                 prop.value = v;
+            }
+        }
+        if let Some(ref pdir) = preset_dir {
+            for (k, v) in saved_settings.property_overrides_for_path(pdir) {
+                if let Some(prop) = proj.general.properties.get_mut(&k) {
+                    prop.value = v;
+                }
             }
         }
     }
