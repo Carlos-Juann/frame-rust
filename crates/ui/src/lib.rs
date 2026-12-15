@@ -6,6 +6,7 @@
 pub mod app;
 pub mod autostart;
 pub mod catalog;
+pub mod hotkeys;
 pub mod instance;
 pub mod ipc;
 pub mod protocol;

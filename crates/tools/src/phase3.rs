@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use frame_audio::{
-    MediaPlaybackState as AudioMediaPlaybackState, SmtcMediaMonitor, WasapiLoopbackCapture,
+    MediaPlaybackState as AudioMediaPlaybackState, OtherAudioMonitor, SmtcMediaMonitor,
+    WasapiLoopbackCapture,
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -74,14 +75,9 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
-        PausePolicy {
-            pause_on_fullscreen: saved_settings.pause_on_fullscreen,
-            pause_on_maximized: saved_settings.pause_on_maximized,
-            pause_on_battery_saver: saved_settings.pause_on_battery_saver,
-            fullscreen_scope,
-            ..PausePolicy::default()
-        }
+        crate::build_pause_policy(&saved_settings, fullscreen_scope)
     };
+    let watch_other_audio = !synthetic && saved_settings.mute_on_other_audio;
 
     // Apply any saved per-wallpaper user property overrides from settings.json.
     if let Some(ref mut proj) = project {
@@ -156,6 +152,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         target_fps,
         devtools,
         muted,
+        watch_other_audio && !muted,
         max_seconds,
         &stop,
     )?;
@@ -304,6 +301,7 @@ fn run_web_event_loop(
     target_fps: u32,
     devtools: bool,
     muted: bool,
+    watch_other_audio: bool,
     max_seconds: Option<u64>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -320,6 +318,7 @@ fn run_web_event_loop(
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
     let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
+    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
     let mut media_rev = 0u64;
     let mut sent_media_status = false;
     let mut sent_silent_audio = true;
@@ -387,12 +386,17 @@ fn run_web_event_loop(
                 }
             }
 
+            let other_audio_active = other_audio_mon
+                .as_ref()
+                .is_some_and(OtherAudioMonitor::is_other_app_playing);
+            let eff_muted = muted || ev.app_rule_mute || other_audio_active;
             for (name, view) in views.iter_mut() {
                 let _ = view.pump_ipc();
                 let should_pause = ev.pause_states.get(name).is_some_and(|r| r.is_paused());
                 if let Err(err) = view.set_paused(should_pause) {
                     eprintln!("Web pause warning on {name}: {err}");
                 }
+                view.set_muted(eff_muted);
             }
 
             if ev.all_monitors_paused() {
@@ -475,6 +479,9 @@ fn run_web_event_loop(
             }
             sent_media_status = true;
         }
+    }
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
     }
     if let Some(ref mut smtc) = smtc_monitor {
         smtc.stop();

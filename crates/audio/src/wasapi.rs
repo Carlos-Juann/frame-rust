@@ -7,16 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use windows::Win32::Foundation::S_OK;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AudioSessionStateActive, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2, IMMDeviceEnumerator,
     MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 
 use crate::fft::{AudioSpectrumSnapshot, SpectrumAnalyzer};
 
@@ -406,6 +409,138 @@ unsafe fn decode_to_stereo_f32(
     }
 }
 
+/// Lightweight background WASAPI session monitor that detects whether any other Windows
+/// application is actively outputting sound (for "Mute wallpaper when another app plays audio").
+pub struct OtherAudioMonitor {
+    stop: Arc<AtomicBool>,
+    other_playing: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OtherAudioMonitor {
+    /// Starts polling the default render endpoint's active audio sessions at ~1.5 Hz on a
+    /// dedicated MTA COM thread (`~0.0%` CPU, safe alongside STA WebView2 threads).
+    #[must_use]
+    pub fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let other_playing = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let playing_bg = Arc::clone(&other_playing);
+        let current_pid = std::process::id();
+
+        let thread = thread::Builder::new()
+            .name("frame-audio-session-watch".to_string())
+            .spawn(move || other_audio_thread_main(stop_bg, playing_bg, current_pid))
+            .ok();
+
+        Self {
+            stop,
+            other_playing,
+            thread,
+        }
+    }
+
+    /// Returns `true` if another process is currently outputting audible audio.
+    #[must_use]
+    pub fn is_other_app_playing(&self) -> bool {
+        self.other_playing.load(Ordering::Acquire)
+    }
+
+    /// Stops the background session monitor thread cleanly.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for OtherAudioMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn other_audio_thread_main(
+    stop: Arc<AtomicBool>,
+    other_playing: Arc<AtomicBool>,
+    current_pid: u32,
+) {
+    let Ok(_com) = ComApartmentGuard::init_mta() else {
+        return;
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        let active = poll_other_audio_sessions(current_pid).unwrap_or(false);
+        other_playing.store(active, Ordering::Release);
+
+        // Sleep ~600 ms in responsive 50 ms increments so teardown is instant.
+        for _ in 0..12 {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn poll_other_audio_sessions(current_pid: u32) -> Result<bool, String> {
+    // SAFETY: COM is initialized in MTA on this worker thread via `ComApartmentGuard`.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
+    // SAFETY: `enumerator` is a valid COM interface pointer.
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+    // SAFETY: `device` is a valid `IMMDevice` pointer.
+    let session_mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("IMMDevice::Activate(IAudioSessionManager2): {e}"))?;
+    // SAFETY: `session_mgr` is a valid `IAudioSessionManager2` pointer.
+    let sessions: IAudioSessionEnumerator = unsafe { session_mgr.GetSessionEnumerator() }
+        .map_err(|e| format!("GetSessionEnumerator: {e}"))?;
+    // SAFETY: `sessions` is a valid `IAudioSessionEnumerator` pointer.
+    let count = unsafe { sessions.GetCount() }.unwrap_or(0);
+
+    for idx in 0..count {
+        // SAFETY: `idx < count` on live `IAudioSessionEnumerator`.
+        let Ok(ctrl) = (unsafe { sessions.GetSession(idx) }) else {
+            continue;
+        };
+        // SAFETY: `ctrl` is a valid `IAudioSessionControl`.
+        let Ok(state) = (unsafe { ctrl.GetState() }) else {
+            continue;
+        };
+        if state != AudioSessionStateActive {
+            continue;
+        }
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        // Ignore Windows system sounds session and our own worker process.
+        // SAFETY: `ctrl2` is a valid `IAudioSessionControl2` interface pointer.
+        if unsafe { ctrl2.IsSystemSoundsSession() } == S_OK {
+            continue;
+        }
+        // SAFETY: `ctrl2` is a valid `IAudioSessionControl2` interface pointer.
+        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+        if pid == 0 || pid == current_pid {
+            continue;
+        }
+        // Verify the active session is actually emitting sound (> -54 dB) so paused media tabs
+        // with open audio streams do not falsely mute the wallpaper.
+        if let Ok(meter) = ctrl2.cast::<IAudioMeterInformation>() {
+            // SAFETY: `meter` is a valid `IAudioMeterInformation` interface pointer.
+            let peak = unsafe { meter.GetPeakValue() }.unwrap_or(0.0);
+            if peak > 0.002 {
+                return Ok(true);
+            }
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +553,13 @@ mod tests {
         assert!(snap.peak.is_finite());
         assert!(snap.peak >= 0.0);
         cap.stop();
+    }
+
+    #[test]
+    fn other_audio_monitor_starts_polls_and_shuts_down_cleanly() {
+        let mut mon = OtherAudioMonitor::start();
+        thread::sleep(Duration::from_millis(60));
+        let _ = mon.is_other_app_playing();
+        mon.stop();
     }
 }

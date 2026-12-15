@@ -15,11 +15,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use frame_audio::OtherAudioMonitor;
 use frame_desktop_host::{
-    DesktopHost, DesktopHostConfig, FullscreenPauseScope, MonitorInfo, PausePolicy, PixelRect,
-    SurfaceCompositionHint, Synthetic24h2Host, WallpaperWindow, enable_per_monitor_dpi_awareness,
-    enumerate_monitors, inspect_desktop_hierarchy, list_top_level_shell_windows,
-    probe_and_prepare_desktop, refresh_desktop_surface,
+    AppPauseRule, AppRuleBehavior, DesktopHost, DesktopHostConfig, FullscreenPauseScope,
+    MonitorInfo, PausePolicy, PixelRect, SurfaceCompositionHint, Synthetic24h2Host,
+    WallpaperWindow, enable_per_monitor_dpi_awareness, enumerate_monitors,
+    inspect_desktop_hierarchy, list_top_level_shell_windows, probe_and_prepare_desktop,
+    refresh_desktop_surface,
 };
 use frame_render::{
     AnimatedColorPipeline, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
@@ -642,6 +644,33 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn build_pause_policy(
+    settings: &frame_scene::AppSettings,
+    fullscreen_scope: FullscreenPauseScope,
+) -> PausePolicy {
+    let app_rules = settings
+        .app_rules
+        .iter()
+        .map(|r| AppPauseRule {
+            exe_name: r.exe_name.clone(),
+            behavior: match r.action {
+                frame_scene::AppRuleAction::Pause => AppRuleBehavior::Pause,
+                frame_scene::AppRuleAction::KeepRunning => AppRuleBehavior::KeepRunning,
+                frame_scene::AppRuleAction::Mute => AppRuleBehavior::Mute,
+            },
+        })
+        .collect();
+    PausePolicy {
+        pause_on_fullscreen: settings.pause_on_fullscreen,
+        pause_on_maximized: settings.pause_on_maximized,
+        pause_on_battery_saver: settings.pause_on_battery_saver,
+        pause_on_battery: settings.pause_on_battery,
+        fullscreen_scope,
+        app_rules,
+        ..PausePolicy::default()
+    }
+}
+
 fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), String> {
     let path = Path::new(raw_path);
     if path.is_dir() {
@@ -755,14 +784,15 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             ));
         }
     };
+    let saved_settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
-        PausePolicy {
-            fullscreen_scope,
-            ..PausePolicy::default()
-        }
+        build_pause_policy(&saved_settings, fullscreen_scope)
     };
+    let watch_other_audio = !muted && !synthetic && saved_settings.mute_on_other_audio;
 
     let force_builtin_media = has_flag(flag_args, "--builtin-media");
     let mpv_lib = if force_builtin_media || frame_web::is_image_media_path(&media_path) {
@@ -782,6 +812,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             speed,
             composition_hint,
             pause_policy,
+            watch_other_audio,
             synthetic,
             parse_str_flag(flag_args, "--monitor").map(str::to_string),
             span_all,
@@ -841,6 +872,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     }
     frame_desktop_host::lower_process_priority_below_normal();
 
+    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -883,12 +915,17 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             }
         }
 
+        let other_audio_active = other_audio_mon
+            .as_ref()
+            .is_some_and(OtherAudioMonitor::is_other_app_playing);
+        let eff_muted = muted || events.app_rule_mute || other_audio_active;
         for (name, player) in &mut players {
             let _ = player.drain_events();
             let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
             if let Err(err) = player.set_paused(should_pause) {
                 eprintln!("Pause update warning on {name}: {err}");
             }
+            let _ = player.set_muted(eff_muted);
         }
 
         if !logged_stats && start.elapsed() >= Duration::from_millis(1200) {
@@ -921,6 +958,9 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         host.wait_for_events(500);
     }
 
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
+    }
     // Strict drop ordering: tear down mpv players BEFORE destroying HWNDs!
     drop(players);
     drop(host);
@@ -941,6 +981,7 @@ fn run_media_with_builtin_webview(
     speed: f64,
     composition_hint: SurfaceCompositionHint,
     pause_policy: PausePolicy,
+    watch_other_audio: bool,
     synthetic: bool,
     target_monitor: Option<String>,
     span_all_monitors: bool,
@@ -998,6 +1039,8 @@ fn run_media_with_builtin_webview(
     }
     frame_desktop_host::lower_process_priority_below_normal();
 
+    let mut other_audio_mon = (watch_other_audio && !frame_web::is_image_media_path(media_path))
+        .then(OtherAudioMonitor::start);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -1041,9 +1084,14 @@ fn run_media_with_builtin_webview(
                 }
             }
         }
+        let other_audio_active = other_audio_mon
+            .as_ref()
+            .is_some_and(OtherAudioMonitor::is_other_app_playing);
+        let eff_muted = muted || synthetic || events.app_rule_mute || other_audio_active;
         for (name, view) in &mut views {
             let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
             view.set_paused(should_pause);
+            view.set_muted(eff_muted);
         }
         if events.all_monitors_paused() {
             if !was_all_paused {
@@ -1057,6 +1105,9 @@ fn run_media_with_builtin_webview(
         }
     }
 
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
+    }
     drop(views);
     drop(host);
     println!("Stopped built-in media wallpaper cleanly.");

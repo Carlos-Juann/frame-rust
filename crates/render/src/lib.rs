@@ -23,7 +23,9 @@ pub use context::{
 };
 pub use error::{RenderError, Result, SurfaceAcquireFailure};
 pub use particles::ParticleLayer;
-pub use scene_renderer::{SceneLoadReport, SceneMonitorSurface, SceneQualityConfig, SceneRenderer};
+pub use scene_renderer::{
+    SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
+};
 pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;
 pub use we_shader::{

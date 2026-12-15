@@ -50,6 +50,7 @@ pub struct MediaWallpaperView {
     _web_context: WebContext,
     is_image: bool,
     paused: bool,
+    muted: bool,
 }
 
 /// Returns `true` if `path` has a static or animated image extension.
@@ -167,6 +168,9 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
         }} else {{
           if (v.paused) tryPlay();
         }}
+      }};
+      window.__frameSetMuted = function (muted) {{
+        v.muted = Boolean(muted);
       }};
     }})();
   </script>
@@ -384,6 +388,7 @@ impl MediaWallpaperView {
             _web_context: web_context,
             is_image,
             paused: false,
+            muted: config.muted || config.volume <= 0.001,
         })
     }
 
@@ -405,6 +410,21 @@ impl MediaWallpaperView {
             } else {
                 MemoryUsageLevel::Normal
             });
+        }
+    }
+
+    /// Mutes or unmutes `<video>` audio playback at runtime (no-op for static images or unchanged state).
+    pub fn set_muted(&mut self, muted: bool) {
+        if self.muted == muted {
+            return;
+        }
+        self.muted = muted;
+        if !self.is_image {
+            let js = format!(
+                "window.__frameSetMuted && window.__frameSetMuted({});",
+                if muted { "true" } else { "false" }
+            );
+            let _ = self.webview.evaluate_script(&js);
         }
     }
 

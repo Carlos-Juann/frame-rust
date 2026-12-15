@@ -47,6 +47,7 @@ const CMD_TOGGLE_PAUSE: usize = 1001;
 const CMD_TOGGLE_MUTE: usize = 1002;
 const CMD_RELOAD: usize = 1003;
 const CMD_EXIT: usize = 1004;
+const CMD_NEXT_WALLPAPER: usize = 1005;
 
 // Matte-dark palette (Win32 COLORREF is 0x00BBGGRR).
 const COLOR_MENU_BG: COLORREF = COLORREF(0x001D_1815); // #15181d
@@ -67,6 +68,8 @@ static NEXT_TRAY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 pub enum TrayCommand {
     /// User clicked "Open frame-rust" or double-clicked the tray icon in UI mode.
     OpenUi,
+    /// User clicked "Next Wallpaper" in UI mode.
+    NextWallpaper,
     /// User clicked "Pause Wallpaper" / "Resume Wallpaper".
     TogglePause,
     /// User clicked "Mute Audio" / "Unmute Audio".
@@ -472,6 +475,16 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         danger: false,
         label: encode_wide(if muted { "Unmute Audio" } else { "Mute Audio" }),
     });
+    if has_ui {
+        items.push(TrayMenuItem {
+            id: CMD_NEXT_WALLPAPER,
+            is_separator: false,
+            is_primary: false,
+            checked: false,
+            danger: false,
+            label: encode_wide("Next Wallpaper"),
+        });
+    }
     items.push(TrayMenuItem {
         id: CMD_RELOAD,
         is_separator: false,
@@ -778,6 +791,7 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
 
     match chosen.0 as usize {
         CMD_OPEN_UI => Some(TrayCommand::OpenUi),
+        CMD_NEXT_WALLPAPER => Some(TrayCommand::NextWallpaper),
         CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
         CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
         CMD_RELOAD => Some(TrayCommand::Reload),
@@ -807,7 +821,7 @@ mod tests {
     #[test]
     fn dark_tray_menu_items_reflect_ui_pause_and_mute_state() {
         let items = build_menu_items(true, true, true);
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 8);
         assert_eq!(items[0].id, CMD_OPEN_UI);
         assert!(items[0].is_primary);
         assert!(items[1].is_separator);
@@ -815,7 +829,8 @@ mod tests {
         assert!(items[2].checked);
         assert_eq!(items[3].id, CMD_TOGGLE_MUTE);
         assert!(items[3].checked);
-        assert_eq!(items[6].id, CMD_EXIT);
-        assert!(items[6].danger);
+        assert_eq!(items[4].id, CMD_NEXT_WALLPAPER);
+        assert_eq!(items[7].id, CMD_EXIT);
+        assert!(items[7].danger);
     }
 }

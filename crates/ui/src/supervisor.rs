@@ -529,6 +529,8 @@ impl WallpaperSupervisor {
             .arg(effective_volume.to_string());
         if monitor_key != "default" {
             cmd.arg("--monitor").arg(monitor_key);
+        } else if settings.display_mode.eq_ignore_ascii_case("span") {
+            cmd.arg("--span");
         }
         if let Some(ev_name) = ready_event_name {
             cmd.arg("--ready-event").arg(ev_name);

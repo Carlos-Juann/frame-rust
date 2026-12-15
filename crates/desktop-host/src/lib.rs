@@ -29,8 +29,9 @@ pub use monitor::{
     enumerate_monitors, map_screen_rect_to_parent,
 };
 pub use pause::{
-    FullscreenPauseScope, PausePolicy, PauseReason, PauseSignals, evaluate_pause_states,
-    query_battery_saver_active, sample_live_pause_signals,
+    AppPauseRule, AppRuleBehavior, FullscreenPauseScope, PausePolicy, PauseReason, PauseSignals,
+    evaluate_app_rule_mute, evaluate_pause_states, query_battery_saver_active,
+    query_on_battery_power, sample_live_pause_signals,
 };
 pub use tray::{SystemTrayIcon, TrayCommand};
 pub use window::{EmbeddedWindowInspection, Synthetic24h2Host, WallpaperWindow};

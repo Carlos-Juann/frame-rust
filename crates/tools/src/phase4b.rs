@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use frame_audio::{
     AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState,
-    SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture,
+    OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture,
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -18,7 +18,8 @@ use frame_desktop_host::{
 };
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
-    SceneAssetSource, SceneMonitorSurface, SceneQualityConfig, SceneRenderer, compare_png_files,
+    SceneAlignment, SceneAssetSource, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
+    compare_png_files,
 };
 
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
@@ -280,6 +281,8 @@ impl SceneRenderBundle {
             frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
         {
             quality = SceneQualityConfig::from_settings(&settings);
+            let disp = settings.display_override_for_path(scene_path);
+            quality.alignment = SceneAlignment::parse(&disp.alignment);
             let overrides = settings.property_overrides_for_path(scene_path);
             if !overrides.is_empty() {
                 assets = assets.with_user_property_overrides(overrides);
@@ -364,16 +367,18 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let saved_settings =
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
+    let playback_speed = parse_str_flag(args, "--speed")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or_else(|| {
+            saved_settings
+                .display_override_for_path(&scene_path)
+                .playback_speed
+        })
+        .clamp(0.25, 2.0);
     let pause_policy = if no_pause {
         PausePolicy::disabled()
     } else {
-        PausePolicy {
-            pause_on_fullscreen: saved_settings.pause_on_fullscreen,
-            pause_on_maximized: saved_settings.pause_on_maximized,
-            pause_on_battery_saver: saved_settings.pause_on_battery_saver,
-            fullscreen_scope: FullscreenPauseScope::PerMonitor,
-            ..PausePolicy::default()
-        }
+        crate::build_pause_policy(&saved_settings, FullscreenPauseScope::PerMonitor)
     };
 
     // Use lightweight per-frame `GetCursorPos` sampling instead of 1000 Hz `WM_INPUT`
@@ -461,6 +466,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         !synthetic && !sound_specs.is_empty() && !(no_tray && (muted || volume_pct == 0));
     let mut sound_player = spawn_sound
         .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
+    let mut other_audio_mon =
+        (!synthetic && saved_settings.mute_on_other_audio && sound_player.is_some())
+            .then(OtherAudioMonitor::start);
     let scene_label = scene_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -477,6 +485,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     };
     let mut manual_paused = false;
     let start = Instant::now();
+    let mut sim_time_sec = 0.0f32;
+    let mut last_sim_tick: Option<Instant> = None;
     let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -519,7 +529,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             if let Some(ref mut t) = tray {
                 for cmd in t.poll_commands() {
                     match cmd {
-                        TrayCommand::OpenUi => {}
+                        TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
                         TrayCommand::TogglePause => {
                             manual_paused = !manual_paused;
                             t.update_status(
@@ -627,6 +637,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 if let Some(ref mut sp) = sound_player {
                     sp.set_paused(true);
                 }
+                last_sim_tick = None;
                 paused_ticks += 1;
                 host.wait_for_events(500);
                 next_frame = Instant::now();
@@ -645,14 +656,24 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
         };
 
+        let other_audio_active = other_audio_mon
+            .as_ref()
+            .is_some_and(OtherAudioMonitor::is_other_app_playing);
+        let eff_muted = muted || events.app_rule_mute || other_audio_active;
         if let Some(ref mut sp) = sound_player {
-            sp.set_paused(muted);
+            sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
+            sp.set_paused(eff_muted);
         }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();
         next_frame = (next_frame + frame_interval).max(now);
 
-        let elapsed = start.elapsed().as_secs_f32();
+        if let Some(prev) = last_sim_tick {
+            let dt = now.duration_since(prev).as_secs_f32().clamp(0.0, 0.25);
+            sim_time_sec += dt * playback_speed;
+        }
+        last_sim_tick = Some(now);
+        let elapsed = sim_time_sec;
         if let Some(ref audio) = audio_capture {
             bundle.renderer.set_audio_spectrum(audio.snapshot());
         }
@@ -735,6 +756,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
+    }
     if let Some(ref mut sp) = sound_player {
         sp.stop();
     }

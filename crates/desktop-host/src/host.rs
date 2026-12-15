@@ -33,7 +33,10 @@ use crate::monitor::{
     MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,
     enumerate_monitors,
 };
-use crate::pause::{PausePolicy, PauseReason, evaluate_pause_states, sample_live_pause_signals};
+use crate::pause::{
+    PausePolicy, PauseReason, evaluate_app_rule_mute, evaluate_pause_states,
+    sample_live_pause_signals,
+};
 use crate::raii::{
     OwnedHwnd, PowerNotifyGuard, WindowClassGuard, WtsSessionNotifyGuard, to_wide_null,
 };
@@ -84,6 +87,9 @@ pub struct HostFrameEvents {
     pub cursor: Option<CursorSnapshot>,
     /// Current per-monitor pause reasons keyed by monitor device name.
     pub pause_states: HashMap<String, PauseReason>,
+    /// `true` if a user-defined per-app rule requests muting audio while the current foreground
+    /// application is active.
+    pub app_rule_mute: bool,
     /// `true` if `WM_QUIT` was received.
     pub quit_requested: bool,
 }
@@ -145,6 +151,7 @@ pub struct DesktopHost {
     flags: Box<ObserverFlags>,
     last_cursor: Option<CursorSnapshot>,
     last_pause_states: HashMap<String, PauseReason>,
+    last_app_rule_mute: bool,
 }
 
 impl DesktopHost {
@@ -259,6 +266,7 @@ impl DesktopHost {
             flags,
             last_cursor: None,
             last_pause_states: HashMap::new(),
+            last_app_rule_mute: false,
         };
         host.refresh_pause_states();
         Ok(host)
@@ -370,6 +378,7 @@ impl DesktopHost {
             self.refresh_pause_states();
         }
         out.pause_states = self.last_pause_states.clone();
+        out.app_rule_mute = self.last_app_rule_mute;
 
         Ok(out)
     }
@@ -447,8 +456,10 @@ impl DesktopHost {
         }
 
         let locked = self.flags.session_locked.load(Ordering::Acquire);
-        let signals = sample_live_pause_signals(locked, &ignored);
-        let evaluated = evaluate_pause_states(&monitors, &signals, self.config.pause_policy);
+        let query_fg_exe = !self.config.pause_policy.app_rules.is_empty();
+        let signals = sample_live_pause_signals(locked, &ignored, query_fg_exe);
+        let evaluated = evaluate_pause_states(&monitors, &signals, &self.config.pause_policy);
+        self.last_app_rule_mute = evaluate_app_rule_mute(&signals, &self.config.pause_policy);
 
         self.last_pause_states.clear();
         for (name, reason) in evaluated {

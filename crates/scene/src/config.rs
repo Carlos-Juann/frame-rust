@@ -25,6 +25,69 @@ pub struct WallpaperAudioOverride {
     pub volume: Option<u8>,
 }
 
+/// Action to take when a specific Windows application (`.exe`) is in the foreground.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRuleAction {
+    /// Pause wallpaper rendering and audio while this app is focused.
+    #[default]
+    Pause,
+    /// Keep wallpaper running even if this app is maximized or fullscreen.
+    KeepRunning,
+    /// Keep wallpaper rendering but mute its audio while this app is focused.
+    Mute,
+}
+
+/// Per-application playback/audio rule (matched case-insensitively by `.exe` filename).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppRule {
+    /// Executable basename (e.g. `"chrome.exe"`, `"obs64.exe"`, `"vlc.exe"`).
+    pub exe_name: String,
+    /// Rule behavior when this application is in the foreground.
+    #[serde(default)]
+    pub action: AppRuleAction,
+}
+
+fn default_alignment() -> String {
+    "cover".to_string()
+}
+
+const fn default_playback_speed() -> f32 {
+    1.0
+}
+
+/// Per-wallpaper display alignment and playback speed override.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WallpaperDisplayOverride {
+    /// Aspect-ratio framing mode (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
+    #[serde(default = "default_alignment")]
+    pub alignment: String,
+    /// Playback / animation speed multiplier (`0.25..=2.0`, default `1.0`).
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
+}
+
+impl Default for WallpaperDisplayOverride {
+    fn default() -> Self {
+        Self {
+            alignment: default_alignment(),
+            playback_speed: default_playback_speed(),
+        }
+    }
+}
+
+/// User-defined named wallpaper playlist for automatic rotation and Next Wallpaper shortcuts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedPlaylist {
+    /// Stable unique playlist identifier.
+    pub id: String,
+    /// User-visible playlist name.
+    pub name: String,
+    /// Normalized wallpaper keys (`normalize_wallpaper_key`) belonging to this playlist.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
 /// Wallpaper assignment and per-wallpaper user property overrides for one display.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MonitorWallpaperAssignment {
@@ -67,6 +130,17 @@ pub struct AppSettings {
     pub pause_on_maximized: bool,
     /// Pause when Windows Battery Saver is active.
     pub pause_on_battery_saver: bool,
+    /// Pause whenever running on laptop battery power (`ACLineStatus == 0`), even without Battery Saver.
+    pub pause_on_battery: bool,
+    /// Automatically mute wallpaper audio whenever another application is actively playing sound.
+    pub mute_on_other_audio: bool,
+    /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
+    pub display_mode: String,
+    /// Enable system-wide global hotkeys (`Ctrl+Alt+P` pause, `Ctrl+Alt+M` mute, `Ctrl+Alt+N` next).
+    pub global_hotkeys_enabled: bool,
+    /// Per-application foreground rules (e.g., `Pause`, `KeepRunning`, `Mute` by `.exe` name).
+    #[serde(default)]
+    pub app_rules: Vec<AppRule>,
     /// Prefer high-performance discrete GPU instead of `LowPower` iGPU (default `false`).
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray instead of exiting when clicking Close (`X`, default `true`).
@@ -107,6 +181,15 @@ pub struct AppSettings {
     /// normalized wallpaper path.
     #[serde(default)]
     pub wallpaper_audio: BTreeMap<String, WallpaperAudioOverride>,
+    /// Persistent per-wallpaper alignment and playback speed overrides keyed by normalized path.
+    #[serde(default)]
+    pub wallpaper_display: BTreeMap<String, WallpaperDisplayOverride>,
+    /// Custom user-created named wallpaper playlists.
+    #[serde(default)]
+    pub playlists: Vec<NamedPlaylist>,
+    /// Currently selected named playlist ID used for rotation and Next Wallpaper (if any).
+    #[serde(default)]
+    pub active_playlist_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -126,6 +209,11 @@ impl Default for AppSettings {
             pause_on_fullscreen: true,
             pause_on_maximized: true,
             pause_on_battery_saver: true,
+            pause_on_battery: false,
+            mute_on_other_audio: false,
+            display_mode: "per_monitor".to_string(),
+            global_hotkeys_enabled: true,
+            app_rules: Vec::new(),
             high_perf_gpu: false,
             close_to_tray: true,
             start_with_windows: false,
@@ -142,6 +230,9 @@ impl Default for AppSettings {
             monitors: BTreeMap::new(),
             wallpaper_properties: BTreeMap::new(),
             wallpaper_audio: BTreeMap::new(),
+            wallpaper_display: BTreeMap::new(),
+            playlists: Vec::new(),
+            active_playlist_id: None,
         }
     }
 }
@@ -310,6 +401,44 @@ impl AppSettings {
         (eff_vol, eff_muted)
     }
 
+    /// Returns the saved per-wallpaper alignment & playback speed override (default `cover`, `1.0`).
+    #[must_use]
+    pub fn display_override_for_path(&self, wallpaper_path: &Path) -> WallpaperDisplayOverride {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.wallpaper_display
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Saves per-wallpaper alignment (`"cover"|"contain"|"stretch"|"center"`) and playback speed
+    /// (`0.25..=2.0`) override, removing the entry when reset back to defaults.
+    pub fn set_display_override_for_path(
+        &mut self,
+        wallpaper_path: &Path,
+        alignment: &str,
+        playback_speed: f32,
+    ) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let norm_align = normalize_alignment(alignment);
+        let clamped_speed = if playback_speed.is_finite() {
+            playback_speed.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        if norm_align == "cover" && (clamped_speed - 1.0).abs() < 0.005 {
+            self.wallpaper_display.remove(&key);
+        } else {
+            self.wallpaper_display.insert(
+                key,
+                WallpaperDisplayOverride {
+                    alignment: norm_align,
+                    playback_speed: clamped_speed,
+                },
+            );
+        }
+    }
+
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
     pub fn toggle_favorite(&mut self, wallpaper_path: &Path) -> bool {
         let key = normalize_wallpaper_key(wallpaper_path);
@@ -373,9 +502,83 @@ impl AppSettings {
                 *v = (*v).min(100);
             }
         }
+        let dm = self.display_mode.to_ascii_lowercase();
+        self.display_mode = match dm.as_str() {
+            "per_monitor" | "clone" | "span" => dm,
+            _ => "per_monitor".to_string(),
+        };
+        for ov in self.wallpaper_display.values_mut() {
+            ov.alignment = normalize_alignment(&ov.alignment);
+            ov.playback_speed = if ov.playback_speed.is_finite() {
+                ov.playback_speed.clamp(0.25, 2.0)
+            } else {
+                1.0
+            };
+        }
+        let mut seen_exes = std::collections::HashSet::new();
+        let mut clean_rules = Vec::with_capacity(self.app_rules.len());
+        for rule in self.app_rules.drain(..) {
+            let exe = normalize_exe_name(&rule.exe_name);
+            if !exe.is_empty() && seen_exes.insert(exe.clone()) {
+                clean_rules.push(AppRule {
+                    exe_name: exe,
+                    action: rule.action,
+                });
+            }
+        }
+        self.app_rules = clean_rules;
+        self.playlists
+            .retain(|pl| !pl.id.trim().is_empty() && !pl.name.trim().is_empty());
+        for pl in &mut self.playlists {
+            pl.id = pl.id.trim().to_string();
+            pl.name = pl.name.trim().to_string();
+            let mut seen = std::collections::HashSet::new();
+            pl.items.retain(|k| {
+                let norm = k.trim().replace('\\', "/").to_ascii_lowercase();
+                !norm.is_empty() && seen.insert(norm)
+            });
+            for k in &mut pl.items {
+                *k = k.trim().replace('\\', "/").to_ascii_lowercase();
+            }
+        }
+        if let Some(ref active_id) = self.active_playlist_id
+            && !self.playlists.iter().any(|p| &p.id == active_id)
+        {
+            self.active_playlist_id = None;
+        }
         if self.version == 0 {
             self.version = SETTINGS_SCHEMA_VERSION;
         }
+    }
+}
+
+fn normalize_alignment(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "contain" | "fit" => "contain".to_string(),
+        "stretch" => "stretch".to_string(),
+        "center" | "unscaled" => "center".to_string(),
+        _ => "cover".to_string(),
+    }
+}
+
+fn normalize_exe_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return String::new();
+    }
+    if base.ends_with(".exe") {
+        base
+    } else {
+        format!("{base}.exe")
     }
 }
 
@@ -445,5 +648,58 @@ mod tests {
 
         cfg.set_audio_override_for_path(wp, false, None);
         assert!(cfg.wallpaper_audio.is_empty());
+    }
+
+    #[test]
+    fn sanitizes_app_rules_display_overrides_and_playlists() {
+        let mut cfg = AppSettings {
+            display_mode: "SPAN".to_string(),
+            pause_on_battery: true,
+            mute_on_other_audio: true,
+            app_rules: vec![
+                AppRule {
+                    exe_name: r"C:\Program Files\Chrome\Chrome.exe".to_string(),
+                    action: AppRuleAction::KeepRunning,
+                },
+                AppRule {
+                    exe_name: "chrome".to_string(),
+                    action: AppRuleAction::Pause,
+                },
+                AppRule {
+                    exe_name: "vlc".to_string(),
+                    action: AppRuleAction::Mute,
+                },
+            ],
+            playlists: vec![NamedPlaylist {
+                id: "night".to_string(),
+                name: "Night Chill".to_string(),
+                items: vec![
+                    r"C:\WP\A".to_string(),
+                    "c:/wp/a".to_string(),
+                    "c:/wp/b".to_string(),
+                ],
+            }],
+            active_playlist_id: Some("missing".to_string()),
+            ..AppSettings::default()
+        };
+        let wp = Path::new(r"C:\WP\A");
+        cfg.set_display_override_for_path(wp, "fit", 3.5);
+        cfg.sanitize();
+
+        assert_eq!(cfg.display_mode, "span");
+        assert_eq!(cfg.app_rules.len(), 2);
+        assert_eq!(cfg.app_rules[0].exe_name, "chrome.exe");
+        assert_eq!(cfg.app_rules[0].action, AppRuleAction::KeepRunning);
+        assert_eq!(cfg.app_rules[1].exe_name, "vlc.exe");
+        assert_eq!(cfg.app_rules[1].action, AppRuleAction::Mute);
+
+        let disp = cfg.display_override_for_path(wp);
+        assert_eq!(disp.alignment, "contain");
+        assert!((disp.playback_speed - 2.0).abs() < 1e-5);
+        assert_eq!(cfg.playlists[0].items, vec!["c:/wp/a", "c:/wp/b"]);
+        assert!(cfg.active_playlist_id.is_none());
+
+        cfg.set_display_override_for_path(wp, "cover", 1.0);
+        assert!(cfg.wallpaper_display.is_empty());
     }
 }

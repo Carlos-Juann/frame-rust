@@ -23,6 +23,7 @@ use wry::{
 };
 
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
+use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
@@ -313,6 +314,8 @@ pub struct UiApp {
     previews: PreviewRegistry,
     supervisor: WallpaperSupervisor,
     tray: Option<SystemTrayIcon>,
+    hotkeys: Option<GlobalHotkeys>,
+    playlist_cursor: usize,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
     workshop_tx: Sender<WorkshopPageResult>,
@@ -372,6 +375,12 @@ impl UiApp {
 
         let auto_check_updates = settings.check_for_updates && config.max_seconds.is_none();
 
+        let hotkeys = if settings.global_hotkeys_enabled {
+            GlobalHotkeys::register_default().ok()
+        } else {
+            None
+        };
+
         let mut app = Self {
             config,
             config_path,
@@ -381,6 +390,8 @@ impl UiApp {
             previews,
             supervisor,
             tray,
+            hotkeys,
+            playlist_cursor: 0,
             session: None,
             ipc_inbox,
             workshop_tx,
@@ -464,7 +475,6 @@ impl UiApp {
         let mut last_telemetry = Instant::now();
         let mut last_workshop_watch = Instant::now();
         let mut last_playlist_cycle = Instant::now();
-        let mut playlist_cursor: usize = 0;
 
         while self.running {
             if let Some(limit) = self.config.max_seconds
@@ -498,7 +508,7 @@ impl UiApp {
                 self.handle_ipc(req);
             }
 
-            // 3. Poll system tray menu commands.
+            // 3. Poll system tray menu commands and global hotkeys.
             let tray_cmds = self
                 .tray
                 .as_mut()
@@ -506,6 +516,18 @@ impl UiApp {
                 .unwrap_or_default();
             for cmd in tray_cmds {
                 self.handle_tray(cmd);
+            }
+            let hotkey_acts = self
+                .hotkeys
+                .as_mut()
+                .map(GlobalHotkeys::poll_actions)
+                .unwrap_or_default();
+            for act in hotkey_acts {
+                match act {
+                    HotkeyAction::TogglePause => self.handle_tray(TrayCommand::TogglePause),
+                    HotkeyAction::ToggleMute => self.handle_tray(TrayCommand::ToggleMute),
+                    HotkeyAction::NextWallpaper => self.handle_tray(TrayCommand::NextWallpaper),
+                }
             }
 
             // 4. Drain completed background Steam Workshop, external free sources, update check, and MSI download results.
@@ -694,7 +716,7 @@ impl UiApp {
                 && last_playlist_cycle.elapsed() >= Duration::from_secs(u64::from(cycle_mins) * 60)
             {
                 last_playlist_cycle = Instant::now();
-                self.advance_playlist(&mut playlist_cursor);
+                self.advance_playlist();
             }
 
             // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
@@ -742,8 +764,9 @@ impl UiApp {
             }
         }
 
-        // Strict teardown order: destroy WebView2 UI -> remove tray -> terminate worker Job Object.
+        // Strict teardown order: destroy WebView2 UI -> unregister hotkeys -> remove tray -> stop workers.
         self.session = None;
+        self.hotkeys = None;
         self.tray = None;
         self.supervisor.stop();
         Ok(())
@@ -842,6 +865,9 @@ impl UiApp {
                 if let Err(err) = self.open_or_focus_window() {
                     tracing::error!("failed to reopen UI window: {err}");
                 }
+            }
+            TrayCommand::NextWallpaper => {
+                self.advance_playlist();
             }
             TrayCommand::TogglePause => {
                 let next = !self.supervisor.is_paused();
@@ -1543,13 +1569,23 @@ impl UiApp {
         }
     }
 
-    fn advance_playlist(&mut self, cursor: &mut usize) {
-        let pool: Vec<&UiWallpaperItem> = self
-            .library
-            .iter()
-            .filter(|w| !self.settings.playlist_favorites_only || w.is_favorite)
-            .collect();
-        if pool.len() < 2 {
+    fn advance_playlist(&mut self) {
+        let pool: Vec<&UiWallpaperItem> = if let Some(ref active_id) =
+            self.settings.active_playlist_id
+            && let Some(pl) = self.settings.playlists.iter().find(|p| &p.id == active_id)
+        {
+            let set: BTreeSet<&str> = pl.items.iter().map(String::as_str).collect();
+            self.library
+                .iter()
+                .filter(|w| set.contains(w.norm_key.as_str()))
+                .collect()
+        } else {
+            self.library
+                .iter()
+                .filter(|w| !self.settings.playlist_favorites_only || w.is_favorite)
+                .collect()
+        };
+        if pool.is_empty() {
             return;
         }
         let current_norm = self
@@ -1557,7 +1593,9 @@ impl UiApp {
             .active_path()
             .map(normalize_wallpaper_key)
             .unwrap_or_default();
-        let next_idx = if self.settings.playlist_shuffle {
+        let next_idx = if pool.len() == 1 {
+            0
+        } else if self.settings.playlist_shuffle {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.subsec_nanos() as usize);
@@ -1567,15 +1605,18 @@ impl UiApp {
             }
             idx
         } else {
-            *cursor = (*cursor + 1) % pool.len();
-            if pool[*cursor].norm_key == current_norm {
-                *cursor = (*cursor + 1) % pool.len();
+            self.playlist_cursor = (self.playlist_cursor + 1) % pool.len();
+            if pool[self.playlist_cursor].norm_key == current_norm {
+                self.playlist_cursor = (self.playlist_cursor + 1) % pool.len();
             }
-            *cursor
+            self.playlist_cursor
         };
         let next = pool[next_idx];
         let next_path = PathBuf::from(&next.path);
         let next_title = next.title.clone();
+        self.settings
+            .set_monitor_wallpaper("default", next_path.clone());
+        let _ = self.settings.save(&self.config_path);
         if self
             .supervisor
             .apply(next_path, Some(next_title.clone()), &self.settings)
@@ -1584,7 +1625,7 @@ impl UiApp {
             self.sync_tray_tooltip();
             self.push_state_to_ui(Some(UiToast {
                 kind: "info".into(),
-                message: format!("Playlist switched to {next_title}"),
+                message: format!("Switched to {next_title}"),
             }));
         }
     }

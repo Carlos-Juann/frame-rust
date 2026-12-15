@@ -47,6 +47,33 @@ const MAX_RT_DIM: u32 = 2048;
 /// Depth buffer format allocated on-demand ONLY for scenes with 3D `.mdl` meshes.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Aspect-ratio framing mode for projecting a scene onto the display viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SceneAlignment {
+    /// Fill the entire monitor while preserving aspect ratio (crops overflow, WE default).
+    #[default]
+    Cover,
+    /// Fit the entire scene inside the monitor without cropping (letterbox/pillarbox).
+    Contain,
+    /// Stretch the scene to exact monitor dimensions (ignores aspect ratio).
+    Stretch,
+    /// Render at native 1:1 orthographic units centered on the monitor.
+    Center,
+}
+
+impl SceneAlignment {
+    /// Parses a persisted or CLI alignment string (`cover|fill`, `contain|fit`, `stretch`, `center`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "contain" | "fit" => Self::Contain,
+            "stretch" => Self::Stretch,
+            "center" | "unscaled" => Self::Center,
+            _ => Self::Cover,
+        }
+    }
+}
+
 /// User-configurable graphics quality knobs applied when loading a [`SceneRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SceneQualityConfig {
@@ -62,6 +89,8 @@ pub struct SceneQualityConfig {
     pub reflections_enabled: bool,
     /// Enable on-demand half-resolution screen-space ambient occlusion (`SCENESSAO`).
     pub ssao_enabled: bool,
+    /// Aspect-ratio alignment mode (`Cover`, `Contain`, `Stretch`, `Center`).
+    pub alignment: SceneAlignment,
 }
 
 impl Default for SceneQualityConfig {
@@ -73,6 +102,7 @@ impl Default for SceneQualityConfig {
             shadow_tile_dim: SHADOW_TILE_DIM,
             reflections_enabled: true,
             ssao_enabled: true,
+            alignment: SceneAlignment::Cover,
         }
     }
 }
@@ -93,6 +123,7 @@ impl SceneQualityConfig {
             shadow_tile_dim,
             reflections_enabled: s.reflections_enabled,
             ssao_enabled: s.ssao_enabled,
+            alignment: SceneAlignment::Cover,
         }
     }
 }
@@ -1289,6 +1320,7 @@ enum SceneNode {
 pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
+    alignment: SceneAlignment,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
     zoom: f32,
@@ -3606,6 +3638,7 @@ impl SceneRenderer {
         Ok(Self {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
+            alignment: quality.alignment,
             camera_mode,
             camera_path,
             zoom,
@@ -4030,16 +4063,28 @@ impl SceneRenderer {
         let vw = scene_w as f32;
         let vh = scene_h as f32;
 
-        // Compute cover-scaled orthographic projection matching the final display aspect ratio
-        // (`viewport_width / viewport_height`) rather than `scene_rt`'s internal pixel dimensions,
-        // so blitting `scene_rt` onto any monitor (landscape, portrait, or mixed multi-monitor)
-        // never introduces horizontal or vertical aspect distortion.
+        // Compute orthographic framing according to the per-wallpaper alignment mode (`Cover`,
+        // `Contain`, `Stretch`, or `Center`) against the final display aspect ratio so blitting
+        // `scene_rt` onto any monitor (landscape, portrait, or ultrawide) preserves user intent.
         let scene_aspect = self.ortho_width / self.ortho_height;
         let view_aspect = (viewport_width.max(1) as f32) / (viewport_height.max(1) as f32);
-        let (mut vis_w, mut vis_h) = if view_aspect > scene_aspect {
-            (self.ortho_width, self.ortho_width / view_aspect)
-        } else {
-            (self.ortho_height * view_aspect, self.ortho_height)
+        let (mut vis_w, mut vis_h) = match self.alignment {
+            SceneAlignment::Cover => {
+                if view_aspect > scene_aspect {
+                    (self.ortho_width, self.ortho_width / view_aspect)
+                } else {
+                    (self.ortho_height * view_aspect, self.ortho_height)
+                }
+            }
+            SceneAlignment::Contain => {
+                if view_aspect > scene_aspect {
+                    (self.ortho_height * view_aspect, self.ortho_height)
+                } else {
+                    (self.ortho_width, self.ortho_width / view_aspect)
+                }
+            }
+            SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
+            SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
         };
         vis_w /= self.zoom;
         vis_h /= self.zoom;

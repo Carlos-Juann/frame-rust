@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -12,16 +12,19 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_DISABLED,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    LWA_ALPHA, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PWSTR};
 
 use crate::monitor::{MonitorInfo, PixelRect};
 
@@ -34,8 +37,28 @@ pub enum FullscreenPauseScope {
     AllMonitors,
 }
 
-/// Configuration for automatic rendering pause to minimize idle/gaming resource usage.
+/// Per-application foreground override behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppRuleBehavior {
+    /// Pause rendering while this `.exe` is in the foreground.
+    Pause,
+    /// Keep rendering active even when this `.exe` is maximized or fullscreen.
+    KeepRunning,
+    /// Keep rendering active but mute wallpaper audio while this `.exe` is focused.
+    Mute,
+}
+
+/// Per-application foreground rule matched case-insensitively against the `.exe` basename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPauseRule {
+    /// Lowercase `.exe` basename (e.g. `"chrome.exe"`, `"obs64.exe"`).
+    pub exe_name: String,
+    /// Behavior applied when this application is in the foreground.
+    pub behavior: AppRuleBehavior,
+}
+
+/// Configuration for automatic rendering pause to minimize idle/gaming resource usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PausePolicy {
     /// Pause when a fullscreen app covers the monitor(s).
     pub pause_on_fullscreen: bool,
@@ -46,10 +69,14 @@ pub struct PausePolicy {
     pub fullscreen_scope: FullscreenPauseScope,
     /// Pause rendering when Windows Battery Saver / Energy Saver is active.
     pub pause_on_battery_saver: bool,
+    /// Pause rendering whenever running on laptop battery (`ACLineStatus == 0`).
+    pub pause_on_battery: bool,
     /// Pause rendering when the user session is locked (`Win+L`).
     pub pause_on_session_lock: bool,
     /// Pixel tolerance when checking if a borderless window covers a monitor.
     pub fullscreen_tolerance_px: i32,
+    /// Optional per-application foreground overrides (`Pause` / `KeepRunning` / `Mute`).
+    pub app_rules: Vec<AppPauseRule>,
 }
 
 impl Default for PausePolicy {
@@ -59,8 +86,10 @@ impl Default for PausePolicy {
             pause_on_maximized: true,
             fullscreen_scope: FullscreenPauseScope::PerMonitor,
             pause_on_battery_saver: true,
+            pause_on_battery: false,
             pause_on_session_lock: true,
             fullscreen_tolerance_px: 2,
+            app_rules: Vec::new(),
         }
     }
 }
@@ -74,8 +103,10 @@ impl PausePolicy {
             pause_on_maximized: false,
             fullscreen_scope: FullscreenPauseScope::PerMonitor,
             pause_on_battery_saver: false,
+            pause_on_battery: false,
             pause_on_session_lock: false,
             fullscreen_tolerance_px: 2,
+            app_rules: Vec::new(),
         }
     }
 }
@@ -89,6 +120,10 @@ pub enum PauseReason {
     SessionLocked,
     /// Windows Battery Saver is enabled.
     BatterySaver,
+    /// Laptop is running on battery power (`ACLineStatus == 0`).
+    OnBattery,
+    /// User-defined per-application rule requested pause for the foreground executable.
+    AppRulePause,
     /// Exclusive D3D/presentation fullscreen app detected via `SHQueryUserNotificationState`.
     ExclusiveFullscreen,
     /// Foreground window covers this monitor's bounds (borderless fullscreen).
@@ -112,12 +147,35 @@ pub struct PauseSignals {
     pub session_locked: bool,
     /// Whether Windows Battery Saver is active.
     pub battery_saver_active: bool,
+    /// Whether the system is running on laptop battery power (`ACLineStatus == 0`).
+    pub on_battery_power: bool,
     /// Whether Windows reports global exclusive fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN` etc.).
     pub exclusive_fullscreen: bool,
     /// Optional foreground window `(HMONITOR as isize, window_rect)` if non-shell & uncloaked.
     pub foreground_window: Option<(isize, PixelRect)>,
+    /// Lowercase `.exe` basename of the current foreground application window, if known.
+    pub foreground_exe: Option<String>,
     /// Monitor handles (`HMONITOR as isize`) that currently host a visible maximized window.
     pub maximized_monitors: Vec<isize>,
+}
+
+fn match_foreground_rule(signals: &PauseSignals, policy: &PausePolicy) -> Option<AppRuleBehavior> {
+    let fg_exe = signals.foreground_exe.as_deref()?;
+    policy
+        .app_rules
+        .iter()
+        .find(|r| r.exe_name.eq_ignore_ascii_case(fg_exe))
+        .map(|r| r.behavior)
+}
+
+/// Returns `true` if a user-defined per-application rule requests muting audio for the current
+/// foreground application.
+#[must_use]
+pub fn evaluate_app_rule_mute(signals: &PauseSignals, policy: &PausePolicy) -> bool {
+    matches!(
+        match_foreground_rule(signals, policy),
+        Some(AppRuleBehavior::Mute)
+    )
 }
 
 /// Evaluates per-monitor `PauseReason` from collected `PauseSignals` and `PausePolicy`.
@@ -125,7 +183,7 @@ pub struct PauseSignals {
 pub fn evaluate_pause_states(
     monitors: &[MonitorInfo],
     signals: &PauseSignals,
-    policy: PausePolicy,
+    policy: &PausePolicy,
 ) -> Vec<(String, PauseReason)> {
     if policy.pause_on_session_lock && signals.session_locked {
         return monitors
@@ -141,7 +199,28 @@ pub fn evaluate_pause_states(
             .collect();
     }
 
+    if policy.pause_on_battery && signals.on_battery_power {
+        return monitors
+            .iter()
+            .map(|m| (m.device_name.clone(), PauseReason::OnBattery))
+            .collect();
+    }
+
+    let fg_rule = match_foreground_rule(signals, policy);
+    if matches!(fg_rule, Some(AppRuleBehavior::Pause)) {
+        return monitors
+            .iter()
+            .map(|m| (m.device_name.clone(), PauseReason::AppRulePause))
+            .collect();
+    }
+    let keep_running_fg_mon = if matches!(fg_rule, Some(AppRuleBehavior::KeepRunning)) {
+        signals.foreground_window.map(|(hmon, _)| hmon)
+    } else {
+        None
+    };
+
     let any_borderless = policy.pause_on_fullscreen
+        && keep_running_fg_mon.is_none()
         && signals.foreground_window.is_some_and(|(fg_mon, fg_rect)| {
             monitors.iter().any(|m| {
                 m.handle == fg_mon
@@ -149,12 +228,22 @@ pub fn evaluate_pause_states(
                         .is_covered_by(fg_rect, policy.fullscreen_tolerance_px)
             })
         });
-    let any_maximized = policy.pause_on_maximized && !signals.maximized_monitors.is_empty();
+    let any_maximized = policy.pause_on_maximized
+        && signals
+            .maximized_monitors
+            .iter()
+            .any(|h| Some(*h) != keep_running_fg_mon);
 
     monitors
         .iter()
         .map(|m| {
-            let reason = if policy.pause_on_fullscreen && signals.exclusive_fullscreen {
+            let fg_keep_here = keep_running_fg_mon == Some(m.handle);
+            let reason = if fg_keep_here {
+                PauseReason::Active
+            } else if policy.pause_on_fullscreen
+                && signals.exclusive_fullscreen
+                && keep_running_fg_mon.is_none()
+            {
                 match policy.fullscreen_scope {
                     FullscreenPauseScope::AllMonitors => PauseReason::ExclusiveFullscreen,
                     FullscreenPauseScope::PerMonitor => {
@@ -219,14 +308,73 @@ pub fn query_battery_saver_active() -> bool {
     false
 }
 
+/// Queries whether the system is currently running on laptop battery power (`ACLineStatus == 0`).
+#[must_use]
+pub fn query_on_battery_power() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `status` is valid writable memory for `GetSystemPowerStatus`.
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
+        // `ACLineStatus`: 0 = Offline (battery), 1 = Online (AC), 255 = Unknown.
+        return status.ACLineStatus == 0;
+    }
+    false
+}
+
+/// RAII wrapper around a Win32 process `HANDLE` ensuring `CloseHandle` runs on drop.
+struct OwnedProcessHandle(HANDLE);
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened via `OpenProcess` and is owned exclusively here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn query_hwnd_exe_basename(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    // SAFETY: `GetWindowThreadProcessId` writes the owning process ID into `pid`.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Requesting read-only limited process info (`PROCESS_QUERY_LIMITED_INFORMATION`).
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .ok()
+        .map(OwnedProcessHandle)?;
+
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is valid writable UTF-16 memory of length `len` for `QueryFullProcessImageNameW`.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let base = full.rsplit(['\\', '/']).next()?.trim();
+    (!base.is_empty()).then(|| base.to_ascii_lowercase())
+}
+
 /// Collects live fullscreen + power signals from Win32/DWM, ignoring Explorer desktop
 /// windows and any window handles in `ignored_hwnds` (our own wallpaper/observer windows).
 #[must_use]
 pub fn sample_live_pause_signals(
     session_locked: bool,
     ignored_hwnds: &HashSet<isize>,
+    query_foreground_exe: bool,
 ) -> PauseSignals {
     let battery_saver_active = query_battery_saver_active();
+    let on_battery_power = query_on_battery_power();
 
     // SAFETY: `SHQueryUserNotificationState` is a pure read-only Shell query.
     // Intentionally excludes `QUNS_BUSY` (which produces false positives on Windows 11
@@ -236,14 +384,17 @@ pub fn sample_live_pause_signals(
         state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
     });
 
-    let foreground_window = sample_foreground_window(ignored_hwnds);
+    let (foreground_window, foreground_exe) =
+        sample_foreground_window(ignored_hwnds, query_foreground_exe);
     let maximized_monitors = sample_maximized_monitors(ignored_hwnds);
 
     PauseSignals {
         session_locked,
         battery_saver_active,
+        on_battery_power,
         exclusive_fullscreen,
         foreground_window,
+        foreground_exe,
         maximized_monitors,
     }
 }
@@ -417,17 +568,20 @@ fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
     ctx.monitors
 }
 
-fn sample_foreground_window(ignored_hwnds: &HashSet<isize>) -> Option<(isize, PixelRect)> {
+fn sample_foreground_window(
+    ignored_hwnds: &HashSet<isize>,
+    query_exe: bool,
+) -> (Option<(isize, PixelRect)>, Option<String>) {
     // SAFETY: `GetForegroundWindow` returns the current foreground HWND or null.
     let fg: HWND = unsafe { GetForegroundWindow() };
     if fg.0.is_null() || ignored_hwnds.contains(&(fg.0 as isize)) {
-        return None;
+        return (None, None);
     }
 
     // SAFETY: Checking visibility and minimized state on valid `fg`.
     unsafe {
         if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return None;
+            return (None, None);
         }
     }
 
@@ -443,7 +597,7 @@ fn sample_foreground_window(ignored_hwnds: &HashSet<isize>) -> Option<(isize, Pi
         )
     };
     if cloaked_res.is_ok() && cloaked != 0 {
-        return None;
+        return (None, None);
     }
 
     // Ignore Explorer shell desktop windows (`Progman`, `WorkerW`, `SHELLDLL_DefView`, taskbar).
@@ -455,8 +609,14 @@ fn sample_foreground_window(ignored_hwnds: &HashSet<isize>) -> Option<(isize, Pi
         cls.as_str(),
         "Progman" | "WorkerW" | "SHELLDLL_DefView" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
     ) {
-        return None;
+        return (None, None);
     }
+
+    let fg_exe = if query_exe {
+        query_hwnd_exe_basename(fg)
+    } else {
+        None
+    };
 
     // Prefer DWM extended frame bounds (accurate without invisible drop-shadow borders).
     let mut rect = RECT::default();
@@ -472,16 +632,18 @@ fn sample_foreground_window(ignored_hwnds: &HashSet<isize>) -> Option<(isize, Pi
     .is_ok();
     if !dwm_ok {
         // SAFETY: Fallback to `GetWindowRect` if DWM bounds unavailable.
-        unsafe { GetWindowRect(fg, &mut rect) }.ok()?;
+        if unsafe { GetWindowRect(fg, &mut rect) }.is_err() {
+            return (None, fg_exe);
+        }
     }
 
     // SAFETY: Finding which monitor contains `fg`.
     let hmon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
     if hmon.0.is_null() {
-        return None;
+        return (None, fg_exe);
     }
 
-    Some((hmon.0 as isize, PixelRect::from(rect)))
+    (Some((hmon.0 as isize, PixelRect::from(rect))), fg_exe)
 }
 
 #[cfg(test)]
@@ -509,11 +671,13 @@ mod tests {
         let signals = PauseSignals {
             session_locked: false,
             battery_saver_active: false,
+            on_battery_power: false,
             exclusive_fullscreen: false,
             foreground_window: Some((1, PixelRect::new(0, 0, 1920, 1080))),
+            foreground_exe: None,
             maximized_monitors: vec![],
         };
-        let states = evaluate_pause_states(&monitors, &signals, PausePolicy::default());
+        let states = evaluate_pause_states(&monitors, &signals, &PausePolicy::default());
         assert_eq!(states[0].1, PauseReason::BorderlessFullscreen);
         assert_eq!(states[1].1, PauseReason::Active);
     }
@@ -527,11 +691,13 @@ mod tests {
         let signals = PauseSignals {
             session_locked: false,
             battery_saver_active: false,
+            on_battery_power: false,
             exclusive_fullscreen: false,
             foreground_window: None,
+            foreground_exe: None,
             maximized_monitors: vec![1],
         };
-        let states = evaluate_pause_states(&monitors, &signals, PausePolicy::default());
+        let states = evaluate_pause_states(&monitors, &signals, &PausePolicy::default());
         assert_eq!(states[0].1, PauseReason::MaximizedWindow);
         assert_eq!(states[1].1, PauseReason::Active);
 
@@ -539,7 +705,7 @@ mod tests {
             fullscreen_scope: FullscreenPauseScope::AllMonitors,
             ..PausePolicy::default()
         };
-        let all_states = evaluate_pause_states(&monitors, &signals, all_policy);
+        let all_states = evaluate_pause_states(&monitors, &signals, &all_policy);
         assert!(
             all_states
                 .iter()
@@ -548,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn battery_saver_and_session_lock_pause_all_monitors() {
+    fn battery_saver_on_battery_and_session_lock_pause_all_monitors() {
         let monitors = vec![
             mon("DISPLAY1", 1, PixelRect::new(0, 0, 1920, 1080)),
             mon("DISPLAY2", 2, PixelRect::new(1920, 0, 3840, 1080)),
@@ -556,21 +722,111 @@ mod tests {
         let battery = PauseSignals {
             session_locked: false,
             battery_saver_active: true,
+            on_battery_power: false,
             exclusive_fullscreen: false,
             foreground_window: None,
+            foreground_exe: None,
             maximized_monitors: vec![],
         };
-        let states = evaluate_pause_states(&monitors, &battery, PausePolicy::default());
+        let states = evaluate_pause_states(&monitors, &battery, &PausePolicy::default());
         assert!(states.iter().all(|(_, r)| *r == PauseReason::BatterySaver));
+
+        let on_batt_signals = PauseSignals {
+            session_locked: false,
+            battery_saver_active: false,
+            on_battery_power: true,
+            exclusive_fullscreen: false,
+            foreground_window: None,
+            foreground_exe: None,
+            maximized_monitors: vec![],
+        };
+        let batt_policy = PausePolicy {
+            pause_on_battery: true,
+            ..PausePolicy::default()
+        };
+        let batt_states = evaluate_pause_states(&monitors, &on_batt_signals, &batt_policy);
+        assert!(
+            batt_states
+                .iter()
+                .all(|(_, r)| *r == PauseReason::OnBattery)
+        );
 
         let locked = PauseSignals {
             session_locked: true,
             battery_saver_active: false,
+            on_battery_power: false,
             exclusive_fullscreen: false,
             foreground_window: None,
+            foreground_exe: None,
             maximized_monitors: vec![],
         };
-        let states = evaluate_pause_states(&monitors, &locked, PausePolicy::default());
+        let states = evaluate_pause_states(&monitors, &locked, &PausePolicy::default());
         assert!(states.iter().all(|(_, r)| *r == PauseReason::SessionLocked));
+    }
+
+    #[test]
+    fn app_rules_support_pause_keep_running_and_mute() {
+        let monitors = vec![mon("DISPLAY1", 1, PixelRect::new(0, 0, 1920, 1080))];
+        let policy = PausePolicy {
+            app_rules: vec![
+                AppPauseRule {
+                    exe_name: "obs64.exe".to_string(),
+                    behavior: AppRuleBehavior::Pause,
+                },
+                AppPauseRule {
+                    exe_name: "chrome.exe".to_string(),
+                    behavior: AppRuleBehavior::KeepRunning,
+                },
+                AppPauseRule {
+                    exe_name: "vlc.exe".to_string(),
+                    behavior: AppRuleBehavior::Mute,
+                },
+            ],
+            ..PausePolicy::default()
+        };
+
+        let obs = PauseSignals {
+            session_locked: false,
+            battery_saver_active: false,
+            on_battery_power: false,
+            exclusive_fullscreen: false,
+            foreground_window: Some((1, PixelRect::new(100, 100, 800, 600))),
+            foreground_exe: Some("obs64.exe".to_string()),
+            maximized_monitors: vec![],
+        };
+        assert_eq!(
+            evaluate_pause_states(&monitors, &obs, &policy)[0].1,
+            PauseReason::AppRulePause
+        );
+        assert!(!evaluate_app_rule_mute(&obs, &policy));
+
+        let chrome_max = PauseSignals {
+            session_locked: false,
+            battery_saver_active: false,
+            on_battery_power: false,
+            exclusive_fullscreen: false,
+            foreground_window: Some((1, PixelRect::new(0, 0, 1920, 1080))),
+            foreground_exe: Some("chrome.exe".to_string()),
+            maximized_monitors: vec![1],
+        };
+        assert_eq!(
+            evaluate_pause_states(&monitors, &chrome_max, &policy)[0].1,
+            PauseReason::Active
+        );
+
+        let vlc = PauseSignals {
+            session_locked: false,
+            battery_saver_active: false,
+            on_battery_power: false,
+            exclusive_fullscreen: false,
+            foreground_window: Some((1, PixelRect::new(100, 100, 900, 600))),
+            foreground_exe: Some("vlc.exe".to_string()),
+            maximized_monitors: vec![],
+        };
+        assert_eq!(
+            evaluate_pause_states(&monitors, &vlc, &policy)[0].1,
+            PauseReason::Active
+        );
+        assert!(evaluate_app_rule_mute(&vlc, &policy));
     }
 }

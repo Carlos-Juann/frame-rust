@@ -136,13 +136,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
     let pause_policy = if no_pause {
         PausePolicy::disabled()
     } else {
-        PausePolicy {
-            pause_on_fullscreen: saved_settings.pause_on_fullscreen,
-            pause_on_maximized: saved_settings.pause_on_maximized,
-            pause_on_battery_saver: saved_settings.pause_on_battery_saver,
-            fullscreen_scope: FullscreenPauseScope::PerMonitor,
-            ..PausePolicy::default()
-        }
+        crate::build_pause_policy(&saved_settings, FullscreenPauseScope::PerMonitor)
     };
 
     let mut host = DesktopHost::new(DesktopHostConfig {
@@ -207,7 +201,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         if let Some(ref mut t) = tray {
             for cmd in t.poll_commands() {
                 match cmd {
-                    TrayCommand::OpenUi => {}
+                    TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
                     TrayCommand::TogglePause => {
                         manual_paused = !manual_paused;
                         t.update_status(
@@ -338,6 +332,7 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     }
 
     // Build forwarded argument list for the specialized runner.
+    let display_ov = settings.display_override_for_path(&resolved_path);
     let mut fwd = vec![resolved_path.to_string_lossy().into_owned()];
     match wp_type {
         WallpaperType::Scene => {
@@ -345,6 +340,8 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             fwd.push(fps.to_string());
             fwd.push("--volume".into());
             fwd.push(volume.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
             if muted {
                 fwd.push("--mute".into());
             }
@@ -369,6 +366,10 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
         WallpaperType::Video => {
             fwd.push("--volume".into());
             fwd.push(volume.to_string());
+            fwd.push("--scale".into());
+            fwd.push(display_ov.alignment.clone());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
             if !muted && volume > 0 {
                 fwd.push("--unmute".into());
             }

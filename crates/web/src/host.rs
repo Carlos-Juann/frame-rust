@@ -66,6 +66,7 @@ pub struct WebWallpaperView {
     webview: WebView,
     _web_context: WebContext,
     paused: bool,
+    muted: bool,
     ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>>,
     directory_bindings: BTreeMap<String, PathBuf>,
     random_counter: usize,
@@ -188,6 +189,7 @@ impl WebWallpaperView {
             webview,
             _web_context: web_context,
             paused: false,
+            muted: config.muted,
             ipc_inbox,
             directory_bindings: BTreeMap::new(),
             random_counter: 0,
@@ -229,6 +231,19 @@ impl WebWallpaperView {
     #[must_use]
     pub const fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Mutes or unmutes `<audio>`/`<video>` elements inside the web wallpaper at runtime.
+    pub fn set_muted(&mut self, muted: bool) {
+        if self.muted == muted {
+            return;
+        }
+        self.muted = muted;
+        let flag = if muted { "true" } else { "false" };
+        let js = format!(
+            "(function(m){{try{{document.querySelectorAll('audio,video').forEach(function(el){{el.muted=m;}});}}catch(e){{}}}})({flag});"
+        );
+        let _ = self.webview.evaluate_script(&js);
     }
 
     /// Binds a local folder to a `directory` user property (`ondemand` / `fetchall`).

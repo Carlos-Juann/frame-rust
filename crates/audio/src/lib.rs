@@ -9,7 +9,7 @@ pub mod wasapi;
 pub use fft::{AudioSpectrumSnapshot, BANDS_PER_CHANNEL, FFT_SIZE, SpectrumAnalyzer};
 pub use media::{MediaMetadataSnapshot, MediaPlaybackState, SmtcMediaMonitor};
 pub use sound::{SceneSoundPlayer, SoundLayerSpec, SoundPlaybackMode};
-pub use wasapi::WasapiLoopbackCapture;
+pub use wasapi::{OtherAudioMonitor, WasapiLoopbackCapture};
 
 /// Returns the crate identifier for smoke testing the workspace layout.
 #[must_use]
