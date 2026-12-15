@@ -201,7 +201,9 @@ impl SceneScriptEngine {
             has_cursor_handlers: false,
         };
 
-        engine.with_timeout(|ctx| {
+        // Evaluate our own static trusted `PREAMBLE_JS` without the 50 ms untrusted-script
+        // interrupt deadline so engine startup never flakes on loaded CPUs or slow laptops.
+        engine.context.with(|ctx| {
             ctx.eval::<(), _>(PREAMBLE_JS)
                 .map_err(|e| ScriptError::RuntimeInit(format!("preamble eval: {e}")))?;
             let init_canvas = format!(

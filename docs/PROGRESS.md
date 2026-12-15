@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: Systemic Compatibility & Web/DWM Efficiency Pass (Pre-v2.0.0)** — Complete! Verified `488/488` (100.0%) stock WE GLSL shader translation, Steam Registry auto-detection, soft radial missing-particle fallback, `"shape": "quad"` additive `DIRECTDRAW` layers, missing particle operators, Web wallpaper shim property/load parity + timer-paced `rAF` FPS/pause throttle (`-76.8%` DWM GPU, `-70.1%` WebView2 GPU), and extended SceneScript APIs. Ready for owner verification before tagging `v2.0.0`.
+- **`v2.0.0` Released** — Zero-flash hotswap, full WE parity (app rules, other-app audio mute, laptop battery pause, alignment & speed, multi-monitor Clone/Span, custom playlists, global hotkeys, drag-and-drop import), `488/488` (100%) stock WE GLSL coverage, Windows Registry Steam detection, soft particle fallback, `"shape": "quad"` support, and timer-paced WebView2 `rAF` throttling (`-76.8%` DWM GPU, `-70.1%` WebView2 GPU).
 
 ## Completed
 - **Systemic Compatibility & Web/DWM Efficiency Pass (`crates/render`, `crates/scene`, `crates/web`, `crates/script`, `crates/ui`, `crates/tools`)**:
