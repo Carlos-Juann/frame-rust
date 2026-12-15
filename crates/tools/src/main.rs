@@ -532,6 +532,7 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         enable_raw_mouse_input: true,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
+        ..DesktopHostConfig::default()
     };
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
 
@@ -770,6 +771,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         MpvLibrary::load(mpv_dll).ok()
     };
     let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
+    let span_all = has_flag(flag_args, "--span");
     let Some(mpv_lib) = mpv_lib else {
         return run_media_with_builtin_webview(
             &media_path,
@@ -782,6 +784,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             pause_policy,
             synthetic,
             parse_str_flag(flag_args, "--monitor").map(str::to_string),
+            span_all,
             ready_event.as_deref(),
             max_seconds,
         );
@@ -794,6 +797,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
+        start_hidden: ready_event.is_some(),
+        span_all_monitors: span_all,
     })
     .map_err(|e| e.to_string())?;
 
@@ -828,6 +833,9 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         scale_mode,
     );
 
+    if ready_event.is_some() {
+        host.reveal_windows();
+    }
     if let Some(ev) = ready_event.as_deref() {
         frame_desktop_host::signal_named_event(ev);
     }
@@ -935,6 +943,7 @@ fn run_media_with_builtin_webview(
     pause_policy: PausePolicy,
     synthetic: bool,
     target_monitor: Option<String>,
+    span_all_monitors: bool,
     ready_event: Option<&str>,
     max_seconds: Option<u64>,
 ) -> Result<(), String> {
@@ -946,6 +955,8 @@ fn run_media_with_builtin_webview(
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor,
+        start_hidden: ready_event.is_some(),
+        span_all_monitors,
     })
     .map_err(|e| e.to_string())?;
 
@@ -982,6 +993,7 @@ fn run_media_with_builtin_webview(
     );
 
     if let Some(ev) = ready_event {
+        host.reveal_windows();
         frame_desktop_host::signal_named_event(ev);
     }
     frame_desktop_host::lower_process_priority_below_normal();

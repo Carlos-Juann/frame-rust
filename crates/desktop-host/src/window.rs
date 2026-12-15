@@ -20,6 +20,7 @@ use windows::core::PCWSTR;
 
 use crate::embed::{
     DesktopEmbedTarget, EmbeddingMode, SurfaceCompositionHint, attach_window_to_desktop,
+    attach_window_to_desktop_with_visibility, show_embedded_window,
 };
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
 use crate::monitor::{MonitorInfo, PixelRect};
@@ -44,6 +45,17 @@ impl WallpaperWindow {
         monitor: MonitorInfo,
         target: &DesktopEmbedTarget,
         composition_hint: SurfaceCompositionHint,
+    ) -> Result<Self> {
+        Self::create_embedded_with_visibility(monitor, target, composition_hint, true)
+    }
+
+    /// Creates and embeds a borderless wallpaper window, optionally starting hidden until frame 1
+    /// is presented via [`Self::show`] for zero-flash hotswaps.
+    pub fn create_embedded_with_visibility(
+        monitor: MonitorInfo,
+        target: &DesktopEmbedTarget,
+        composition_hint: SurfaceCompositionHint,
+        visible: bool,
     ) -> Result<Self> {
         // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable.
         let hmodule =
@@ -81,6 +93,11 @@ impl WallpaperWindow {
             }
         }
 
+        let mut base_style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        if visible {
+            base_style |= WS_VISIBLE;
+        }
+
         let title_wide = to_wide_null(&format!("frame-rust ({})", monitor.device_name));
         // SAFETY: `class_guard.as_pcwstr()` and `title_wide` are valid NUL-terminated UTF-16.
         let raw_hwnd = unsafe {
@@ -88,7 +105,7 @@ impl WallpaperWindow {
                 ex_style,
                 class_guard.as_pcwstr(),
                 PCWSTR::from_raw(title_wide.as_ptr()),
-                WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                base_style,
                 monitor.bounds.left,
                 monitor.bounds.top,
                 monitor.bounds.width() as i32,
@@ -109,8 +126,13 @@ impl WallpaperWindow {
 
         // SAFETY: `raw_hwnd` was freshly created on this thread and is exclusively owned here.
         let hwnd = unsafe { OwnedHwnd::from_raw(raw_hwnd) };
-        let local_rect =
-            attach_window_to_desktop(hwnd.raw(), target, monitor.bounds, composition_hint)?;
+        let local_rect = attach_window_to_desktop_with_visibility(
+            hwnd.raw(),
+            target,
+            monitor.bounds,
+            composition_hint,
+            visible,
+        )?;
 
         Ok(Self {
             hwnd,
@@ -120,6 +142,11 @@ impl WallpaperWindow {
             local_rect,
             composition_hint,
         })
+    }
+
+    /// Reveals this embedded wallpaper window behind desktop icons without stealing focus.
+    pub fn show(&self, target: &DesktopEmbedTarget) {
+        show_embedded_window(self.hwnd.raw(), target);
     }
 
     /// Returns the raw Win32 `HWND`.

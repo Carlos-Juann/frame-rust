@@ -110,6 +110,11 @@ pub struct DesktopHostConfig {
     /// Optional Windows display device name (e.g. `\\.\DISPLAY1`) to bind only one monitor
     /// when running independent per-monitor wallpaper workers.
     pub target_monitor: Option<String>,
+    /// Keep newly created embedded windows hidden until [`DesktopHost::reveal_windows`] is called
+    /// after frame 1 presents, eliminating empty desktop flashes during wallpaper transitions.
+    pub start_hidden: bool,
+    /// Stretch a single virtual-desktop-spanning wallpaper window across all connected displays.
+    pub span_all_monitors: bool,
 }
 
 impl Default for DesktopHostConfig {
@@ -120,6 +125,8 @@ impl Default for DesktopHostConfig {
             enable_raw_mouse_input: true,
             synthetic_host: false,
             target_monitor: None,
+            start_hidden: false,
+            span_all_monitors: false,
         }
     }
 }
@@ -168,6 +175,31 @@ impl DesktopHost {
                 if monitors.is_empty() {
                     return Err(DesktopHostError::NoMonitorsFound);
                 }
+            } else if config.span_all_monitors && monitors.len() > 1 {
+                let mut left = i32::MAX;
+                let mut top = i32::MAX;
+                let mut right = i32::MIN;
+                let mut bottom = i32::MIN;
+                let mut primary = monitors[0].clone();
+                for m in &monitors {
+                    left = left.min(m.bounds.left);
+                    top = top.min(m.bounds.top);
+                    right = right.max(m.bounds.right);
+                    bottom = bottom.max(m.bounds.bottom);
+                    if m.is_primary {
+                        primary = m.clone();
+                    }
+                }
+                let union = PixelRect::new(left, top, right, bottom);
+                monitors = vec![MonitorInfo {
+                    device_name: "SPAN_ALL".to_string(),
+                    handle: primary.handle,
+                    bounds: union,
+                    work_area: union,
+                    dpi_x: primary.dpi_x,
+                    dpi_y: primary.dpi_y,
+                    is_primary: true,
+                }];
             }
             (None, target, monitors)
         };
@@ -206,7 +238,12 @@ impl DesktopHost {
 
         let mut windows = Vec::with_capacity(monitors.len());
         for mon in monitors {
-            let win = WallpaperWindow::create_embedded(mon, &target, config.composition_hint)?;
+            let win = WallpaperWindow::create_embedded_with_visibility(
+                mon,
+                &target,
+                config.composition_hint,
+                !config.start_hidden,
+            )?;
             windows.push(win);
         }
 
@@ -231,6 +268,13 @@ impl DesktopHost {
     #[must_use]
     pub fn windows(&self) -> &[WallpaperWindow] {
         &self.windows
+    }
+
+    /// Reveals all embedded wallpaper windows created with `start_hidden: true`.
+    pub fn reveal_windows(&self) {
+        for win in &self.windows {
+            win.show(&self.target);
+        }
     }
 
     /// Returns the active desktop embedding target metadata.

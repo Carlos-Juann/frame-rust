@@ -151,6 +151,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
+        ..DesktopHostConfig::default()
     })
     .map_err(|e| e.to_string())?;
 
@@ -407,7 +408,13 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
         dst.push("--ready-event".into());
         dst.push(ev.to_string());
     }
-    for flag in ["--synthetic", "--no-pause", "--no-tray", "--devtools"] {
+    for flag in [
+        "--synthetic",
+        "--no-pause",
+        "--no-tray",
+        "--devtools",
+        "--span",
+    ] {
         if has_flag(src, flag) {
             dst.push(flag.into());
         }

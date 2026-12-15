@@ -379,12 +379,16 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     // Use lightweight per-frame `GetCursorPos` sampling instead of 1000 Hz `WM_INPUT`
     // interrupts so moving the mouse or dragging windows never wakes the host thread early
     // or causes uncapped FPS / GPU spikes.
+    let mut ready_event = parse_str_flag(args, "--ready-event").map(str::to_string);
+    let span_all = has_flag(args, "--span");
     let host_cfg = DesktopHostConfig {
         composition_hint: SurfaceCompositionHint::DirectCompositionChild,
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
+        start_hidden: ready_event.is_some(),
+        span_all_monitors: span_all,
     };
     let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
 
@@ -479,8 +483,8 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut rendered_frames = 0u64;
     let mut paused_ticks = 0u64;
     let mut was_all_paused = false;
-    let mut ready_event = parse_str_flag(args, "--ready-event").map(str::to_string);
     let mut priority_lowered = false;
+    let mut windows_revealed = ready_event.is_none();
     let mut next_frame = Instant::now();
     let mut prev_lbutton_down = false;
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
@@ -593,6 +597,19 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 let _ = bundle.renderer.take_sound_specs();
             }
             if manual_paused || ev.all_monitors_paused() {
+                if !windows_revealed {
+                    // Paint one initial frame even if another window is maximized so the
+                    // replacement wallpaper is already visible underneath before retiring the old worker.
+                    for win in host.windows() {
+                        let dev = &win.monitor().device_name;
+                        if let Some(surf) = bundle.surfaces.get(dev) {
+                            let _ =
+                                surf.render_scene_frame(&bundle.gpu, &bundle.renderer, 0.0, None);
+                        }
+                    }
+                    host.reveal_windows();
+                    windows_revealed = true;
+                }
                 if let Some(ev_name) = ready_event.take() {
                     frame_desktop_host::signal_named_event(&ev_name);
                 }
@@ -698,6 +715,10 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         if any_rendered {
             rendered_frames += 1;
             if rendered_frames == 1 {
+                if !windows_revealed {
+                    host.reveal_windows();
+                    windows_revealed = true;
+                }
                 if let Some(ev_name) = ready_event.take() {
                     frame_desktop_host::signal_named_event(&ev_name);
                 }

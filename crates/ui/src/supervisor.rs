@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const RETIRING_WORKER_MAX_WAIT: Duration = Duration::from_secs(5);
+const RETIRING_WORKER_MAX_WAIT: Duration = Duration::from_secs(12);
 
 /// Serializable playback status pushed to the desktop UI.
 #[derive(Debug, Clone, Serialize)]
@@ -320,20 +320,20 @@ impl WallpaperSupervisor {
         }
     }
 
-    /// Restarts all active wallpaper workers so updated properties or settings take effect.
+    /// Restarts all active wallpaper workers using zero-gap overlap hotswap so updated
+    /// properties or settings take effect with zero desktop flash.
     pub fn reload(&mut self, settings: &AppSettings) -> Result<(), String> {
         if self.workers.is_empty() || self.paused {
             return Ok(());
         }
-        self.terminate_all_children();
+        let targets: Vec<(String, PathBuf, String)> = self
+            .workers
+            .iter()
+            .map(|(k, s)| (k.clone(), s.wallpaper_path.clone(), s.title.clone()))
+            .collect();
         self.last_error = None;
-        let keys: Vec<String> = self.workers.keys().cloned().collect();
-        for key in keys {
-            let path = self.workers[&key].wallpaper_path.clone();
-            let child = self.spawn_worker_process(&key, &path, settings, None)?;
-            if let Some(slot) = self.workers.get_mut(&key) {
-                slot.child = Some(child);
-            }
+        for (key, path, title) in targets {
+            self.apply_on_monitor(&key, path, Some(title), settings)?;
         }
         Ok(())
     }

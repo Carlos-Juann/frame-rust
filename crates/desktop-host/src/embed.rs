@@ -10,10 +10,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
-    SetWindowPos, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SMTO_NORMAL, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -332,6 +333,24 @@ pub fn attach_window_to_desktop(
     monitor_screen_rect: PixelRect,
     composition_hint: SurfaceCompositionHint,
 ) -> Result<PixelRect> {
+    attach_window_to_desktop_with_visibility(
+        child_hwnd,
+        target,
+        monitor_screen_rect,
+        composition_hint,
+        true,
+    )
+}
+
+/// Same as [`attach_window_to_desktop`], optionally keeping the newly embedded window hidden
+/// (`visible == false`) until frame 1 has been presented so wallpaper switching has zero flash.
+pub fn attach_window_to_desktop_with_visibility(
+    child_hwnd: HWND,
+    target: &DesktopEmbedTarget,
+    monitor_screen_rect: PixelRect,
+    composition_hint: SurfaceCompositionHint,
+    visible: bool,
+) -> Result<PixelRect> {
     if child_hwnd.0.is_null() {
         return Err(DesktopHostError::InvalidWindowHandle("child_hwnd is null"));
     }
@@ -381,10 +400,15 @@ pub fn attach_window_to_desktop(
 
     let local_rect = map_screen_rect_to_parent(target.parent_hwnd, monitor_screen_rect);
 
-    let flags = if target.insert_after_hwnd.is_some() {
-        SWP_NOACTIVATE | SWP_SHOWWINDOW
+    let vis_flag = if visible {
+        SWP_SHOWWINDOW
     } else {
-        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW
+        SWP_HIDEWINDOW
+    };
+    let flags = if target.insert_after_hwnd.is_some() {
+        SWP_NOACTIVATE | vis_flag
+    } else {
+        SWP_NOACTIVATE | SWP_NOZORDER | vis_flag
     };
 
     // SAFETY: Positioning caller-owned `child_hwnd` inside `target.parent_hwnd` using
@@ -403,6 +427,24 @@ pub fn attach_window_to_desktop(
     .map_err(|e| crate::error::win32_err("SetWindowPos", e))?;
 
     Ok(local_rect)
+}
+
+/// Reveals a previously hidden embedded wallpaper window directly behind desktop icons without
+/// stealing keyboard focus.
+pub fn show_embedded_window(child_hwnd: HWND, target: &DesktopEmbedTarget) {
+    if child_hwnd.0.is_null() {
+        return;
+    }
+    let flags = if target.insert_after_hwnd.is_some() {
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+    } else {
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW
+    };
+    // SAFETY: `child_hwnd` is caller-owned and non-null; `SWP_NOACTIVATE | SWP_SHOWWINDOW`
+    // reveals it cleanly behind `SHELLDLL_DefView` without disturbing foreground focus.
+    unsafe {
+        let _ = SetWindowPos(child_hwnd, target.insert_after_hwnd, 0, 0, 0, 0, flags);
+    }
 }
 
 /// Triggers a non-destructive repaint of the desktop host window after removing

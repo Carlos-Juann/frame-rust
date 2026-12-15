@@ -96,12 +96,16 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let stop = install_ctrlc_flag()?;
     // Never enable 1000 Hz `WM_INPUT` on the WebView2 STA thread; sample cursor on the paced
     // tick below so WebView2 COM messages never trigger an unbounded `evaluate_script` storm.
+    let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
+    let span_all = has_flag(flag_args, "--span");
     let mut host = DesktopHost::new(DesktopHostConfig {
         composition_hint,
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
+        start_hidden: ready_event.is_some(),
+        span_all_monitors: span_all,
     })
     .map_err(|e| e.to_string())?;
 
@@ -135,7 +139,10 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         host.embed_target().mode,
     );
 
-    if let Some(ev) = parse_str_flag(flag_args, "--ready-event") {
+    if ready_event.is_some() {
+        host.reveal_windows();
+    }
+    if let Some(ev) = ready_event.as_deref() {
         frame_desktop_host::signal_named_event(ev);
     }
     frame_desktop_host::lower_process_priority_below_normal();
@@ -222,6 +229,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         enable_raw_mouse_input: false,
         synthetic_host: true,
         target_monitor: None,
+        ..DesktopHostConfig::default()
     })
     .map_err(|e| e.to_string())?;
 
