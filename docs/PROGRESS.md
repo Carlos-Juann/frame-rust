@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.0.1` Hotfix Release** — Seamless self-updating (clean shutdown + detached passive MSI upgrade + auto-relaunch + WiX `CloseApplication`) and Web wallpaper unset `file`/`directory` `{ value: "" }` parity (fixing black background on `884307090`).
+- **`v2.0.2` Released** — Zero-flash Web/Media pause (freezes `rAF` + `<video>` + CSS animations while keeping last frame visible on maximize/minimize), seamless self-updating with WiX `CloseApplication`, and Web wallpaper `{ value: "" }` parity (`884307090`).
 
 ## Completed
   - **No-Flash Web/Media Pause (`crates/web/src/{host,media_host,shim}.rs`)**: Stopped hiding the WebView2 control (`set_visible(false)`) when pausing for maximized/fullscreen apps; instead freezes `requestAnimationFrame`, active `<video>` playback, and CSS animations while keeping the last rendered frame visible (`0%` GPU/DWM updates with zero bare Windows desktop flash or pop-in/out flicker when minimizing windows).
