@@ -392,7 +392,9 @@ impl MediaWallpaperView {
         })
     }
 
-    /// Pauses or resumes video playback and lowers WebView2 memory target while paused.
+    /// Pauses or resumes video playback and lowers WebView2 memory target while paused,
+    /// keeping the last frozen video frame visible so maximizing/minimizing windows never
+    /// flashes the bare Windows desktop.
     pub fn set_paused(&mut self, paused: bool) {
         if self.paused == paused {
             return;
@@ -404,7 +406,6 @@ impl MediaWallpaperView {
                 if paused { "true" } else { "false" }
             );
             let _ = self.webview.evaluate_script(&js);
-            let _ = self.webview.set_visible(!paused);
             let _ = self.webview.set_memory_usage_level(if paused {
                 MemoryUsageLevel::Low
             } else {

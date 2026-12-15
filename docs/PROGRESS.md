@@ -4,6 +4,7 @@
 - **`v2.0.1` Hotfix Release** — Seamless self-updating (clean shutdown + detached passive MSI upgrade + auto-relaunch + WiX `CloseApplication`) and Web wallpaper unset `file`/`directory` `{ value: "" }` parity (fixing black background on `884307090`).
 
 ## Completed
+  - **No-Flash Web/Media Pause (`crates/web/src/{host,media_host,shim}.rs`)**: Stopped hiding the WebView2 control (`set_visible(false)`) when pausing for maximized/fullscreen apps; instead freezes `requestAnimationFrame`, active `<video>` playback, and CSS animations while keeping the last rendered frame visible (`0%` GPU/DWM updates with zero bare Windows desktop flash or pop-in/out flicker when minimizing windows).
 - **Clean Self-Updating & WiX `CloseApplication` Fix (`crates/ui/src/{updater,app}.rs`, `installer/frame-rust.wxs`)**:
   - Split MSI download (`download_msi_with_progress`, atomic `.tmp -> rename`) from installer handoff (`launch_detached_msi_upgrade`) so `UiApp` cleanly tears down WebView2, hotkeys, system tray, `frame-tools.exe` workers, and the single-instance mutex before spawning a windowless detached updater (`CREATE_NO_WINDOW | DETACHED_PROCESS`) that waits for process exit, runs `msiexec.exe /i <msi> /passive /norestart`, and automatically relaunches the upgraded `frame-rust.exe`.
   - Added `<util:CloseApplication>` for `frame-rust.exe` and `frame-tools.exe` in `installer/frame-rust.wxs` (verified via WiX v5.0.2 build) and fixed the Finish-dialog launch condition (`NOT REMOVE`) so even manual `.msi` upgrades never hit locked-file bugs.

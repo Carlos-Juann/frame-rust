@@ -331,6 +331,35 @@ pub fn build_preload_shim_js(
     }},
     setPaused: function(isPaused) {{
       state.paused = Boolean(isPaused);
+      // Freeze CSS animations and active media elements while keeping the last rendered frame
+      // visible on screen (0% GPU/DWM updates with zero bare-desktop flash on maximize/minimize).
+      try {{
+        let styleEl = document.getElementById("__frame-pause-style");
+        if (state.paused) {{
+          if (!styleEl && document.head) {{
+            styleEl = document.createElement("style");
+            styleEl.id = "__frame-pause-style";
+            styleEl.textContent = "*, *::before, *::after {{ animation-play-state: paused !important; transition: none !important; }}";
+            document.head.appendChild(styleEl);
+          }}
+          const vids = document.querySelectorAll("video");
+          for (let i = 0; i < vids.length; i++) {{
+            if (!vids[i].paused) {{
+              vids[i].dataset.__frameWasPlaying = "1";
+              vids[i].pause();
+            }}
+          }}
+        }} else {{
+          if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
+          const vids = document.querySelectorAll("video");
+          for (let i = 0; i < vids.length; i++) {{
+            if (vids[i].dataset.__frameWasPlaying === "1") {{
+              delete vids[i].dataset.__frameWasPlaying;
+              vids[i].play().catch(function() {{}});
+            }}
+          }}
+        }}
+      }} catch (_) {{}}
       if (state.paused) {{
         if (state.pauseRaf) state.pauseRaf();
       }} else {{

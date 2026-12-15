@@ -208,16 +208,15 @@ impl WebWallpaperView {
     }
 
     /// Pauses or resumes the web wallpaper, invoking `wallpaperPropertyListener.setPaused`
-    /// and toggling WebView2 visibility so hidden monitors consume minimal GPU/CPU.
+    /// (which suspends `requestAnimationFrame`, `<video>` playback, and CSS animations) and
+    /// lowering WebView2 memory target while keeping the last rendered frame visible behind
+    /// desktop icons so maximizing/minimizing windows never flashes the bare Windows desktop.
     pub fn set_paused(&mut self, paused: bool) -> Result<()> {
         if self.paused == paused {
             return Ok(());
         }
         let js = build_set_paused_js(paused);
         let _ = self.webview.evaluate_script(&js);
-        self.webview
-            .set_visible(!paused)
-            .map_err(|e| WebError::WebView(e.to_string()))?;
         let _ = self.webview.set_memory_usage_level(if paused {
             MemoryUsageLevel::Low
         } else {
