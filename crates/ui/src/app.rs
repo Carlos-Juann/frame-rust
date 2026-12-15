@@ -40,7 +40,7 @@ use crate::sources::{
 use crate::supervisor::WallpaperSupervisor;
 use crate::updater::{
     CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
-    download_and_launch_msi_with_progress,
+    download_msi_with_progress, launch_detached_msi_upgrade,
 };
 use crate::window::{
     UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
@@ -379,6 +379,8 @@ pub struct UiApp {
     update_progress_rx: Receiver<UpdateDownloadProgress>,
     install_update_tx: Sender<Result<PathBuf, String>>,
     install_update_rx: Receiver<Result<PathBuf, String>>,
+    update_download_in_flight: bool,
+    pending_update_msi: Option<PathBuf>,
     latest_update: Option<UpdateCheckResult>,
     we_installed: bool,
     watcher: WorkshopFolderWatcher,
@@ -455,6 +457,8 @@ impl UiApp {
             update_progress_rx,
             install_update_tx,
             install_update_rx,
+            update_download_in_flight: false,
+            pending_update_msi: None,
             latest_update: None,
             we_installed,
             watcher,
@@ -691,23 +695,27 @@ impl UiApp {
                 session.push_update_progress(&prog);
             }
             while let Ok(dl_res) = self.install_update_rx.try_recv() {
-                let toast = match dl_res {
-                    Ok(msi_path) => UiToast {
-                        kind: "ok".into(),
-                        message: format!(
-                            "Installer launched ({}). Follow the setup wizard to finish upgrading.",
-                            msi_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("setup.msi")
-                        ),
-                    },
-                    Err(err) => UiToast {
-                        kind: "error".into(),
-                        message: err,
-                    },
-                };
-                self.push_state_to_ui(Some(toast));
+                self.update_download_in_flight = false;
+                match dl_res {
+                    Ok(msi_path) => {
+                        tracing::info!(
+                            msi = %msi_path.display(),
+                            "update installer verified; shutting down frame-rust for clean upgrade"
+                        );
+                        self.pending_update_msi = Some(msi_path);
+                        self.running = false;
+                        break;
+                    }
+                    Err(err) => {
+                        self.push_state_to_ui(Some(UiToast {
+                            kind: "error".into(),
+                            message: err,
+                        }));
+                    }
+                }
+            }
+            if !self.running {
+                break;
             }
 
             // 5. Watch Steam Workshop subscription, download, and content folders for automatic live import.
@@ -811,11 +819,26 @@ impl UiApp {
             }
         }
 
-        // Strict teardown order: destroy WebView2 UI -> unregister hotkeys -> remove tray -> stop workers.
+        // Strict teardown order: destroy WebView2 UI -> unregister hotkeys -> remove tray ->
+        // stop workers -> release single-instance mutex so nothing locks install files.
         self.session = None;
         self.hotkeys = None;
         self.tray = None;
         self.supervisor.stop();
+        self.single_instance = None;
+
+        // If shutting down for an auto-update, spawn the detached MSI upgrade helper AFTER all
+        // workers, UI handles, and mutexes are released so `msiexec` overwrites cleanly and
+        // automatically relaunches the upgraded `frame-rust.exe`.
+        if let Some(msi_path) = self.pending_update_msi.take() {
+            let current_exe = std::env::current_exe().ok();
+            if let Err(err) =
+                launch_detached_msi_upgrade(&msi_path, std::process::id(), current_exe.as_deref())
+            {
+                tracing::error!(error = %err, "failed to launch detached MSI updater");
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
@@ -1820,11 +1843,15 @@ impl UiApp {
                 release_url,
             } => {
                 if let Some(url) = msi_url {
+                    if self.update_download_in_flight {
+                        return;
+                    }
+                    self.update_download_in_flight = true;
                     let tx = self.install_update_tx.clone();
                     let ptx = self.update_progress_tx.clone();
                     let expected_size = self.latest_update.as_ref().and_then(|u| u.msi_size_bytes);
                     std::thread::spawn(move || {
-                        let res = download_and_launch_msi_with_progress(
+                        let res = download_msi_with_progress(
                             &url,
                             msi_name.as_deref(),
                             expected_size,

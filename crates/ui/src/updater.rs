@@ -3,6 +3,8 @@
 
 use std::ffi::c_void;
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -244,15 +246,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
 }
 
 /// Downloads a verified `.msi` installer from GitHub Releases into `%TEMP%\frame-rust-updates\`
-/// and launches the standard Windows Installer (`msiexec /i <path>`).
-pub fn download_and_launch_msi(msi_url: &str, msi_name: Option<&str>) -> Result<PathBuf, String> {
-    download_and_launch_msi_with_progress(msi_url, msi_name, None, |_| {})
-}
-
-/// Streams a verified `.msi` installer from GitHub Releases while emitting live progress callbacks,
-/// verifies its Windows Installer header, saves it to `%TEMP%\frame-rust-updates\`, and launches
-/// the interactive Windows Installer Setup Wizard (`msiexec /i <path>`).
-pub fn download_and_launch_msi_with_progress<F>(
+/// without launching it yet (so the caller can shut down all running executables cleanly first).
+pub fn download_msi_with_progress<F>(
     msi_url: &str,
     msi_name: Option<&str>,
     expected_size_bytes: Option<u64>,
@@ -352,23 +347,161 @@ where
     fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create update dir `{}`: {e}", dir.display()))?;
     let dest = dir.join(safe_name);
-    fs::write(&dest, &bytes)
-        .map_err(|e| format!("failed to save installer `{}`: {e}", dest.display()))?;
+    let tmp_dest = dir.join(format!("{safe_name}.tmp.{}", std::process::id()));
+    fs::write(&tmp_dest, &bytes)
+        .map_err(|e| format!("failed to save installer `{}`: {e}", tmp_dest.display()))?;
+    let _ = fs::remove_file(&dest);
+    fs::rename(&tmp_dest, &dest)
+        .map_err(|e| format!("failed to finalize installer `{}`: {e}", dest.display()))?;
 
     on_progress(UpdateDownloadProgress {
         stage: "launching".to_string(),
         percent: 100,
         downloaded_bytes: final_total,
         total_bytes: final_total,
-        message: "Launching Setup Wizard…".to_string(),
+        message: "Closing frame-rust to install update…".to_string(),
     });
 
-    Command::new("msiexec.exe")
-        .arg("/i")
-        .arg(&dest)
-        .spawn()
-        .map_err(|e| format!("failed to launch msiexec: {e}"))?;
     Ok(dest)
+}
+
+/// PowerShell helper script run detached (`CREATE_NO_WINDOW`) after `frame-rust.exe` tears down
+/// its workers, tray, and mutex. Waits for `FRAME_UPDATE_PID` and any remaining `frame-tools`
+/// processes to exit so zero files are locked, runs `msiexec.exe /i <msi> /passive /norestart`,
+/// and automatically relaunches the upgraded `frame-rust.exe`.
+const DETACHED_MSI_UPDATER_PS1: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+$waitPid = 0
+[void][int]::TryParse($env:FRAME_UPDATE_PID, [ref]$waitPid)
+$msiPath = $env:FRAME_UPDATE_MSI
+$currentExe = $env:FRAME_UPDATE_EXE
+$defaultExe = $env:FRAME_UPDATE_DEFAULT_EXE
+$logPath = $env:FRAME_UPDATE_LOG
+
+function Write-Log([string]$msg) {
+  if ($logPath) {
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8
+  }
+}
+
+Write-Log "Updater started (waitPid=$waitPid, msi=$msiPath)"
+
+# 1. Wait for frame-rust.exe (waitPid) to exit cleanly (up to 15s) so file locks release.
+if ($waitPid -gt 0) {
+  for ($i = 0; $i -lt 150; $i++) {
+    $proc = Get-Process -Id $waitPid -ErrorAction SilentlyContinue
+    if (-not $proc) { break }
+    Start-Sleep -Milliseconds 100
+  }
+}
+
+# 2. Ensure any leftover frame-tools.exe worker has exited before msiexec touches bin/.
+for ($i = 0; $i -lt 40; $i++) {
+  $workers = Get-Process -Name 'frame-tools' -ErrorAction SilentlyContinue
+  if (-not $workers) { break }
+  if ($i -eq 15) {
+    foreach ($w in $workers) { Stop-Process -Id $w.Id -Force -ErrorAction SilentlyContinue }
+  }
+  Start-Sleep -Milliseconds 100
+}
+Start-Sleep -Milliseconds 300
+
+# 3. Run unattended passive Windows Installer upgrade (shows native progress bar, zero reboot).
+$exitCode = -1
+if ($msiPath -and (Test-Path -LiteralPath $msiPath)) {
+  $quotedMsi = '"' + $msiPath.Replace('"', '""') + '"'
+  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart') -Wait -PassThru
+  if ($p) { $exitCode = $p.ExitCode }
+  Write-Log "msiexec exited with code $exitCode"
+  if ($exitCode -eq 0) {
+    Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# 4. Relaunch the upgraded frame-rust.exe automatically.
+$targetExe = $null
+if ($defaultExe -and (Test-Path -LiteralPath $defaultExe)) {
+  $targetExe = $defaultExe
+} elseif ($currentExe -and (Test-Path -LiteralPath $currentExe)) {
+  $targetExe = $currentExe
+}
+if ($targetExe) {
+  Write-Log "Relaunching $targetExe"
+  Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)
+}
+"#;
+
+/// Spawns a detached, windowless updater helper that waits for `wait_pid` (`frame-rust.exe`)
+/// and any `frame-tools.exe` workers to exit, runs `msiexec.exe /i <msi> /passive /norestart`,
+/// and automatically relaunches the upgraded `frame-rust.exe`.
+///
+/// Must be called ONLY right before `frame-rust.exe` terminates (after stopping workers,
+/// closing UI/tray, and dropping the single-instance mutex).
+pub fn launch_detached_msi_upgrade(
+    msi_path: &Path,
+    wait_pid: u32,
+    relaunch_exe: Option<&Path>,
+) -> Result<(), String> {
+    let dir = msi_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("frame-rust-updates"));
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to prepare updater dir `{}`: {e}", dir.display()))?;
+    let script_path = dir.join("apply-update.ps1");
+    fs::write(&script_path, DETACHED_MSI_UPDATER_PS1)
+        .map_err(|e| format!("failed to write updater script: {e}"))?;
+
+    let default_exe = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| {
+            base.join("Programs")
+                .join("frame-rust")
+                .join("frame-rust.exe")
+        });
+    let log_path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("frame-rust").join("logs").join("update.log"));
+    if let Some(ref lp) = log_path
+        && let Some(parent) = lp.parent()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+    ])
+    .arg(&script_path)
+    .env("FRAME_UPDATE_PID", wait_pid.to_string())
+    .env("FRAME_UPDATE_MSI", msi_path);
+    if let Some(exe) = relaunch_exe {
+        cmd.env("FRAME_UPDATE_EXE", exe);
+    }
+    if let Some(def_exe) = default_exe {
+        cmd.env("FRAME_UPDATE_DEFAULT_EXE", def_exe);
+    }
+    if let Some(lp) = log_path {
+        cmd.env("FRAME_UPDATE_LOG", lp);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW (0x0800_0000) | DETACHED_PROCESS (0x0000_0008): zero console flash
+        // and completely independent process lifetime after frame-rust.exe exits.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to launch detached updater: {e}"))?;
+    Ok(())
 }
 
 fn parse_trusted_github_https_url(url: &str) -> Result<(String, String), String> {
@@ -616,5 +749,14 @@ mod tests {
         );
         assert!(parse_trusted_github_https_url("https://evil.example.com/a.msi").is_err());
         assert!(parse_trusted_github_https_url("http://github.com/a.msi").is_err());
+    }
+
+    #[test]
+    fn detached_updater_script_waits_for_pid_runs_passive_msi_and_relaunches() {
+        assert!(DETACHED_MSI_UPDATER_PS1.contains("FRAME_UPDATE_PID"));
+        assert!(DETACHED_MSI_UPDATER_PS1.contains("frame-tools"));
+        assert!(DETACHED_MSI_UPDATER_PS1.contains("'/passive'"));
+        assert!(DETACHED_MSI_UPDATER_PS1.contains("'/norestart'"));
+        assert!(DETACHED_MSI_UPDATER_PS1.contains("Start-Process -FilePath $targetExe"));
     }
 }
