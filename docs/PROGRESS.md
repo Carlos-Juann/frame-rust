@@ -1,9 +1,25 @@
 # Project Progress
 
 ## Current Phase
-- **Milestone: First-Run Onboarding Wizard, Wallpaper Engine–Style Quality Engine & Keyless Free Discover Sources** — Complete!
+- **Milestone: v2.0.0 Pre-Release Readiness (Zero-Flash Hotswap, Full WE Parity & v2 UI/UX Polish)** — Complete! Ready for owner desktop verification before tagging `v2.0.0`.
 
 ## Completed
+- **v2.0.0 Pre-Release Readiness (`e02663b`, `342630b`, `f97ff4d`)**:
+  - **Zero-Flash Wallpaper Switching & Reloading (`crates/desktop-host`, `crates/tools`, `crates/ui`)**: Created newly spawned embedded wallpaper windows hidden (`start_hidden: true`, `SWP_HIDEWINDOW`) until frame 1 presents (`DesktopHost::reveal_windows()`), upgraded `WallpaperSupervisor::reload()` to use overlap `--ready-event` hotswap, and painted 1 initial frame before pausing when a window is maximized so switching or saving settings never exposes the bare Windows desktop.
+  - **Mass Scene Audit (`36/36`)**: Audited all 36 installed Steam Workshop + WE preset Scene wallpapers via `frame-tools render-scene` (`total=36, ok=36, fail=0, warnings=0`).
+  - **Wallpaper Engine Parity Features (`crates/scene`, `crates/desktop-host`, `crates/audio`, `crates/render`, `crates/web`, `crates/tools`, `crates/ui`)**:
+    - **Per-Application Rules (`AppRule`)**: Foreground `.exe` rules (`Pause`, `KeepRunning`, `Mute`) evaluated via RAII `OpenProcess`/`QueryFullProcessImageNameW` in `frame-desktop-host::pause` and enforced across Scene, Video, Web, and Application runners.
+    - **Mute on Other App Audio (`OtherAudioMonitor`)**: Low-overhead ~1.5 Hz WASAPI `IAudioSessionManager2` + `IAudioMeterInformation` peak-gated monitor (`crates/audio/src/wasapi.rs`) automatically muting Scene, Video (libmpv + WebView2), and Web wallpapers whenever another app outputs sound.
+    - **Laptop Battery Pause Policy**: Independent `pause_on_battery` (`ACLineStatus == 0`, `PauseReason::OnBattery`) separate from Windows Battery Saver (`SystemStatusFlag == 1`).
+    - **Per-Wallpaper Alignment & Playback Speed**: Persistent `alignment` (`cover | contain | stretch | center`) and `playback_speed` (`0.25x–2.0x`) applied natively in `SceneRenderer` (`SceneAlignment` + scaled simulation clock), `libmpv` Video (`--scale`, `--speed`), and built-in WebView2 Media (`object-fit`, `playbackRate`).
+    - **Multi-Monitor Modes**: `display_mode` (`per_monitor | clone | span`) with virtual-desktop union `SPAN_ALL` (`--span`) in `DesktopHost` and 1-click mode pivot in **Displays**.
+    - **Global Hotkeys & Tray Next Wallpaper**: Dedicated RAII `GlobalHotkeys` (`crates/ui/src/hotkeys.rs` on `HWND_MESSAGE` so shortcuts work even when closed to tray: `Ctrl+Alt+P` Pause/Resume, `Ctrl+Alt+M` Mute/Unmute, `Ctrl+Alt+N` Next Wallpaper) + **Next Wallpaper** in the matte-dark tray menu and top bar.
+  - **v2 UI/UX Polish (`crates/ui/src/{ipc,app}.rs`, `crates/ui/assets/{index.html,styles.css,app.js}`)**:
+    - 4-tab **Settings** sub-navigation (`Quality & Performance` | `Playback & Rules` | `Playlists & Hotkeys` | `Library & System`).
+    - **Per-Application Rules** editor with quick-add chips (`chrome.exe`, `obs64.exe`, `vlc.exe`, `Discord.exe`).
+    - **Named Custom Playlists** manager (create/delete/activate playlists, add/remove wallpapers via right-click context menu or Inspector).
+    - **Native Drag & Drop Import** (`wry::DragDropEvent` + Fluent drop overlay) for files and wallpaper project folders.
+    - **Safe Disk Delete** (`DeleteDownloadedWallpaper`) strictly canonical-path-restricted to `%LOCALAPPDATA%\frame-rust\{downloads,catalog}\` with confirmation dialog.
 - **First-Run Setup Wizard, Quality Engine & Multi-Source Free Discover (`crates/scene`, `crates/render`, `crates/tools`, `crates/ui`)**:
   - **End-to-End Quality Presets & Granular Controls (`crates/scene/src/config.rs`, `crates/render/src/{scene_renderer,particles}.rs`, `crates/tools/src/phase4b.rs`)**: Added `AppSettings` quality fields (`quality_preset`, `render_scale_percent`, `particle_density_percent`, `bloom_enabled`, `shadow_quality`, `reflections_enabled`, `ssao_enabled`) wired directly into `SceneQualityConfig` + `SceneRenderer::load_for_viewport_with_quality` (scaling internal RT & uncompressed texture resolutions, particle emitter count/rate, bloom pass, `0`/`512`/`1024` 3D shadow atlas resolution, planar reflections, and half-res SSAO) plus Settings presets (`Low / Medium / High / Ultra / Custom`) and quick FPS pills (`15 / 24 / 30 / 60 / 120`).
   - **First-Run Onboarding Wizard (`crates/ui/assets/{index.html,styles.css,app.js}`, `crates/ui/src/{ipc,app}.rs`)**: 3-step native Windows 11 Fluent dialog (Quality Preset + FPS, Smart Pause & Windows Startup, Library & Steam/WE detection summary) shown automatically on first run (`!onboarding_completed`) and re-openable anytime via **Settings → Run Setup Wizard**.

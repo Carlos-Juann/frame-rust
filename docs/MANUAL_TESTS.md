@@ -352,3 +352,25 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] **Quality Settings (End-to-End)**: In **Settings → Graphics Quality & Performance**, switch presets (`Low / Medium / High / Ultra`) and individual knobs (`Render resolution 50/75/100%`, `Particle density 50/75/100%`, `Bloom`, `3D shadows`, `Reflections`, `SSAO`), click **Save & Apply**, and confirm the active Scene wallpaper reloads cleanly with lower/higher GPU footprint.
 - [ ] **Steam Workshop InfoBar**: Open **Discover → Steam Workshop** and verify the first-visit Windows 11 InfoBar clearly explains how Steam Workshop + original Wallpaper Engine ownership work, dismisses permanently via **Got it**, and re-opens via `?`.
 - [ ] **Keyless Free Discover Sources**: Test **Wallhaven (4K)** (search, sort, 4K+ filter, Hide Anime), **NASA Live** (Public Domain space timelapses), **Wikimedia Loops** (CC0 / Public Domain / CC-BY videos), and **Free Catalog**; click **Download & Apply** on an item and verify it downloads into `%LOCALAPPDATA%\frame-rust\downloads\`, appears in **Installed**, and plays on the desktop.
+
+---
+
+## v2.0.0 Pre-Release Readiness Checklist
+
+```powershell
+# Close any running frame-ui.exe from the system tray first, then build & run release:
+cargo build --release -p frame-tools -p frame-ui
+.\target\release\frame-ui.exe
+```
+
+### Checklist
+- [ ] **Zero-Flash Wallpaper Switching & Reloading**: Switch rapidly between two heavy Scene wallpapers (e.g. `3085606089` and `1959836574`) and change a property -> **Apply Changes**. Verify the previous wallpaper stays visible until frame 1 of the new wallpaper is painted (no 3–4s bare Windows desktop flash).
+- [ ] **Settings 4-Tab Sub-Navigation**: Open **Settings** and verify all 4 tabs (`Quality & Performance`, `Playback & Rules`, `Playlists & Hotkeys`, `Library & System`) switch cleanly with no cramped or clipped controls even on narrower windows.
+- [ ] **Per-Application Rules**: In **Settings → Playback & Rules**, click quick-add `chrome.exe · Keep Running` (or add `notepad.exe · Pause` / `vlc.exe · Mute`). Verify maximizing Chrome keeps the wallpaper running, focusing a `Pause` app pauses rendering, and focusing a `Mute` app silences wallpaper audio.
+- [ ] **Mute on Other App Audio**: Enable **Mute when another app plays audio**, play a wallpaper with music (e.g. `2447397404` or `3388716953`), then start a YouTube video or Spotify track -> verify wallpaper audio mutes automatically within ~1s and resumes when the other audio stops.
+- [ ] **Laptop Battery Pause**: Unplug AC power with **Pause on laptop battery power** enabled -> verify wallpaper pauses cleanly even when Windows Battery Saver is OFF.
+- [ ] **Per-Wallpaper Alignment & Playback Speed**: Select a Scene or Video wallpaper -> adjust **Alignment** (`Cover / Contain / Stretch / Center`) and **Playback Speed** (`0.50×` / `1.50×`) in the right-hand Inspector -> confirm framing and animation/video speed update immediately and persist.
+- [ ] **Multi-Monitor Mode Selector**: Open **Displays** and test `Per Display`, `Clone`, and `Span All` (if 2+ displays are connected, verify `Span All` stretches one seamless canvas across all monitors).
+- [ ] **Named Custom Playlists & Global Hotkeys**: Create a playlist in **Settings → Playlists & Hotkeys**, right-click 2–3 wallpapers to add them, close the UI window to the system tray, and press **`Ctrl+Alt+P`** (Pause/Resume), **`Ctrl+Alt+M`** (Mute/Unmute), and **`Ctrl+Alt+N`** (Next Wallpaper) — plus test **Next Wallpaper** in the dark tray popup menu.
+- [ ] **Drag & Drop Import**: Drag a local `.mp4`, `.jpg`, or wallpaper project folder from File Explorer onto the `frame-rust` window -> verify the dashed Fluent drop overlay appears and dropping imports it into **Installed**.
+- [ ] **Safe Disk Delete**: Right-click a downloaded Wallhaven/NASA/Wikimedia/Free Catalog wallpaper -> click **Delete from Disk** -> confirm it deletes cleanly (and verify Steam Workshop / WE Preset items never show **Delete from Disk**).
