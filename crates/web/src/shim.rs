@@ -92,7 +92,97 @@ pub fn build_preload_shim_js(
     initialGeneralProps: {initial_general_props_json},
     initialDelivered: false,
     hasMouseMoveListener: false,
+    paused: false,
+    targetFps: 30,
   }};
+  if (state.initialGeneralProps && Number(state.initialGeneralProps.fps) > 0) {{
+    state.targetFps = Number(state.initialGeneralProps.fps);
+  }}
+
+  // Pace `requestAnimationFrame` to `targetFps` (using `setTimeout` between frames so Chromium's
+  // GPU compositor sleeps instead of waking DWM at 144-240 Hz) and suspend completely while paused.
+  const origRAF = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+  const origCAF = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
+  if (origRAF) {{
+    let nextRafId = 1;
+    let rafQueue = new Map();
+    let rafTimer = null;
+    let rafHandle = null;
+    let lastFrameTs = 0;
+
+    function flushRafFrame(ts) {{
+      rafHandle = null;
+      if (state.paused) return;
+      lastFrameTs = performance.now();
+      const batch = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (let i = 0; i < batch.length; i++) {{
+        try {{
+          batch[i][1](ts);
+        }} catch (err) {{
+          console.error(err);
+        }}
+      }}
+    }}
+
+    function scheduleRafPump() {{
+      if (state.paused || rafQueue.size === 0 || rafTimer !== null || rafHandle !== null) {{
+        return;
+      }}
+      const fps = state.targetFps;
+      if (!fps || fps >= 120) {{
+        rafHandle = origRAF(flushRafFrame);
+        return;
+      }}
+      const intervalMs = 1000 / Math.max(10, fps);
+      const elapsed = performance.now() - lastFrameTs;
+      const waitMs = Math.max(0, intervalMs - elapsed);
+      if (waitMs <= 2) {{
+        rafHandle = origRAF(flushRafFrame);
+      }} else {{
+        rafTimer = setTimeout(function() {{
+          rafTimer = null;
+          if (!state.paused && rafQueue.size > 0 && rafHandle === null) {{
+            rafHandle = origRAF(flushRafFrame);
+          }}
+        }}, Math.floor(waitMs - 1));
+      }}
+    }}
+
+    window.requestAnimationFrame = function(cb) {{
+      if (typeof cb !== "function") return 0;
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      scheduleRafPump();
+      return id;
+    }};
+
+    window.cancelAnimationFrame = function(id) {{
+      rafQueue.delete(id);
+      if (rafQueue.size === 0) {{
+        if (rafTimer !== null) {{
+          clearTimeout(rafTimer);
+          rafTimer = null;
+        }}
+        if (rafHandle !== null && origCAF) {{
+          origCAF(rafHandle);
+          rafHandle = null;
+        }}
+      }}
+    }};
+
+    state.resumeRaf = scheduleRafPump;
+    state.pauseRaf = function() {{
+      if (rafTimer !== null) {{
+        clearTimeout(rafTimer);
+        rafTimer = null;
+      }}
+      if (rafHandle !== null && origCAF) {{
+        origCAF(rafHandle);
+        rafHandle = null;
+      }}
+    }};
+  }}
 
   // Track whether the wallpaper actually registers a `mousemove` listener so we never
   // wake heavy SPA frameworks (e.g. Angular Zone.js) or force DOM reflows on mouse moves
@@ -206,16 +296,19 @@ pub fn build_preload_shim_js(
       set: function(value) {{
         registeredPropertyListener = value;
         if (value && typeof value === "object" && !state.initialDelivered) {{
-          if (document.readyState !== "loading") {{
-            Promise.resolve().then(deliverInitialProperties);
+          if (document.readyState === "complete") {{
+            setTimeout(deliverInitialProperties, 0);
           }}
         }}
       }},
     }});
   }} catch (_) {{}}
 
-  document.addEventListener("DOMContentLoaded", deliverInitialProperties);
-  window.addEventListener("load", deliverInitialProperties);
+  // Deliver initial properties after all `window.load` listeners have finished initializing
+  // WebGL / Canvas / DOM state (matching Wallpaper Engine's CEF lifecycle).
+  window.addEventListener("load", function() {{
+    setTimeout(deliverInitialProperties, 0);
+  }});
 
   window.__frameBridge = {{
     deliverInitial: deliverInitialProperties,
@@ -228,12 +321,21 @@ pub fn build_preload_shim_js(
     }},
     applyGeneralProperties: function(props) {{
       state.initialGeneralProps = Object.assign({{}}, state.initialGeneralProps, props);
+      if (props && Number(props.fps) > 0) {{
+        state.targetFps = Number(props.fps);
+      }}
       const l = window.wallpaperPropertyListener;
       if (l && typeof l.applyGeneralProperties === "function") {{
         l.applyGeneralProperties(props);
       }}
     }},
     setPaused: function(isPaused) {{
+      state.paused = Boolean(isPaused);
+      if (state.paused) {{
+        if (state.pauseRaf) state.pauseRaf();
+      }} else {{
+        if (state.resumeRaf) state.resumeRaf();
+      }}
       const l = window.wallpaperPropertyListener;
       if (l && typeof l.setPaused === "function") {{
         l.setPaused(Boolean(isPaused));
@@ -339,15 +441,33 @@ fn coerce_project_property_value(prop_type: &str, value: &Value) -> Value {
 
 /// Converts a parsed [`WallpaperProject`]'s `properties` map into the JSON structure
 /// expected by `window.wallpaperPropertyListener.applyUserProperties(props)`.
+///
+/// Matches Wallpaper Engine's runtime behavior:
+/// - Omits display-only `"text"` headings/labels.
+/// - Omits `"file"` and `"directory"` properties whose value is unset (`null` / `""`),
+///   so wallpapers checking `if (properties.customdirectory)` or `if (properties.image)`
+///   do not misfire into empty slideshow or `file:///null` paths.
 #[must_use]
 pub fn project_properties_to_js_map(project: &WallpaperProject) -> Map<String, Value> {
     let mut map = Map::new();
     for (key, prop) in project.all_properties() {
+        let ptype = prop.property_type.trim().to_ascii_lowercase();
+        if ptype == "text" {
+            continue;
+        }
+        let coerced = coerce_project_property_value(&prop.property_type, &prop.value);
+        if matches!(ptype.as_str(), "file" | "directory") {
+            let is_unset = match &coerced {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null"),
+                _ => false,
+            };
+            if is_unset {
+                continue;
+            }
+        }
         let mut entry = Map::new();
-        entry.insert(
-            "value".to_string(),
-            coerce_project_property_value(&prop.property_type, &prop.value),
-        );
+        entry.insert("value".to_string(), coerced);
         if !prop.property_type.is_empty() {
             entry.insert(
                 "type".to_string(),
@@ -522,7 +642,11 @@ mod tests {
                         "clock_color": { "type": "color", "value": "1 0.5 0" },
                         "show_seconds": { "type": "bool", "value": true },
                         "logorings": { "type": "bool", "value": "true" },
-                        "showbottom": { "type": "slider", "value": "150" }
+                        "showbottom": { "type": "slider", "value": "150" },
+                        "section_header": { "type": "text", "value": "Settings" },
+                        "customdirectory": { "type": "directory", "value": null },
+                        "customimage": { "type": "file", "value": "" },
+                        "set_image": { "type": "file", "value": "C:\\bg.png" }
                     }
                 }
             }"#,
@@ -534,5 +658,12 @@ mod tests {
         assert_eq!(map["logorings"]["value"], Value::Bool(true));
         assert_eq!(map["showbottom"]["value"].as_f64(), Some(150.0));
         assert_eq!(map["clock_color"]["value"], Value::String("1 0.5 0".into()));
+        assert!(!map.contains_key("section_header"));
+        assert!(!map.contains_key("customdirectory"));
+        assert!(!map.contains_key("customimage"));
+        assert_eq!(
+            map["set_image"]["value"],
+            Value::String(r"C:\bg.png".into())
+        );
     }
 }

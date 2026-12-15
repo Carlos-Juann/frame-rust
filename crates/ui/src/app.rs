@@ -840,6 +840,9 @@ impl UiApp {
     }
 
     fn rescan_library(&mut self) {
+        self.we_installed =
+            frame_scene::resolve_we_assets_dir(self.settings.we_assets_override.as_deref())
+                .is_some();
         let scan = scan_wallpaper_library(
             &self.settings.extra_library_dirs,
             self.settings.we_assets_override.as_deref(),

@@ -197,13 +197,27 @@ impl SceneAssetSource {
         None
     }
 
-    /// Resolves a shader `#include "..."` path against `shaders/` and top-level asset roots.
+    /// Resolves a shader `#include "..."` path against `shaders/`, top-level asset roots,
+    /// and effect-local `effects/<name>/shaders/` directories (e.g. `effects/fluidsimulation_cursor.h`).
     #[must_use]
     pub fn read_shader_include(&self, include_name: &str) -> Option<String> {
         let clean = include_name.trim().replace('\\', "/");
-        for candidate in [format!("shaders/{clean}"), clean] {
+        for candidate in [format!("shaders/{clean}"), clean.clone()] {
             if let Some(text) = self.read_text(&candidate) {
                 return Some(text);
+            }
+        }
+        if let Some(we_dir) = &self.we_assets_dir {
+            let effects_root = we_dir.join("effects");
+            if let Ok(entries) = fs::read_dir(&effects_root) {
+                for entry in entries.flatten() {
+                    let cand = entry.path().join("shaders").join(&clean);
+                    if cand.is_file()
+                        && let Ok(text) = fs::read_to_string(&cand)
+                    {
+                        return Some(text.trim_start_matches('\u{feff}').to_string());
+                    }
+                }
             }
         }
         None

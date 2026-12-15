@@ -1876,6 +1876,16 @@ impl SceneRenderer {
             [255, 255, 255, 255],
             "we-fallback-white",
         ));
+        let fallback_particle = Arc::new(GpuTexture::soft_radial_glow(
+            gpu,
+            64,
+            "we-fallback-particle",
+        ));
+        let fallback_transparent = Arc::new(GpuTexture::solid_rgba(
+            gpu,
+            [0, 0, 0, 0],
+            "we-fallback-transparent",
+        ));
         let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         let mut stats = LoadStats::default();
         preload_scene_textures_parallel(
@@ -2263,6 +2273,7 @@ impl SceneRenderer {
                     scene_draw_format,
                     make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
                     &fallback_white,
+                    &fallback_particle,
                     refract_bg_rt.as_ref(),
                     particle_density_scale,
                     seed,
@@ -2779,8 +2790,19 @@ impl SceneRenderer {
                     base_textures.push(Arc::clone(&fallback_white));
                 }
             }
+            let is_procedural_quad = obj
+                .shape
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("quad"))
+                && obj.image.is_none()
+                && obj.sprite.is_none()
+                && obj.solid != Some(true);
             if base_textures.is_empty() {
-                base_textures.push(Arc::clone(&fallback_white));
+                if is_procedural_quad {
+                    base_textures.push(Arc::clone(&fallback_transparent));
+                } else {
+                    base_textures.push(Arc::clone(&fallback_white));
+                }
             }
 
             let primary_tex = &base_textures[0];
@@ -3002,6 +3024,28 @@ impl SceneRenderer {
                 //   in pass 0 (eliminating a full-size copy `base_pass` every frame!).
                 // - Multi-pass fullscreen compose layers sample `scene_rt` directly in pass 0
                 //   (eliminating a fullscreen `copy_texture_to_texture` copy every frame!).
+                let has_directdraw_effect = visible_effects.iter().any(|eff| {
+                    eff.passes.iter().any(|p| {
+                        p.combos.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("DIRECTDRAW")
+                                && match v {
+                                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                                    Value::Bool(b) => *b,
+                                    Value::String(s) => s.trim().parse::<i64>().unwrap_or(0) != 0,
+                                    _ => false,
+                                }
+                        })
+                    })
+                });
+                let eff_composite_blending = if is_procedural_quad
+                    && obj.color_blend_mode.is_none()
+                    && mat_pass.blending.is_none()
+                    && has_directdraw_effect
+                {
+                    Some("additive")
+                } else {
+                    effective_we_blending(obj.color_blend_mode, mat_pass.blending.as_deref())
+                };
                 let (mut eff_passes, final_rt, used_direct_input) = build_layer_effect_passes(
                     gpu,
                     assets,
@@ -3021,7 +3065,7 @@ impl SceneRenderer {
                     eff_final_target,
                     eff_final_format,
                     eff_scene_depth,
-                    effective_we_blending(obj.color_blend_mode, mat_pass.blending.as_deref()),
+                    eff_composite_blending,
                     is_fullscreen_compose,
                     has_puppet,
                     &user_props,
@@ -3547,6 +3591,7 @@ impl SceneRenderer {
                 max_uncompressed_tex_dim,
                 &mut tex_cache,
                 &fallback_white,
+                &fallback_particle,
                 &mut stats,
             ) {
                 dynamic_templates.insert(key, tpl);
@@ -4579,8 +4624,8 @@ impl SceneRenderer {
             Some(prev) => (time_sec - prev).clamp(0.0, 0.1),
             None => 1.0 / 60.0,
         };
+        let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
         if let Some(se_cell) = &self.script_engine {
-            let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
             let mut se = se_cell.borrow_mut();
             se.begin_frame(frametime, time_sec, &audio_snap, cursor_world);
             self.step_layer_scripts(gpu, &mut se, time_sec);
@@ -4800,6 +4845,7 @@ impl SceneRenderer {
                         view_right,
                         view_up,
                         view_forward,
+                        cursor_world,
                     };
                     let inst_count = pl.update_and_upload(gpu, &p_ctx, time_sec);
                     (inst_count > 0).then_some(SceneOutputDraw::Particle {
@@ -4972,6 +5018,7 @@ impl SceneRenderer {
                         view_right,
                         view_up,
                         view_forward,
+                        cursor_world,
                     };
                     let inst_count = pl.update_and_upload(gpu, &p_ctx, time_sec);
                     if inst_count > 0 {
@@ -6139,6 +6186,7 @@ fn load_dynamic_asset_template(
     max_uncompressed_tex_dim: Option<u32>,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
     fallback_white: &Arc<GpuTexture>,
+    fallback_particle: &Arc<GpuTexture>,
     stats: &mut LoadStats,
 ) -> Option<DynamicAssetTemplate> {
     let lower = normalize_asset_key(asset_path);
@@ -6163,6 +6211,7 @@ fn load_dynamic_asset_template(
             scene_draw_format,
             make_depth_stencil(has_depth, false, wgpu::CompareFunction::LessEqual),
             fallback_white,
+            fallback_particle,
             None,
             1.0,
             777,
@@ -9437,6 +9486,14 @@ fn resolve_layer_size(
     }
     if obj.sprite.is_some() {
         return [1.0, 1.0];
+    }
+    if obj
+        .shape
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("quad"))
+        && obj.image.is_none()
+    {
+        return [512.0, 512.0];
     }
     if let Some(m) = model
         && let (Some(w), Some(h)) = (m.width, m.height)

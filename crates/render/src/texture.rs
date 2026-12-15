@@ -82,6 +82,37 @@ impl GpuTexture {
         }
     }
 
+    /// Creates a procedural soft radial Gaussian glow RGBA8 texture (white RGB, smooth radial alpha
+    /// fading cleanly to 0 at edges) used as the missing-texture fallback for particle systems so
+    /// stock-WE-dependent particles never degenerate into harsh solid squares when WE `assets/`
+    /// is unavailable.
+    #[must_use]
+    pub fn soft_radial_glow(gpu: &GpuContext, size: u32, label: &str) -> Self {
+        let dim = size.clamp(16, 256);
+        let mut rgba = vec![0u8; (dim as usize) * (dim as usize) * 4];
+        let half = (dim as f32) * 0.5;
+        let edge_exp = (-4.5_f32).exp();
+        let norm = 1.0 / (1.0 - edge_exp);
+        for y in 0..dim {
+            let dy = (y as f32 + 0.5 - half) / half;
+            for x in 0..dim {
+                let dx = (x as f32 + 0.5 - half) / half;
+                let r2 = dx * dx + dy * dy;
+                let alpha = if r2 >= 1.0 {
+                    0.0
+                } else {
+                    (((-4.5_f32 * r2).exp() - edge_exp) * norm).clamp(0.0, 1.0)
+                };
+                let idx = ((y * dim + x) as usize) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = (alpha * 255.0).round() as u8;
+            }
+        }
+        Self::from_rgba_pixels(gpu, dim, dim, &rgba, TEX_FLAG_CLAMP_UVS, label)
+    }
+
     /// Creates an uncompressed `Rgba8Unorm` GPU texture from tightly packed RGBA8 pixels
     /// (used for dynamic video-backed `.tex` frames updated via `queue.write_texture`).
     #[must_use]

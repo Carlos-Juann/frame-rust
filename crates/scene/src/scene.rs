@@ -561,6 +561,9 @@ pub struct SceneObject {
     /// Solid color layer flag.
     #[serde(default, deserialize_with = "crate::flex::opt_bool")]
     pub solid: Option<bool>,
+    /// Procedural shape layer kind (e.g. `"quad"` for standalone lightshaft/effect layers).
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub shape: Option<String>,
     /// Optional layer config block (e.g. `{"passthrough": true}` on composition layers).
     #[serde(default)]
     pub config: Option<Value>,
@@ -672,7 +675,14 @@ impl SceneObject {
             SceneObjectKind::Camera
         } else if self.model.is_some() {
             SceneObjectKind::Model3D
-        } else if self.image.is_some() || self.sprite.is_some() || self.solid == Some(true) {
+        } else if self.image.is_some()
+            || self.sprite.is_some()
+            || self.solid == Some(true)
+            || self
+                .shape
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("quad"))
+        {
             SceneObjectKind::ImageOrModel
         } else {
             SceneObjectKind::Other

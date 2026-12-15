@@ -496,10 +496,26 @@ pub fn cmd_shader_audit(args: &[String]) -> Result<(), String> {
     files.sort();
 
     let mut passed = 0usize;
+    let mut skipped_hlsl = 0usize;
     let mut failed: Vec<(String, String)> = Vec::new();
     let combos = BTreeMap::new();
 
     for path in &files {
+        let rel_label = path
+            .strip_prefix(&assets_dir)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        // Skip WE's raw DX11 HLSL playlist transition shaders (`shaders\HLSL\dx11*.{vert,frag}`)
+        // which are native HLSL (not WE scene GLSL shaders).
+        if rel_label
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .starts_with("shaders/hlsl/")
+        {
+            skipped_hlsl += 1;
+            continue;
+        }
         let stage = if has_ext(path, "vert") {
             WeShaderStage::Vertex
         } else {
@@ -513,15 +529,12 @@ pub fn cmd_shader_audit(args: &[String]) -> Result<(), String> {
             }
         };
         let parent_dir = path.parent().unwrap_or(&shaders_dir);
-        let rel_label = path
-            .strip_prefix(&assets_dir)
-            .unwrap_or(path)
-            .display()
-            .to_string();
+        let grandparent_dir = parent_dir.parent().unwrap_or(&shaders_dir);
 
         let res = translate_we_shader(&src, stage, &combos, None, |inc| {
             let candidates = [
                 parent_dir.join(inc),
+                grandparent_dir.join(inc),
                 shaders_dir.join(inc),
                 assets_dir.join(inc),
             ];
@@ -541,7 +554,7 @@ pub fn cmd_shader_audit(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let total = files.len();
+    let total = files.len().saturating_sub(skipped_hlsl);
     let pct = if total > 0 {
         passed as f64 * 100.0 / total as f64
     } else {
@@ -549,7 +562,7 @@ pub fn cmd_shader_audit(args: &[String]) -> Result<(), String> {
     };
     println!("=== WE Stock Shader -> naga/WGSL Corpus Audit ===");
     println!("Assets dir : {}", assets_dir.display());
-    println!("Total      : {total}");
+    println!("Total GLSL : {total} (skipped {skipped_hlsl} raw DX11 HLSL shaders)");
     println!("Passed     : {passed} ({pct:.1}%)");
     println!("Failed     : {}", failed.len());
 

@@ -170,6 +170,9 @@ globalThis.__WE_MODULES = {
             return t * t * (3.0 - 2.0 * t);
         },
         sign(x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); },
+        fract(x) { return x - Math.floor(x); },
+        mod(x, y) { return y !== 0 ? ((x % y) + y) % y : 0; },
+        step(edge, x) { return x < edge ? 0.0 : 1.0; },
     },
     WEColor: {
         normalizeColor(v) {
@@ -216,8 +219,25 @@ globalThis.__WE_MODULES = {
         vectorAngle2(v) {
             return Math.atan2(v.y, v.x) * (180.0 / Math.PI);
         },
+        angleVector3(angles) {
+            const pitch = ((angles && angles.x) || 0) * (Math.PI / 180.0);
+            const yaw = ((angles && angles.y) || 0) * (Math.PI / 180.0);
+            const cp = Math.cos(pitch);
+            return new Vec3(cp * Math.cos(yaw), Math.sin(pitch), cp * Math.sin(yaw));
+        },
+        vectorAngle3(v) {
+            const vx = (v && v.x) || 0;
+            const vy = (v && v.y) || 0;
+            const vz = (v && v.z) || 0;
+            const horiz = Math.hypot(vx, vz);
+            const pitch = Math.atan2(vy, horiz) * (180.0 / Math.PI);
+            const yaw = Math.atan2(vz, vx) * (180.0 / Math.PI);
+            return new Vec3(pitch, yaw, 0);
+        },
     },
 };
+
+globalThis.shared = {};
 
 globalThis.__createScriptPropertiesWithOverrides = function(overrides) {
     const props = {};
@@ -289,9 +309,25 @@ globalThis.MediaPlaybackEvent = {
 };
 
 globalThis.__weScene = {
+    ambientColor: new Vec3(1, 1, 1),
+    skylightColor: new Vec3(1, 1, 1),
+    clearColor: new Vec3(0, 0, 0),
+    bloomStrength: 2.0,
+    bloomThreshold: 0.65,
+    fov: 50.0,
+    camerashake: false,
     getLayer(name) {
+        if (typeof name === 'number') {
+            return globalThis.__weLayerList[name] || null;
+        }
         if (typeof name !== 'string') return null;
         return globalThis.__weLayers[name] || null;
+    },
+    getInitialLayer(name) {
+        return this.getLayer(name);
+    },
+    getLayerCount() {
+        return globalThis.__weLayerList.length;
     },
     getLayerIndex(name) {
         for (let i = 0; i < globalThis.__weLayerList.length; i++) {
@@ -301,6 +337,16 @@ globalThis.__weScene = {
     },
     enumerateLayers() {
         return globalThis.__weLayerList.slice();
+    },
+    getCameraTransforms() {
+        return {
+            eye: new Vec3(0, 0, 1),
+            center: new Vec3(0, 0, 0),
+            up: new Vec3(0, 1, 0),
+        };
+    },
+    getInitialCameraTransforms() {
+        return this.getCameraTransforms();
     },
     createLayer(asset) {
         const name = '__dyn_' + (globalThis.__weNextDynId++);
@@ -369,6 +415,57 @@ globalThis.__weRegisterLayer = function(d) {
         pause() {},
         isPlaying() { return false; },
         getMaterial() { return {}; },
+        getEffect(nameOrIdx) {
+            return {
+                name: String(nameOrIdx == null ? '' : nameOrIdx),
+                visible: true,
+                getMaterial() { return {}; },
+            };
+        },
+        getEffectCount() { return 0; },
+        getAnimation(animName) {
+            return {
+                name: String(animName == null ? '' : animName),
+                rate: 1.0,
+                blend: 1.0,
+                play() {},
+                pause() {},
+                stop() {},
+                isPlaying() { return true; },
+                getFrame() { return 0; },
+                setFrame() {},
+            };
+        },
+        getAnimationLayer(nameOrIdx) { return this.getAnimation(nameOrIdx); },
+        getAnimationLayerCount() { return 0; },
+        getParticle(pName) {
+            return {
+                name: String(pName == null ? '' : pName),
+                start() {},
+                stop() {},
+                pause() {},
+                isPlaying() { return true; },
+                getControlPoint() { return { offset: new Vec3(0, 0, 0) }; },
+            };
+        },
+        getVideoTexture() {
+            return {
+                play() {},
+                pause() {},
+                stop() {},
+                isPlaying() { return true; },
+                getCurrentTime() { return 0; },
+                setCurrentTime() {},
+                getDuration() { return 0; },
+            };
+        },
+        getParent() { return null; },
+        getChildren() { return []; },
+        size: new Vec2(100, 100),
+        parallaxDepth: new Vec2(0, 0),
+        solid: false,
+        id: 0,
+        volume: 1.0,
         getTextureAnimation() {
             const self = this;
             return {
@@ -441,8 +538,19 @@ globalThis.engine = {
     AUDIO_RESOLUTION_32: 32,
     AUDIO_RESOLUTION_64: 64,
     isDesktop() { return true; },
+    isDesktopDevice() { return true; },
+    isMobileDevice() { return false; },
     isWallpaper() { return true; },
     isScreensaver() { return false; },
+    isRunningInEditor() { return false; },
+    isLandscape() { return this.canvasSize.x >= this.canvasSize.y; },
+    isPortrait() { return this.canvasSize.y > this.canvasSize.x; },
+    openUserShortcut() {},
+    vram: 4096,
+    get timeOfDay() {
+        const d = new Date();
+        return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds() + d.getMilliseconds() * 0.001) / 86400.0;
+    },
     registerAsset(path) { return String(path || ''); },
     registerAudioBuffers(resolution) {
         const n = resolution === 64 ? 64 : (resolution === 32 ? 32 : 16);
@@ -501,6 +609,10 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
     globalThis.input.cursorWorldPosition.x = cx;
     globalThis.input.cursorWorldPosition.y = cy;
     globalThis.input.cursorWorldPosition.z = cz;
+    const cw = Math.max(globalThis.engine.canvasSize.x || 1, 1);
+    const ch = Math.max(globalThis.engine.canvasSize.y || 1, 1);
+    globalThis.input.cursorScreenPosition.x = cx / cw;
+    globalThis.input.cursorScreenPosition.y = cy / ch;
 
     const timers = globalThis.__weTimers;
     if (timers.length > 0) {

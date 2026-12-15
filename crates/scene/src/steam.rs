@@ -92,26 +92,140 @@ fn extract_quoted_tokens(line: &str) -> Vec<String> {
     tokens
 }
 
-/// Auto-detects the user's local Steam Wallpaper Engine installation by checking common
-/// Steam roots (and the optional `STEAM_PATH` environment variable) and parsing
-/// `steamapps/libraryfolders.vdf` to locate `<library>/steamapps/common/wallpaper_engine/assets`.
+/// Reads a `REG_SZ` string value from the Windows Registry via `RegGetValueW` (read-only,
+/// no open handle to leak).
+#[cfg(windows)]
+fn read_registry_sz(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::PCWSTR;
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut byte_len: u32 = 0;
+
+    // SAFETY: `subkey_w` and `value_w` are NUL-terminated UTF-16 buffers; `pvdata` is `None`
+    // so `RegGetValueW` only queries the required byte length into `byte_len`.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status != ERROR_SUCCESS || byte_len < 2 {
+        return None;
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut buf: Vec<u16> = vec![0u16; word_len];
+    let mut actual_bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` has capacity `actual_bytes` bytes and is valid for writes by `RegGetValueW`.
+    let status2 = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut actual_bytes),
+        )
+    };
+    if status2 != ERROR_SUCCESS {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Discovers Steam installation directories from Windows Registry (`HKCU` and `HKLM`).
+#[cfg(windows)]
+fn discover_registry_steam_roots() -> Vec<PathBuf> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let queries = [
+        (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Valve\Steam",
+            "InstallPath",
+        ),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+    ];
+    let mut roots = Vec::new();
+    for (root, subkey, val) in queries {
+        if let Some(raw) = read_registry_sz(root, subkey, val) {
+            // Valve's HKCU `SteamPath` often uses forward slashes (`c:/program files (x86)/steam`).
+            let normalized = PathBuf::from(raw.replace('/', "\\"));
+            if !roots.contains(&normalized) {
+                roots.push(normalized);
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+fn discover_registry_steam_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Auto-detects the user's local Steam Wallpaper Engine installation by checking:
+///
+/// 1. Optional `STEAM_PATH` environment variable,
+/// 2. Windows Registry (`HKCU\Software\Valve\Steam\SteamPath`, `HKLM\...\Valve\Steam\InstallPath`),
+/// 3. Common default Steam roots across drives `C:`..`G:`.
+///
+/// Parses `steamapps/libraryfolders.vdf` (and `config/libraryfolders.vdf`) to locate
+/// `<library>/steamapps/common/wallpaper_engine/assets` and `workshop/content/431960`.
 ///
 /// Never bundles or redistributes WE assets; reads strictly from the user's own installation.
 #[must_use]
 pub fn auto_detect_wallpaper_engine_paths() -> Option<WallpaperEnginePaths> {
     let mut candidate_steam_roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidate_steam_roots
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&p))
+        {
+            candidate_steam_roots.push(p);
+        }
+    };
+
     if let Ok(env_root) = std::env::var("STEAM_PATH")
         && !env_root.trim().is_empty()
     {
-        candidate_steam_roots.push(PathBuf::from(env_root));
+        push_unique(PathBuf::from(env_root.trim().replace('/', "\\")));
+    }
+    for reg_root in discover_registry_steam_roots() {
+        push_unique(reg_root);
     }
     for default_root in [
         r"C:\Program Files (x86)\Steam",
         r"C:\Program Files\Steam",
         r"D:\Steam",
+        r"D:\SteamLibrary",
         r"E:\Steam",
+        r"E:\SteamLibrary",
+        r"F:\Steam",
+        r"F:\SteamLibrary",
+        r"G:\Steam",
+        r"G:\SteamLibrary",
     ] {
-        candidate_steam_roots.push(PathBuf::from(default_root));
+        push_unique(PathBuf::from(default_root));
     }
 
     let mut library_roots: Vec<PathBuf> = Vec::new();
@@ -119,26 +233,56 @@ pub fn auto_detect_wallpaper_engine_paths() -> Option<WallpaperEnginePaths> {
         if !steam_root.is_dir() {
             continue;
         }
-        let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
-        if let Ok(vdf) = std::fs::read_to_string(&vdf_path) {
-            for lib in parse_steam_library_paths(&vdf) {
-                if !library_roots.contains(&lib) {
-                    library_roots.push(lib);
+        for vdf_rel in [
+            Path::new("steamapps").join("libraryfolders.vdf"),
+            Path::new("config").join("libraryfolders.vdf"),
+        ] {
+            let vdf_path = steam_root.join(vdf_rel);
+            if let Ok(vdf) = std::fs::read_to_string(&vdf_path) {
+                for lib in parse_steam_library_paths(&vdf) {
+                    if !library_roots.iter().any(|e| e.eq_ignore_ascii_case(&lib)) {
+                        library_roots.push(lib);
+                    }
                 }
             }
         }
-        if !library_roots.contains(&steam_root) {
+        if !library_roots
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&steam_root))
+        {
             library_roots.push(steam_root);
         }
     }
 
-    for lib in library_roots {
-        let paths = WallpaperEnginePaths::from_library_root(&lib);
+    for lib in &library_roots {
+        let mut paths = WallpaperEnginePaths::from_library_root(lib);
         if paths.assets_dir.is_dir() {
+            // If Workshop items live in a different Steam library than the WE binary itself,
+            // locate the library that actually holds `steamapps/workshop/content/431960`.
+            if !paths.workshop_dir.is_dir() {
+                for other_lib in &library_roots {
+                    let alt = WallpaperEnginePaths::from_library_root(other_lib);
+                    if alt.workshop_dir.is_dir() {
+                        paths.workshop_dir = alt.workshop_dir;
+                        break;
+                    }
+                }
+            }
             return Some(paths);
         }
     }
     None
+}
+
+trait PathEqIgnoreAsciiCase {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+
+impl PathEqIgnoreAsciiCase for PathBuf {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        self.to_string_lossy()
+            .eq_ignore_ascii_case(&other.to_string_lossy())
+    }
 }
 
 /// Resolves the Wallpaper Engine `assets/` directory using:

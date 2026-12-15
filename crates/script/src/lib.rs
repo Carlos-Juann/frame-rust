@@ -1374,4 +1374,51 @@ export function update(value) {
         let muts = engine.take_layer_mutations();
         assert_eq!(muts["number.am.pm"].tex_frame, Some(1));
     }
+
+    #[test]
+    fn extended_we_scenescript_apis_work_without_throwing() {
+        let script = r#"
+'use strict';
+import * as WEMath from 'WEMath';
+import * as WEVector from 'WEVector';
+export function init(value) {
+    shared.greeting = 'ok';
+    const tod = engine.timeOfDay;
+    const fx = thisLayer.getEffect('blur');
+    const anim = thisLayer.getAnimationLayer(0);
+    const initLayer = thisScene.getInitialLayer('BG');
+    const angle = WEVector.angleVector3(new Vec3(0, 90, 0));
+    if (shared.greeting === 'ok'
+        && tod >= 0.0 && tod < 1.0
+        && fx && fx.visible === true
+        && anim && anim.isPlaying()
+        && initLayer && initLayer.name === 'BG'
+        && engine.isDesktopDevice()
+        && engine.isLandscape()
+        && WEMath.fract(1.75) > 0.7
+        && angle.z > 0.9) {
+        return 42.0;
+    }
+    return -1.0;
+}
+"#;
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("engine init");
+        let bg = ScriptLayerInfo {
+            name: "BG".into(),
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&bg);
+        let (_h, init_val) = engine
+            .compile_property(
+                "BG.alpha",
+                script,
+                None,
+                &props,
+                &ScriptValue::Float(1.0),
+                &bg,
+            )
+            .expect("compile extended API script");
+        assert_eq!(init_val, ScriptValue::Float(42.0));
+    }
 }

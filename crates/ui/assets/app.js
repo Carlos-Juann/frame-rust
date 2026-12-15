@@ -1849,6 +1849,10 @@
     document.getElementById("insp-type").textContent = wp.wallpaperType;
     document.getElementById("insp-source").textContent = wp.source;
     document.getElementById("insp-id").textContent = wp.id;
+    const weWarn = document.getElementById("wp-we-assets-warn");
+    if (weWarn) {
+      weWarn.hidden = !(wp.wallpaperType === "Scene" && !state.weInstalled);
+    }
     document.getElementById("insp-audio-badge").hidden = !wp.audioReactive;
     document.getElementById("insp-media-badge").hidden = !wp.mediaIntegration;
 
@@ -3245,6 +3249,13 @@
     document.getElementById("ob-btn-skip").addEventListener("click", () => finishOnboarding(false));
 
     document.getElementById("btn-browse-assets").addEventListener("click", () => post({ cmd: "browseFolder", target: "weAssets" }));
+    const locateAssetsBtn = document.getElementById("btn-locate-we-assets");
+    if (locateAssetsBtn) {
+      locateAssetsBtn.addEventListener("click", () => {
+        switchView("settings");
+        switchSettingsTab("general");
+      });
+    }
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
     document.getElementById("btn-open-config-dir").addEventListener("click", () => {
       if (state.configPath) post({ cmd: "openFolder", path: state.configPath });

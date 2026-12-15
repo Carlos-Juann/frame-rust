@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use frame_pkg::{TexFile, TexSpriteFrame};
 use frame_scene::{
-    MaterialDefinition, ParticleDefinition, ParticleEntry, ParticleInstanceOverride,
+    MaterialDefinition, ParticleControlPoint, ParticleDefinition, ParticleEntry,
+    ParticleInstanceOverride, parse_vec3_str,
 };
 use serde_json::Value;
 
@@ -298,6 +299,8 @@ pub struct ParticleFrameContext {
     pub view_up: [f32; 3],
     /// Camera forward axis in world space.
     pub view_forward: [f32; 3],
+    /// Cursor position in scene world space (for cursor-locked particle control points).
+    pub cursor_world: [f32; 3],
 }
 
 /// Per-corner vertex for custom translated WE particle shaders (`shaders/particle.{vert,frag}` etc.).
@@ -941,6 +944,7 @@ pub struct ParticleLayer {
     emitters: Vec<EmitterKind>,
     initializers: Vec<ParticleEntry>,
     operators: Vec<ParticleEntry>,
+    control_points: Vec<ParticleControlPoint>,
     renderer_kind: RendererKind,
     sprite_uv_frames: Vec<[f32; 4]>,
     default_uv_rect: [f32; 4],
@@ -985,6 +989,7 @@ impl ParticleLayer {
         target_format: wgpu::TextureFormat,
         depth_stencil: Option<wgpu::DepthStencilState>,
         fallback_white: &Arc<GpuTexture>,
+        fallback_particle: &Arc<GpuTexture>,
         refract_bg_rt: Option<&Arc<GpuTexture>>,
         density_scale: f32,
         seed: u64,
@@ -1066,7 +1071,7 @@ impl ParticleLayer {
                 uploaded_bc = gpu_tex.is_bc_compressed;
                 Some(Arc::new(gpu_tex))
             })
-            .unwrap_or_else(|| Arc::clone(fallback_white));
+            .unwrap_or_else(|| Arc::clone(fallback_particle));
 
         let tex_aspect = first_frame_aspect.unwrap_or_else(|| {
             (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
@@ -1375,6 +1380,7 @@ impl ParticleLayer {
             emitters,
             initializers: def.initializer,
             operators: def.operator,
+            control_points: def.controlpoint,
             renderer_kind,
             sprite_uv_frames,
             default_uv_rect,
@@ -1430,10 +1436,10 @@ impl ParticleLayer {
             def.starttime.unwrap_or(0.0).clamp(0.0, 60.0)
         };
         if prewarm > 0.0 {
-            layer.advance_by(prewarm);
+            layer.advance_by(prewarm, [0.0; 3]);
         } else {
             // Trigger instantaneous bursts at t=0 without advancing positions.
-            layer.step_once(0.0);
+            layer.step_once(0.0, [0.0; 3]);
         }
 
         Some((layer, uploaded_bc))
@@ -1538,6 +1544,7 @@ impl ParticleLayer {
             emitters: self.emitters.clone(),
             initializers: self.initializers.clone(),
             operators: self.operators.clone(),
+            control_points: self.control_points.clone(),
             renderer_kind: self.renderer_kind,
             sprite_uv_frames: self.sprite_uv_frames.clone(),
             default_uv_rect: self.default_uv_rect,
@@ -1570,7 +1577,7 @@ impl ParticleLayer {
                 .as_ref()
                 .map(|cs| cs.clone_for_spawn(gpu, &inst_name, self.max_count)),
         };
-        inst.step_once(0.0);
+        inst.step_once(0.0, [0.0; 3]);
         inst
     }
 
@@ -1599,7 +1606,12 @@ impl ParticleLayer {
         };
 
         if dt_total > 0.0 {
-            self.advance_by(dt_total);
+            let cursor_local = [
+                (frame.cursor_world[0] - self.origin[0]) / self.scale[0].abs().max(1e-3),
+                (frame.cursor_world[1] - self.origin[1]) / self.scale[1].abs().max(1e-3),
+                (frame.cursor_world[2] - self.origin[2]) / self.scale[2].abs().max(1e-3),
+            ];
+            self.advance_by(dt_total, cursor_local);
         }
 
         if let Some(ref custom) = self.custom_shader {
@@ -1825,7 +1837,7 @@ impl ParticleLayer {
         rpass.draw(0..6, 0..instance_count);
     }
 
-    fn advance_by(&self, mut total_dt: f32) {
+    fn advance_by(&self, mut total_dt: f32, cursor_local: [f32; 3]) {
         let max_step = if total_dt > 10.0 {
             1.0 / 15.0
         } else {
@@ -1834,11 +1846,31 @@ impl ParticleLayer {
         while total_dt > 1e-5 {
             let step = total_dt.min(max_step);
             total_dt -= step;
-            self.step_once(step * self.speed_mult.max(0.01));
+            self.step_once(step * self.speed_mult.max(0.01), cursor_local);
         }
     }
 
-    fn step_once(&self, dt: f32) {
+    fn resolve_control_point(&self, cp_id: u32, cursor_local: [f32; 3]) -> [f32; 3] {
+        if let Some(cp) = self.control_points.iter().find(|c| c.id == cp_id) {
+            let off = cp
+                .offset
+                .as_deref()
+                .and_then(parse_vec3_str)
+                .unwrap_or([0.0; 3]);
+            // WE control point flag bit 0 (`flags & 1`) locks the control point to the mouse cursor.
+            if (cp.flags & 1) != 0 {
+                return [
+                    cursor_local[0] + off[0],
+                    cursor_local[1] + off[1],
+                    cursor_local[2] + off[2],
+                ];
+            }
+            return off;
+        }
+        [0.0; 3]
+    }
+
+    fn step_once(&self, dt: f32, cursor_local: [f32; 3]) {
         let mut st = self.state.borrow_mut();
         st.sim_time += dt;
         let sim_time = st.sim_time;
@@ -1974,6 +2006,95 @@ impl ParticleLayer {
                         let dist = (dx * dx + dy * dy).sqrt().max(1.0);
                         p.vel[0] += (-dy / dist) * speed * dt;
                         p.vel[1] += (dx / dist) * speed * dt;
+                    }
+                    "controlpointattract" => {
+                        let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
+                        let cp_pos = self.resolve_control_point(cp_id, cursor_local);
+                        let extra_orig = op.get_vec3("origin").unwrap_or([0.0; 3]);
+                        let target = [
+                            cp_pos[0] + extra_orig[0],
+                            cp_pos[1] + extra_orig[1],
+                            cp_pos[2] + extra_orig[2],
+                        ];
+                        let scale = op.get_f32("scale").unwrap_or(100.0);
+                        let threshold = op.get_f32("threshold").unwrap_or(512.0).max(1.0);
+                        let dx = target[0] - p.pos[0];
+                        let dy = target[1] - p.pos[1];
+                        let dz = target[2] - p.pos[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist > 1e-3 && dist < threshold {
+                            let inv_d = 1.0 / dist;
+                            let falloff = 1.0 - (dist / threshold);
+                            let accel = scale * falloff * dt;
+                            p.vel[0] += dx * inv_d * accel;
+                            p.vel[1] += dy * inv_d * accel;
+                            p.vel[2] += dz * inv_d * accel;
+                        }
+                    }
+                    "capvelocity" => {
+                        let max_spd = op.get_f32("maxspeed").unwrap_or(500.0).max(0.0);
+                        let spd_sq =
+                            p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
+                        if spd_sq > max_spd * max_spd && spd_sq > 1e-6 {
+                            let factor = max_spd / spd_sq.sqrt();
+                            p.vel[0] *= factor;
+                            p.vel[1] *= factor;
+                            p.vel[2] *= factor;
+                        }
+                    }
+                    "collisionplane" => {
+                        let plane_y = op.get_vec3("origin").map_or(0.0, |v| v[1]);
+                        let bounce = op.get_f32("bouncefactor").unwrap_or(0.5).clamp(0.0, 2.0);
+                        let behavior = op
+                            .params
+                            .get("behavior")
+                            .and_then(Value::as_str)
+                            .unwrap_or("bounce");
+                        if p.pos[1] < plane_y {
+                            if behavior.eq_ignore_ascii_case("delete") {
+                                p.age = p.lifetime;
+                            } else {
+                                p.pos[1] = plane_y;
+                                if p.vel[1] < 0.0 {
+                                    p.vel[1] = -p.vel[1] * bounce;
+                                }
+                            }
+                        }
+                    }
+                    "collisionbounds" => {
+                        let bmin = op.get_vec3("min").unwrap_or([-1000.0, -1000.0, -1000.0]);
+                        let bmax = op.get_vec3("max").unwrap_or([1000.0, 1000.0, 1000.0]);
+                        let bounce = op.get_f32("bouncefactor").unwrap_or(0.8).clamp(0.0, 2.0);
+                        for i in 0..3 {
+                            if p.pos[i] < bmin[i] {
+                                p.pos[i] = bmin[i];
+                                if p.vel[i] < 0.0 {
+                                    p.vel[i] = -p.vel[i] * bounce;
+                                }
+                            } else if p.pos[i] > bmax[i] {
+                                p.pos[i] = bmax[i];
+                                if p.vel[i] > 0.0 {
+                                    p.vel[i] = -p.vel[i] * bounce;
+                                }
+                            }
+                        }
+                    }
+                    "maintaindistance" => {
+                        let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
+                        let target = self.resolve_control_point(cp_id, cursor_local);
+                        let min_d = op.get_f32("distancemin").unwrap_or(0.0).max(0.0);
+                        let max_d = op.get_f32("distancemax").unwrap_or(512.0).max(min_d);
+                        let dx = p.pos[0] - target[0];
+                        let dy = p.pos[1] - target[1];
+                        let dz = p.pos[2] - target[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist > 1e-3 && (dist < min_d || dist > max_d) {
+                            let clamped = dist.clamp(min_d, max_d);
+                            let ratio = clamped / dist;
+                            p.pos[0] = target[0] + dx * ratio;
+                            p.pos[1] = target[1] + dy * ratio;
+                            p.pos[2] = target[2] + dz * ratio;
+                        }
                     }
                     _ => {}
                 }
@@ -2157,7 +2278,10 @@ fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
 
 fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
     for r in entries {
-        if r.name.eq_ignore_ascii_case("spritetrail") {
+        if r.name.eq_ignore_ascii_case("spritetrail")
+            || r.name.eq_ignore_ascii_case("rope")
+            || r.name.eq_ignore_ascii_case("ropetrail")
+        {
             let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
             let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
             let max_length = r.get_f32("maxlength").unwrap_or(100.0).max(1.0);

@@ -1817,6 +1817,22 @@ html, body {
   color: var(--text-secondary);
 }
 
+.we-assets-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(255, 196, 68, 0.08);
+  border: 1px solid rgba(255, 196, 68, 0.28);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.we-assets-warn[hidden] { display: none; }
+.we-assets-warn strong { color: #ffd67a; font-weight: 600; }
+.we-assets-warn .win-btn { align-self: flex-start; }
+
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }

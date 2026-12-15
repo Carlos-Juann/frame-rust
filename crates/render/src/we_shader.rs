@@ -15,7 +15,7 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever `we_shader.rs` translation/reflection semantics change so stale disk entries invalidate.
-const SHADER_CACHE_VERSION: &str = "v1";
+const SHADER_CACHE_VERSION: &str = "v2";
 
 /// Shader pipeline stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -992,6 +992,9 @@ const WE_GLSL_450_PRELUDE: &str = r#"#version 450
 #define CAST3(x) vec3(x)
 #define CAST4(x) vec4(x)
 #define CAST3X3(x) mat3(x)
+#define CASTF(x) float(x)
+#define CASTI(x) int(x)
+#define CASTU(x) uint(x)
 #define float2 vec2
 #define float3 vec3
 #define float4 vec4
@@ -1281,9 +1284,39 @@ fn rewrite_to_glsl_450(
     for (k, v) in &final_combos {
         glsl.push_str(&format!("#define {k} {v}\n"));
     }
+    // Emit safe WE engine-injected defaults when standalone shaders reference engine-provided
+    // macros (`TEX<N>FORMAT`, `INSTANCECOUNT`, `BLENDROWCOUNT`) without declaring them locally.
+    for slot in 0..=15u8 {
+        let key = format!("TEX{slot}FORMAT");
+        if !final_combos.contains_key(&key)
+            && src.contains(&key)
+            && !src.contains(&format!("#define {key}"))
+        {
+            glsl.push_str(&format!("#define {key} 0\n"));
+        }
+    }
+    for (key, default_val) in [("INSTANCECOUNT", 13i64), ("BLENDROWCOUNT", 1i64)] {
+        if !final_combos.contains_key(key)
+            && src.contains(key)
+            && !src.contains(&format!("#define {key}"))
+        {
+            glsl.push_str(&format!("#define {key} {default_val}\n"));
+        }
+    }
+    // Provide WE's `rotateVec2(vec2, float)` helper when a shader calls it without `#include "common.h"`.
+    if src.contains("rotateVec2(") && !src.contains("vec2 rotateVec2(") {
+        glsl.push_str(
+            "vec2 rotateVec2(vec2 v, float r) { float s = sin(r); float c = cos(r); return vec2(v.x * c - v.y * s, v.x * s + v.y * c); }\n",
+        );
+    }
     if stage == WeShaderStage::Fragment {
         glsl.push_str(
-            "layout(location = 0) out vec4 _we_FragColor;\n#define gl_FragColor _we_FragColor\n",
+            "layout(location = 0) out vec4 _we_FragColor;\n\
+             #define gl_FragColor _we_FragColor\n\
+             void clip(float x) { if (x < 0.0) discard; }\n\
+             void clip(vec2 x) { if (any(lessThan(x, vec2(0.0)))) discard; }\n\
+             void clip(vec3 x) { if (any(lessThan(x, vec3(0.0)))) discard; }\n\
+             void clip(vec4 x) { if (any(lessThan(x, vec4(0.0)))) discard; }\n",
         );
     }
     let mut body = String::with_capacity(src.len());
@@ -1359,6 +1392,12 @@ fn rewrite_to_glsl_450(
         }
     }
 
+    let mut known_vec4_types = local_varying_types.clone();
+    for u in &uniforms {
+        known_vec4_types
+            .entry(u.name.clone())
+            .or_insert_with(|| u.glsl_type.clone());
+    }
     let mut rewritten_body = rewrite_hlsl_compat(
         &rewrite_reserved_identifiers(&rewrite_tex_sample_calls(
             &body,
@@ -1367,7 +1406,7 @@ fn rewrite_to_glsl_450(
         )),
         &final_combos,
     );
-    rewritten_body = rewrite_narrowing_varying_assignments(&rewritten_body, &local_varying_types);
+    rewritten_body = rewrite_narrowing_varying_assignments(&rewritten_body, &known_vec4_types);
     rewritten_body = rewrite_float_array_subscripts(&rewritten_body);
     if !unpacked_scalar_arrays.is_empty() {
         rewritten_body =
@@ -1444,15 +1483,15 @@ fn rewrite_float_array_subscripts(src: &str) -> String {
     out
 }
 
-/// Rewrites HLSL implicit narrowing assignments between declared varyings (e.g. `v_NoiseCoord = v_TexCoord;`
-/// where `v_NoiseCoord` is `vec2` and `v_TexCoord` is `vec4` in older Workshop `cloudmotion.vert`).
+/// Rewrites HLSL implicit narrowing assignments & vector scalar splats:
+/// - `v_NoiseCoord = v_TexCoord;` (`vec2` = `vec4` varying) -> `v_NoiseCoord = v_TexCoord.xy;`
+/// - `vec2 coords = v_TexCoord;` (`vec2` init from `vec4` varying/uniform) -> `vec2 coords = v_TexCoord.xy;`
+/// - `albedo.rgb = g_BrushColor;` (`.rgb`/`.xyz` = `vec4` uniform/varying) -> `albedo.rgb = g_BrushColor.rgb;`
+/// - `vec2 texelSize = 1;` (`vecN` init from bare numeric literal) -> `vec2 texelSize = vec2(1);`
 fn rewrite_narrowing_varying_assignments(
     src: &str,
-    varying_types: &BTreeMap<String, String>,
+    known_types: &BTreeMap<String, String>,
 ) -> String {
-    if varying_types.len() < 2 {
-        return src.to_string();
-    }
     let mut out = String::with_capacity(src.len() + 64);
     for line in src.lines() {
         let trimmed = line.trim();
@@ -1464,22 +1503,62 @@ fn rewrite_narrowing_varying_assignments(
         {
             let lhs = lhs_raw.trim();
             let rhs = rhs_raw.trim();
-            if let (Some(lhs_ty), Some(rhs_ty)) = (varying_types.get(lhs), varying_types.get(rhs))
-                && let Some(swizzle) = match (lhs_ty.as_str(), rhs_ty.as_str()) {
-                    ("vec2", "vec4" | "vec3") => Some(".xy"),
-                    ("vec3", "vec4") => Some(".xyz"),
-                    ("float", "vec4" | "vec3" | "vec2") => Some(".x"),
-                    _ => None,
-                }
+            let indent = &line[..line.len() - line.trim_start().len()];
+
+            // 1. Typed declaration: `vec2 x = <vec4_ident>;` or `vec2 x = 1;`
+            let mut decl_parts = lhs.split_whitespace();
+            if let (Some(decl_ty), Some(decl_name), None) =
+                (decl_parts.next(), decl_parts.next(), decl_parts.next())
+                && matches!(decl_ty, "vec2" | "vec3" | "vec4" | "float")
+                && decl_name.bytes().all(is_ident_byte)
             {
-                let indent = &line[..line.len() - line.trim_start().len()];
-                out.push_str(indent);
-                out.push_str(lhs);
-                out.push_str(" = ");
-                out.push_str(rhs);
-                out.push_str(swizzle);
-                out.push_str(";\n");
-                replaced = true;
+                if let Some(rhs_ty) = known_types.get(rhs)
+                    && let Some(swizzle) = match (decl_ty, rhs_ty.as_str()) {
+                        ("vec2", "vec4" | "vec3") => Some(".xy"),
+                        ("vec3", "vec4") => Some(".xyz"),
+                        ("float", "vec4" | "vec3" | "vec2") => Some(".x"),
+                        _ => None,
+                    }
+                {
+                    out.push_str(&format!(
+                        "{indent}{decl_ty} {decl_name} = {rhs}{swizzle};\n"
+                    ));
+                    replaced = true;
+                } else if matches!(decl_ty, "vec2" | "vec3" | "vec4")
+                    && !rhs.is_empty()
+                    && rhs
+                        .trim_start_matches(['+', '-'])
+                        .trim_end_matches(['f', 'F'])
+                        .parse::<f64>()
+                        .is_ok()
+                {
+                    out.push_str(&format!(
+                        "{indent}{decl_ty} {decl_name} = {decl_ty}({rhs});\n"
+                    ));
+                    replaced = true;
+                }
+            }
+
+            // 2. Swizzled assignment from wider known symbol: `albedo.rgb = g_BrushColor;`
+            if !replaced && let Some(rhs_ty) = known_types.get(rhs) {
+                let lhs_swizzle_ty = if lhs.ends_with(".rgb") || lhs.ends_with(".xyz") {
+                    Some("vec3")
+                } else if lhs.ends_with(".rg") || lhs.ends_with(".xy") || lhs.ends_with(".zw") {
+                    Some("vec2")
+                } else {
+                    known_types.get(lhs).map(String::as_str)
+                };
+                if let Some(lhs_ty) = lhs_swizzle_ty
+                    && let Some(swizzle) = match (lhs_ty, rhs_ty.as_str()) {
+                        ("vec2", "vec4" | "vec3") => Some(".xy"),
+                        ("vec3", "vec4") => Some(".xyz"),
+                        ("float", "vec4" | "vec3" | "vec2") => Some(".x"),
+                        _ => None,
+                    }
+                {
+                    out.push_str(&format!("{indent}{lhs} = {rhs}{swizzle};\n"));
+                    replaced = true;
+                }
             }
         }
         if !replaced {
@@ -1533,16 +1612,17 @@ fn rewrite_tex_sample_calls(
     sampler_kinds: &HashMap<String, (String, bool)>,
     varying_types: &BTreeMap<String, String>,
 ) -> String {
-    const CALLS: &[(&str, &str)] = &[
-        ("texSample2DBackBuffer", "texture"),
-        ("texSample2DGrad", "textureGrad"),
-        ("texSample2DLod", "textureLod"),
-        ("texSample2DBias", "texture"),
-        ("texSample2DCompare", "texture"),
-        ("texSample2D", "texture"),
-        ("texSampleCube", "texture"),
-        ("texture2D", "texture"),
-        ("texture", "texture"),
+    const CALLS: &[(&str, &str, bool)] = &[
+        ("texSample2DBackBuffer", "texture", true),
+        ("texLoad2D", "texture", true),
+        ("texSample2DGrad", "textureGrad", false),
+        ("texSample2DLod", "textureLod", false),
+        ("texSample2DBias", "texture", false),
+        ("texSample2DCompare", "texture", false),
+        ("texSample2D", "texture", false),
+        ("texSampleCube", "texture", false),
+        ("texture2D", "texture", false),
+        ("texture", "texture", false),
     ];
     let vec4_varyings: HashSet<&str> = varying_types
         .iter()
@@ -1557,7 +1637,7 @@ fn rewrite_tex_sample_calls(
         // Ensure we are on an identifier boundary.
         let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
         if !prev_is_ident {
-            for &(we_name, glsl_fn) in CALLS {
+            for &(we_name, glsl_fn, drop_third_arg) in CALLS {
                 if src[i..].starts_with(we_name) {
                     let after = i + we_name.len();
                     let next_is_ident = after < bytes.len() && is_ident_byte(bytes[after]);
@@ -1568,7 +1648,7 @@ fn rewrite_tex_sample_calls(
                             k += 1;
                         }
                         if k < bytes.len() && bytes[k] == b'(' {
-                            matched = Some((glsl_fn, k));
+                            matched = Some((glsl_fn, k, drop_third_arg));
                             break;
                         }
                     }
@@ -1576,7 +1656,7 @@ fn rewrite_tex_sample_calls(
             }
         }
 
-        if let Some((glsl_fn, lparen)) = matched {
+        if let Some((glsl_fn, lparen, drop_third_arg)) = matched {
             // Find the first comma at parenthesis depth 0 inside `(...)`.
             let arg_start = lparen + 1;
             let mut k = arg_start;
@@ -1620,10 +1700,10 @@ fn rewrite_tex_sample_calls(
                         out.push_str(first_arg);
                         false
                     };
-                    if is_2d_sampler && !vec4_varyings.is_empty() {
-                        // Find end of the 2nd (UV) argument so bare `vec4` varyings (like
-                        // `texSample2D(g_Texture0, v_TexCoord - vec2(...))` in HLSL FXAA) narrow
-                        // to `.xy` cleanly without touching `.z`/`.w`/`.xy` swizzles.
+                    if drop_third_arg || (is_2d_sampler && !vec4_varyings.is_empty()) {
+                        // Find end of the 2nd (UV) argument so bare `vec4` varyings narrow cleanly
+                        // and 3-arg `texSample2DBackBuffer(s, uv, res)` / `texLoad2D(s, uv, res)`
+                        // drop the trailing resolution parameter for GLSL 450 `texture()`.
                         let mut end_k = comma + 1;
                         let mut d = 0usize;
                         while end_k < bytes.len() {
@@ -1641,9 +1721,33 @@ fn rewrite_tex_sample_calls(
                             end_k += 1;
                         }
                         let uv_arg = &src[comma + 1..end_k];
-                        let fixed_uv = narrow_bare_vec4_idents_to_xy(uv_arg, &vec4_varyings);
+                        let fixed_uv = if is_2d_sampler && !vec4_varyings.is_empty() {
+                            narrow_bare_vec4_idents_to_xy(uv_arg, &vec4_varyings)
+                        } else {
+                            uv_arg.to_string()
+                        };
                         out.push(',');
                         out.push_str(&fixed_uv);
+                        if drop_third_arg && end_k < bytes.len() && bytes[end_k] == b',' {
+                            // Skip everything up to the closing `)` of this call.
+                            let mut close_k = end_k + 1;
+                            let mut cd = 0usize;
+                            while close_k < bytes.len() {
+                                match bytes[close_k] {
+                                    b'(' => cd += 1,
+                                    b')' => {
+                                        if cd == 0 {
+                                            break;
+                                        }
+                                        cd -= 1;
+                                    }
+                                    _ => {}
+                                }
+                                close_k += 1;
+                            }
+                            i = close_k;
+                            continue;
+                        }
                         i = end_k;
                         continue;
                     }
@@ -1784,14 +1888,17 @@ fn rewrite_hlsl_compat(src: &str, combos: &BTreeMap<String, i64>) -> String {
             }
         }
 
-        // Before `void main()`, inject `vec3 <fn>(vec4 v) { return <fn>(v.rgb); }` wrappers.
-        if trimmed.starts_with("void main") && !vec3_helpers.is_empty() {
+        // Before `void main()`, inject `vec3 <fn>(vec4 v)` wrappers and HLSL `rotateVec2(vec4, float)` narrowing.
+        if trimmed.starts_with("void main") {
             for fn_name in vec3_helpers.drain(..) {
                 if !existing_vec4_helpers.contains(&fn_name) {
                     out.push_str(&format!(
                         "vec3 {fn_name}(vec4 _we_v4) {{ return {fn_name}(_we_v4.rgb); }}\n"
                     ));
                 }
+            }
+            if src.contains("rotateVec2(") && !src.contains("rotateVec2(vec4") {
+                out.push_str("vec2 rotateVec2(vec4 _we_v4, float _we_r) { return rotateVec2(_we_v4.xy, _we_r); }\n");
             }
         }
 
@@ -2076,13 +2183,22 @@ fn rewrite_int_float_builtin_init(code: &str) -> String {
     )
 }
 
-/// Rewrites `float <ident> = <vec-producing call>(...);` (with no swizzle) -> `... .r;` / `.x;`,
-/// covering HLSL implicit narrowing on `texture(...)`, `CAST2/3/4(...)`, and `vec2/3/4(...)`.
+/// Rewrites `float|vec2|vec3 <ident> = <vec-producing call>(...);` (with no swizzle) ->
+/// `.r` / `.rg` / `.rgb` / `.x`, covering HLSL implicit narrowing on `texture(...)`, `CAST*`, `vec*`.
 fn rewrite_float_texture_init(code: &str) -> String {
     let trimmed = code.trim();
-    if !trimmed.starts_with("float ") || !trimmed.ends_with(");") {
+    if !trimmed.ends_with(");") {
         return code.to_string();
     }
+    let tex_suffix = if trimmed.starts_with("float ") {
+        ".r"
+    } else if trimmed.starts_with("vec2 ") {
+        ".rg"
+    } else if trimmed.starts_with("vec3 ") {
+        ".rgb"
+    } else {
+        return code.to_string();
+    };
     let Some(eq_idx) = code.find('=') else {
         return code.to_string();
     };
@@ -2091,13 +2207,14 @@ fn rewrite_float_texture_init(code: &str) -> String {
         || rhs.starts_with("textureLod(")
         || rhs.starts_with("textureGrad(")
     {
-        ".r"
-    } else if rhs.starts_with("CAST2(")
-        || rhs.starts_with("CAST3(")
-        || rhs.starts_with("CAST4(")
-        || rhs.starts_with("vec2(")
-        || rhs.starts_with("vec3(")
-        || rhs.starts_with("vec4(")
+        tex_suffix
+    } else if trimmed.starts_with("float ")
+        && (rhs.starts_with("CAST2(")
+            || rhs.starts_with("CAST3(")
+            || rhs.starts_with("CAST4(")
+            || rhs.starts_with("vec2(")
+            || rhs.starts_with("vec3(")
+            || rhs.starts_with("vec4("))
     {
         ".x"
     } else {
