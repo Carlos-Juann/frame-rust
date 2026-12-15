@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.0.2` Released** — Zero-flash Web/Media pause (freezes `rAF` + `<video>` + CSS animations while keeping last frame visible on maximize/minimize), seamless self-updating with WiX `CloseApplication`, and Web wallpaper `{ value: "" }` parity (`884307090`).
+- **`v2.0.3` Released** — Scene timeline keyframe animations (`c0..c3` cubic Bezier), hidden (`visible: false`) SceneScript controller support, and Steam Workshop Preset (`dependency` + `preset`) support.
 
 ## Completed
   - **Scene Timeline Keyframes, Hidden Script Controllers & Workshop Presets (`crates/render/src/{timeline,scene_renderer}.rs`, `crates/scene/src/{project,library,scene}.rs`, `crates/tools/src/{phase3,phase4b,phase5}.rs`)**:
