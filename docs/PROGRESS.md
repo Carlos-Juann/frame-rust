@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.0.0` Released** — Zero-flash hotswap, full WE parity (app rules, other-app audio mute, laptop battery pause, alignment & speed, multi-monitor Clone/Span, custom playlists, global hotkeys, drag-and-drop import), `488/488` (100%) stock WE GLSL coverage, Windows Registry Steam detection, soft particle fallback, `"shape": "quad"` support, and timer-paced WebView2 `rAF` throttling (`-76.8%` DWM GPU, `-70.1%` WebView2 GPU).
+- **`v2.0.1` Hotfix Release** — Seamless self-updating (clean shutdown + detached passive MSI upgrade + auto-relaunch + WiX `CloseApplication`) and Web wallpaper unset `file`/`directory` `{ value: "" }` parity (fixing black background on `884307090`).
 
 ## Completed
 - **Clean Self-Updating & WiX `CloseApplication` Fix (`crates/ui/src/{updater,app}.rs`, `installer/frame-rust.wxs`)**:

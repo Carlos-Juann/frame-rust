@@ -417,6 +417,7 @@ fn coerce_project_property_value(prop_type: &str, value: &Value) -> Value {
     match prop_type.trim().to_ascii_lowercase().as_str() {
         "bool" => match value {
             Value::Bool(b) => Value::Bool(*b),
+            Value::Null => Value::Bool(false),
             Value::Number(n) => Value::Bool(n.as_f64().is_some_and(|v| v != 0.0)),
             Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" | "on" => Value::Bool(true),
@@ -427,12 +428,17 @@ fn coerce_project_property_value(prop_type: &str, value: &Value) -> Value {
         },
         "slider" => match value {
             Value::Number(_) => value.clone(),
+            Value::Null => Value::from(0),
             Value::String(s) => s
                 .trim()
                 .parse::<f64>()
                 .ok()
                 .and_then(serde_json::Number::from_f64)
                 .map_or_else(|| value.clone(), Value::Number),
+            _ => value.clone(),
+        },
+        "file" | "directory" | "textinput" | "color" | "combo" => match value {
+            Value::Null => Value::String(String::new()),
             _ => value.clone(),
         },
         _ => value.clone(),
@@ -444,9 +450,10 @@ fn coerce_project_property_value(prop_type: &str, value: &Value) -> Value {
 ///
 /// Matches Wallpaper Engine's runtime behavior:
 /// - Omits display-only `"text"` headings/labels.
-/// - Omits `"file"` and `"directory"` properties whose value is unset (`null` / `""`),
-///   so wallpapers checking `if (properties.customdirectory)` or `if (properties.image)`
-///   do not misfire into empty slideshow or `file:///null` paths.
+/// - Delivers unset `"file"` and `"directory"` properties as `{ "value": "" }` (empty string,
+///   never `null` and never omitted) so wallpapers that initialize defaults to truthy placeholders
+///   (e.g. `var custom = {};` in `884307090`) reset cleanly to falsy `""` and fall back to their
+///   built-in default background instead of `file:///[object Object]` or `file:///null`.
 #[must_use]
 pub fn project_properties_to_js_map(project: &WallpaperProject) -> Map<String, Value> {
     let mut map = Map::new();
@@ -456,16 +463,6 @@ pub fn project_properties_to_js_map(project: &WallpaperProject) -> Map<String, V
             continue;
         }
         let coerced = coerce_project_property_value(&prop.property_type, &prop.value);
-        if matches!(ptype.as_str(), "file" | "directory") {
-            let is_unset = match &coerced {
-                Value::Null => true,
-                Value::String(s) => s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null"),
-                _ => false,
-            };
-            if is_unset {
-                continue;
-            }
-        }
         let mut entry = Map::new();
         entry.insert("value".to_string(), coerced);
         if !prop.property_type.is_empty() {
@@ -659,8 +656,11 @@ mod tests {
         assert_eq!(map["showbottom"]["value"].as_f64(), Some(150.0));
         assert_eq!(map["clock_color"]["value"], Value::String("1 0.5 0".into()));
         assert!(!map.contains_key("section_header"));
-        assert!(!map.contains_key("customdirectory"));
-        assert!(!map.contains_key("customimage"));
+        assert_eq!(
+            map["customdirectory"]["value"],
+            Value::String(String::new())
+        );
+        assert_eq!(map["customimage"]["value"], Value::String(String::new()));
         assert_eq!(
             map["set_image"]["value"],
             Value::String(r"C:\bg.png".into())
