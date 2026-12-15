@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,8 +19,8 @@ use frame_scene::{AppSettings, normalize_wallpaper_key, scan_wallpaper_library};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{
-    MemoryUsageLevel, Rect, Theme, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
-    WebViewExtWindows,
+    DragDropEvent, MemoryUsageLevel, Rect, Theme, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
@@ -27,7 +28,7 @@ use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
-    build_monitor_items, resolve_existing_dir,
+    build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
 use crate::protocol::{
     PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
@@ -112,6 +113,8 @@ struct UiSession {
     window: UiWindow,
     webview_visible: bool,
     last_bounds: (u32, u32),
+    drag_active: Arc<AtomicBool>,
+    drag_dirty: Arc<AtomicBool>,
 }
 
 fn ui_webview_data_dir() -> PathBuf {
@@ -154,6 +157,12 @@ impl UiSession {
              --disable-speech-api \
              --js-flags=--max-old-space-size=128";
 
+        let drag_active = Arc::new(AtomicBool::new(false));
+        let drag_dirty = Arc::new(AtomicBool::new(false));
+        let drag_active_cb = Arc::clone(&drag_active);
+        let drag_dirty_cb = Arc::clone(&drag_dirty);
+        let ipc_for_drop = Arc::clone(&ipc_inbox);
+
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(bounds)
             .with_background_color((28, 31, 36, 255))
@@ -165,6 +174,33 @@ impl UiSession {
             .with_additional_browser_args(ui_browser_args)
             .with_custom_protocol(UI_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_ui_request(&previews, &req)
+            })
+            .with_drag_drop_handler(move |ev| {
+                match ev {
+                    DragDropEvent::Enter { .. } => {
+                        drag_active_cb.store(true, Ordering::Release);
+                        drag_dirty_cb.store(true, Ordering::Release);
+                    }
+                    DragDropEvent::Leave => {
+                        drag_active_cb.store(false, Ordering::Release);
+                        drag_dirty_cb.store(true, Ordering::Release);
+                    }
+                    DragDropEvent::Drop { paths, .. } => {
+                        drag_active_cb.store(false, Ordering::Release);
+                        drag_dirty_cb.store(true, Ordering::Release);
+                        let str_paths: Vec<String> = paths
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        if !str_paths.is_empty()
+                            && let Ok(mut guard) = ipc_for_drop.lock()
+                        {
+                            guard.push(UiRequest::ImportDroppedPaths { paths: str_paths });
+                        }
+                    }
+                    _ => {}
+                }
+                true
             })
             .with_ipc_handler(
                 move |req| match serde_json::from_str::<UiRequest>(req.body()) {
@@ -198,6 +234,8 @@ impl UiSession {
             window,
             webview_visible: true,
             last_bounds: (w, h),
+            drag_active,
+            drag_dirty,
         })
     }
 
@@ -285,6 +323,14 @@ impl UiSession {
             "window.__frameExternalDownloadDone && window.__frameExternalDownloadDone({id_json}, {ok});"
         );
         let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn flush_drag_indicator(&self) {
+        if self.drag_dirty.swap(false, Ordering::AcqRel) {
+            let active = self.drag_active.load(Ordering::Acquire);
+            let script = format!("window.__frameDragState && window.__frameDragState({active});");
+            let _ = self.webview.evaluate_script(&script);
+        }
     }
 
     fn push_update_progress(&self, progress: &UpdateDownloadProgress) {
@@ -487,6 +533,7 @@ impl UiApp {
             if let Some(ref mut session) = self.session {
                 session.window.pump_messages();
                 session.reconcile_window_state();
+                session.flush_drag_indicator();
                 if session.window.take_close_requested() {
                     if self.settings.close_to_tray && self.tray.is_some() {
                         tracing::info!("closing UI window to system tray (0 MB UI RAM)");
@@ -1088,6 +1135,244 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            UiRequest::SaveWallpaperDisplay {
+                path,
+                alignment,
+                playback_speed,
+                apply_now,
+            } => {
+                let wp_path = PathBuf::from(&path);
+                self.settings
+                    .set_display_override_for_path(&wp_path, &alignment, playback_speed);
+                let save_res = self.settings.save(&self.config_path);
+                self.sync_library_overrides();
+
+                let mut reload_err = None;
+                if apply_now.unwrap_or(true)
+                    && self
+                        .supervisor
+                        .has_active_path(&normalize_wallpaper_key(&wp_path))
+                    && let Err(e) = self.supervisor.reload(&self.settings)
+                {
+                    reload_err = Some(e);
+                }
+
+                let toast = match (save_res, reload_err) {
+                    (Err(e), _) | (_, Some(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (Ok(()), None) => Some(UiToast {
+                        kind: "ok".into(),
+                        message: "Display alignment & speed saved".into(),
+                    }),
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::SetDisplayMode { mode } => {
+                self.settings.display_mode = mode;
+                self.settings.sanitize();
+                let mut reload_err = None;
+                if self.settings.display_mode == "span" || self.settings.display_mode == "clone" {
+                    if let Some(active) = self.supervisor.active_path().map(PathBuf::from) {
+                        let title = self.find_title_for_path(&active);
+                        self.settings.monitors.clear();
+                        self.settings
+                            .set_monitor_wallpaper("default", active.clone());
+                        if let Err(e) = self.supervisor.apply(active, title, &self.settings) {
+                            reload_err = Some(e);
+                        }
+                    }
+                } else if let Err(e) = self.supervisor.reload(&self.settings) {
+                    reload_err = Some(e);
+                }
+                let save_res = self.settings.save(&self.config_path);
+                self.sync_tray_tooltip();
+                let mode_label = match self.settings.display_mode.as_str() {
+                    "span" => "Stretch / Span across all displays",
+                    "clone" => "Clone across all displays",
+                    _ => "Independent per display",
+                };
+                let toast = match (save_res, reload_err) {
+                    (Err(e), _) | (_, Some(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (Ok(()), None) => Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!("Display mode: {mode_label}"),
+                    }),
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::SaveAppRules { rules } => {
+                self.settings.app_rules = rules;
+                self.settings.sanitize();
+                let save_res = self.settings.save(&self.config_path);
+                let reload_res = self.supervisor.reload(&self.settings);
+                let toast = match (save_res, reload_res) {
+                    (Err(e), _) | (_, Err(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (Ok(()), Ok(())) => Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!(
+                            "Application rules saved ({} rule{})",
+                            self.settings.app_rules.len(),
+                            if self.settings.app_rules.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                    }),
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::SavePlaylists {
+                playlists,
+                active_playlist_id,
+            } => {
+                self.settings.playlists = playlists;
+                self.settings.active_playlist_id = active_playlist_id;
+                self.settings.sanitize();
+                let save_res = self.settings.save(&self.config_path);
+                let toast = match save_res {
+                    Ok(()) => Some(UiToast {
+                        kind: "ok".into(),
+                        message: "Playlists updated".into(),
+                    }),
+                    Err(e) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                };
+                self.push_state_to_ui(toast);
+            }
+            UiRequest::NextWallpaper => {
+                self.advance_playlist();
+            }
+            UiRequest::DeleteDownloadedWallpaper { path } => {
+                let wp_path = PathBuf::from(&path);
+                if !is_managed_deletable_path(&wp_path) {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message:
+                            "Only downloaded or Free Catalog wallpapers can be deleted from disk"
+                                .into(),
+                    }));
+                } else {
+                    let norm = normalize_wallpaper_key(&wp_path);
+                    if self.supervisor.has_active_path(&norm) {
+                        self.supervisor.stop();
+                        self.sync_tray_tooltip();
+                    }
+                    let del_res = if wp_path.is_dir() {
+                        std::fs::remove_dir_all(&wp_path)
+                    } else {
+                        std::fs::remove_file(&wp_path)
+                    };
+                    match del_res {
+                        Ok(()) => {
+                            self.settings.remove_imported_wallpaper(&wp_path);
+                            self.settings.favorites.retain(|k| k != &norm);
+                            for pl in &mut self.settings.playlists {
+                                pl.items.retain(|k| k != &norm);
+                            }
+                            self.settings
+                                .monitors
+                                .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != norm);
+                            let _ = self.settings.save(&self.config_path);
+                            self.rescan_library();
+                            self.push_state_to_ui(Some(UiToast {
+                                kind: "ok".into(),
+                                message: "Deleted wallpaper from disk".into(),
+                            }));
+                        }
+                        Err(e) => {
+                            self.push_state_to_ui(Some(UiToast {
+                                kind: "error".into(),
+                                message: format!("Delete failed: {e}"),
+                            }));
+                        }
+                    }
+                }
+            }
+            UiRequest::ImportDroppedPaths { paths } => {
+                let mut added = 0usize;
+                let mut last_name = String::new();
+                for raw in paths {
+                    let chosen = PathBuf::from(&raw);
+                    if !chosen.exists() {
+                        continue;
+                    }
+                    let target = if chosen.is_dir() {
+                        chosen
+                    } else {
+                        let ext = chosen
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let fname = chosen
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if fname == "project.json" || fname == "scene.json" || ext == "pkg" {
+                            chosen
+                                .parent()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or(chosen)
+                        } else if matches!(
+                            ext.as_str(),
+                            "mp4"
+                                | "mkv"
+                                | "webm"
+                                | "mov"
+                                | "avi"
+                                | "gif"
+                                | "png"
+                                | "jpg"
+                                | "jpeg"
+                                | "webp"
+                                | "bmp"
+                                | "html"
+                                | "htm"
+                                | "exe"
+                        ) {
+                            chosen
+                        } else {
+                            continue;
+                        }
+                    };
+                    if let Some(n) = target.file_name().and_then(|s| s.to_str()) {
+                        last_name = n.to_string();
+                    }
+                    if self.settings.add_imported_wallpaper(target) {
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                    let msg = if added == 1 {
+                        format!("Imported {last_name}")
+                    } else {
+                        format!("Imported {added} wallpapers")
+                    };
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: msg,
+                    }));
+                } else {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "info".into(),
+                        message: "No new supported wallpaper files found in drop".into(),
+                    }));
+                }
+            }
             UiRequest::SaveSettings {
                 quality_preset,
                 target_fps,
@@ -1102,6 +1387,10 @@ impl UiApp {
                 pause_on_fullscreen,
                 pause_on_maximized,
                 pause_on_battery_saver,
+                pause_on_battery,
+                mute_on_other_audio,
+                display_mode,
+                global_hotkeys_enabled,
                 high_perf_gpu,
                 close_to_tray,
                 start_with_windows,
@@ -1142,6 +1431,18 @@ impl UiApp {
                 self.settings.pause_on_fullscreen = pause_on_fullscreen;
                 self.settings.pause_on_maximized = pause_on_maximized;
                 self.settings.pause_on_battery_saver = pause_on_battery_saver;
+                if let Some(pb) = pause_on_battery {
+                    self.settings.pause_on_battery = pb;
+                }
+                if let Some(mo) = mute_on_other_audio {
+                    self.settings.mute_on_other_audio = mo;
+                }
+                if let Some(dm) = display_mode {
+                    self.settings.display_mode = dm;
+                }
+                if let Some(hk) = global_hotkeys_enabled {
+                    self.settings.global_hotkeys_enabled = hk;
+                }
                 self.settings.high_perf_gpu = high_perf_gpu;
                 if let Some(ct) = close_to_tray {
                     self.settings.close_to_tray = ct;
@@ -1178,6 +1479,7 @@ impl UiApp {
                     .map(PathBuf::from)
                     .collect();
                 self.settings.sanitize();
+                self.sync_global_hotkeys();
 
                 let save_res = self.settings.save(&self.config_path);
                 if old_extra != self.settings.extra_library_dirs
@@ -1559,6 +1861,16 @@ impl UiApp {
         }
     }
 
+    fn sync_global_hotkeys(&mut self) {
+        if self.settings.global_hotkeys_enabled {
+            if self.hotkeys.is_none() {
+                self.hotkeys = GlobalHotkeys::register_default().ok();
+            }
+        } else {
+            self.hotkeys = None;
+        }
+    }
+
     fn sync_library_overrides(&mut self) {
         for item in &mut self.library {
             let p = std::path::Path::new(&item.path);
@@ -1566,6 +1878,9 @@ impl UiApp {
             let audio_ov = self.settings.audio_override_for_path(p);
             item.audio_muted = audio_ov.muted;
             item.audio_volume = audio_ov.volume;
+            let disp = self.settings.display_override_for_path(p);
+            item.alignment = disp.alignment;
+            item.playback_speed = disp.playback_speed;
         }
     }
 

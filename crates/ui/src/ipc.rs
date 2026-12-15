@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
-    AppSettings, ComboOption, LibraryScanResult, ProjectProperty, WallpaperLibraryEntry,
-    normalize_wallpaper_key,
+    AppRule, AppSettings, ComboOption, LibraryScanResult, NamedPlaylist, ProjectProperty,
+    WallpaperLibraryEntry, normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,6 +73,47 @@ pub enum UiRequest {
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
+    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`) and playback speed (`0.25..=2.0`).
+    SaveWallpaperDisplay {
+        /// Wallpaper directory or file path.
+        path: String,
+        /// Framing mode (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
+        alignment: String,
+        /// Playback / animation speed multiplier (`0.25..=2.0`).
+        playback_speed: f32,
+        /// Immediately reload if this wallpaper is currently running.
+        apply_now: Option<bool>,
+    },
+    /// Switch multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
+    SetDisplayMode {
+        /// Target display layout mode.
+        mode: String,
+    },
+    /// Persist per-application foreground rules (`Pause`, `KeepRunning`, `Mute`).
+    SaveAppRules {
+        /// Complete list of per-app rules.
+        rules: Vec<AppRule>,
+    },
+    /// Persist named custom playlists and active playlist selection.
+    SavePlaylists {
+        /// All user-defined named playlists.
+        playlists: Vec<NamedPlaylist>,
+        /// Currently selected active playlist ID (`None` = All / Favorites).
+        #[serde(default)]
+        active_playlist_id: Option<String>,
+    },
+    /// Advance to the next wallpaper in the active playlist or library immediately.
+    NextWallpaper,
+    /// Safely delete a downloaded external or catalog wallpaper from `%LOCALAPPDATA%\frame-rust\{downloads,catalog}\`.
+    DeleteDownloadedWallpaper {
+        /// Managed wallpaper directory path on disk.
+        path: String,
+    },
+    /// Import one or more files or folders dropped onto the `frame-ui` window via Drag & Drop.
+    ImportDroppedPaths {
+        /// Absolute Windows paths dropped by the user.
+        paths: Vec<String>,
+    },
     /// Update global `AppSettings` and reload active wallpaper if needed.
     SaveSettings {
         /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
@@ -108,6 +149,18 @@ pub enum UiRequest {
         pause_on_maximized: bool,
         /// Pause on Windows Battery Saver.
         pause_on_battery_saver: bool,
+        /// Pause whenever running on laptop battery power.
+        #[serde(default)]
+        pause_on_battery: Option<bool>,
+        /// Automatically mute wallpaper audio when another application plays audio.
+        #[serde(default)]
+        mute_on_other_audio: Option<bool>,
+        /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
+        #[serde(default)]
+        display_mode: Option<String>,
+        /// Enable system-wide global hotkeys (`Ctrl+Alt+P/M/N`).
+        #[serde(default)]
+        global_hotkeys_enabled: Option<bool>,
         /// Prefer discrete/high-performance GPU.
         high_perf_gpu: bool,
         /// Close window to system tray instead of exiting (`default: true`).
@@ -354,6 +407,9 @@ pub struct UiWallpaperItem {
     pub is_favorite: bool,
     /// Whether this wallpaper was manually imported by the user (can be removed from library).
     pub is_imported: bool,
+    /// Whether this wallpaper resides inside `%LOCALAPPDATA%\frame-rust\{downloads,catalog}\`
+    /// and can be safely deleted from disk.
+    pub is_deletable: bool,
     /// Wallpaper `project.json` tags (e.g. `Anime`, `Landscape`, `Relaxing`).
     pub tags: Vec<String>,
     /// Content rating from `project.json` (`Everyone`, `Questionable`, `Mature`).
@@ -368,6 +424,10 @@ pub struct UiWallpaperItem {
     pub audio_muted: bool,
     /// Optional per-wallpaper volume (`0..=100`); `None` inherits global `master_volume`.
     pub audio_volume: Option<u8>,
+    /// Per-wallpaper display alignment (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
+    pub alignment: String,
+    /// Per-wallpaper playback/animation speed multiplier (`0.25..=2.0`).
+    pub playback_speed: f32,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -434,6 +494,20 @@ pub struct UiSettingsDto {
     pub pause_on_maximized: bool,
     /// Pause on Windows Battery Saver.
     pub pause_on_battery_saver: bool,
+    /// Pause whenever running on laptop battery power.
+    pub pause_on_battery: bool,
+    /// Automatically mute wallpaper audio when another app is playing sound.
+    pub mute_on_other_audio: bool,
+    /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, `"span"`).
+    pub display_mode: String,
+    /// Enable system-wide global hotkeys (`Ctrl+Alt+P/M/N`).
+    pub global_hotkeys_enabled: bool,
+    /// Per-application foreground rules.
+    pub app_rules: Vec<AppRule>,
+    /// User-defined named playlists.
+    pub playlists: Vec<NamedPlaylist>,
+    /// Active named playlist ID (if selected).
+    pub active_playlist_id: Option<String>,
     /// Prefer discrete/high-performance GPU.
     pub high_perf_gpu: bool,
     /// Minimize UI window to system tray on close (`X`).
@@ -474,6 +548,13 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_fullscreen: s.pause_on_fullscreen,
             pause_on_maximized: s.pause_on_maximized,
             pause_on_battery_saver: s.pause_on_battery_saver,
+            pause_on_battery: s.pause_on_battery,
+            mute_on_other_audio: s.mute_on_other_audio,
+            display_mode: s.display_mode.clone(),
+            global_hotkeys_enabled: s.global_hotkeys_enabled,
+            app_rules: s.app_rules.clone(),
+            playlists: s.playlists.clone(),
+            active_playlist_id: s.active_playlist_id.clone(),
             high_perf_gpu: s.high_perf_gpu,
             close_to_tray: s.close_to_tray,
             start_with_windows: s.start_with_windows,
@@ -655,6 +736,7 @@ fn imported_path_to_ui(
             .unwrap_or_default();
         properties.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
 
+        let disp = settings.display_override_for_path(path);
         return Some(UiWallpaperItem {
             key: key.to_string(),
             id: format!("local:{}", title.to_ascii_lowercase().replace(' ', "_")),
@@ -674,6 +756,7 @@ fn imported_path_to_ui(
                 .is_some_and(|p| p.general.supportsmultimedia),
             is_favorite: settings.is_favorite(path),
             is_imported: true,
+            is_deletable: is_managed_deletable_path(path),
             tags: project.as_ref().map(|p| p.tags.clone()).unwrap_or_default(),
             content_rating: project.as_ref().and_then(|p| p.contentrating.clone()),
             description: None,
@@ -681,6 +764,8 @@ fn imported_path_to_ui(
             overrides: settings.property_overrides_for_path(path),
             audio_muted: settings.audio_override_for_path(path).muted,
             audio_volume: settings.audio_override_for_path(path).volume,
+            alignment: disp.alignment,
+            playback_speed: disp.playback_speed,
         });
     }
 
@@ -710,6 +795,7 @@ fn imported_path_to_ui(
         (None, None, false)
     };
 
+    let disp = settings.display_override_for_path(path);
     Some(UiWallpaperItem {
         key: key.to_string(),
         id: format!("file.{ext}"),
@@ -725,6 +811,7 @@ fn imported_path_to_ui(
         media_integration: false,
         is_favorite: settings.is_favorite(path),
         is_imported: true,
+        is_deletable: is_managed_deletable_path(path),
         tags: Vec::new(),
         content_rating: Some("Everyone".to_string()),
         description: None,
@@ -732,6 +819,8 @@ fn imported_path_to_ui(
         overrides: BTreeMap::new(),
         audio_muted: settings.audio_override_for_path(path).muted,
         audio_volume: settings.audio_override_for_path(path).volume,
+        alignment: disp.alignment,
+        playback_speed: disp.playback_speed,
     })
 }
 
@@ -754,6 +843,7 @@ fn wallpaper_entry_to_ui(
 
     let overrides = settings.property_overrides_for_path(&entry.dir);
     let audio_ov = settings.audio_override_for_path(&entry.dir);
+    let disp = settings.display_override_for_path(&entry.dir);
     let description = entry
         .project
         .description
@@ -776,6 +866,7 @@ fn wallpaper_entry_to_ui(
         media_integration: entry.project.general.supportsmultimedia,
         is_favorite: settings.is_favorite(&entry.dir),
         is_imported: false,
+        is_deletable: is_managed_deletable_path(&entry.dir),
         tags: entry.project.tags.clone(),
         content_rating: entry.project.contentrating.clone(),
         description,
@@ -783,7 +874,31 @@ fn wallpaper_entry_to_ui(
         overrides,
         audio_muted: audio_ov.muted,
         audio_volume: audio_ov.volume,
+        alignment: disp.alignment,
+        playback_speed: disp.playback_speed,
     }
+}
+
+/// Returns `true` strictly when `path` is a child inside `frame-rust`'s own managed
+/// `%LOCALAPPDATA%\frame-rust\downloads\` or `%LOCALAPPDATA%\frame-rust\catalog\` directories.
+#[must_use]
+pub fn is_managed_deletable_path(path: &Path) -> bool {
+    let Ok(canon_target) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let managed_roots = [
+        crate::sources::external_downloads_dir(),
+        crate::catalog::catalog_install_root(),
+    ];
+    for root in managed_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(&root)
+            && canon_target != canon_root
+            && canon_target.starts_with(&canon_root)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
@@ -1021,5 +1136,19 @@ mod tests {
         assert_eq!(a, a_again);
         assert_ne!(a, b);
         assert!(a.starts_with("wp_"));
+    }
+
+    #[test]
+    fn managed_deletable_path_blocks_system_and_traversal_paths() {
+        assert!(!is_managed_deletable_path(Path::new(r"C:\Windows")));
+        assert!(!is_managed_deletable_path(
+            &crate::sources::external_downloads_dir()
+        ));
+        assert!(!is_managed_deletable_path(
+            &crate::catalog::catalog_install_root()
+        ));
+        assert!(!is_managed_deletable_path(Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"
+        )));
     }
 }

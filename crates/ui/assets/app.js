@@ -136,6 +136,10 @@
     search: "",
     draftProps: {},
     extraDirsDraft: [],
+    settingsTab: "quality",
+    appRulesDraft: [],
+    playlistsDraft: [],
+    activePlaylistIdDraft: null,
     toastTimer: null,
     appVersion: "1.0.0",
     weInstalled: false,
@@ -319,6 +323,13 @@
 
     if (state.settings) {
       state.extraDirsDraft = [...(state.settings.extraLibraryDirs || [])];
+      state.appRulesDraft = (state.settings.appRules || []).map((r) => ({ ...r }));
+      state.playlistsDraft = (state.settings.playlists || []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        items: [...(p.items || [])],
+      }));
+      state.activePlaylistIdDraft = state.settings.activePlaylistId || null;
       if (!state.settings.onboardingCompleted && !state.onboarding.autoPrompted) {
         state.onboarding.autoPrompted = true;
         openOnboardingFromSettings(state.settings);
@@ -359,6 +370,11 @@
     state.status = status || state.status;
     renderTopLiveStatus();
     renderStatusbar();
+  };
+
+  window.__frameDragState = function (active) {
+    const el = document.getElementById("drop-overlay");
+    if (el) el.hidden = !active;
   };
 
   window.__frameReceiveWorkshop = function (res) {
@@ -1755,9 +1771,35 @@
       ? "Remove from Favorites"
       : "Add to Favorites";
     document.getElementById("ctx-remove-btn").hidden = !wp.isImported;
+    const delBtn = document.getElementById("ctx-delete-btn");
+    if (delBtn) delBtn.hidden = !wp.isDeletable;
+
+    const plWrap = document.getElementById("ctx-playlists-wrap");
+    if (plWrap) {
+      plWrap.innerHTML = "";
+      if (state.playlistsDraft.length > 0) {
+        plWrap.hidden = false;
+        const hdr = document.createElement("div");
+        hdr.className = "ctx-playlists-label";
+        hdr.textContent = "Playlists";
+        plWrap.appendChild(hdr);
+        for (const pl of state.playlistsDraft) {
+          const inPl = (pl.items || []).includes(wp.normKey);
+          const itemBtn = document.createElement("button");
+          itemBtn.className = "ctx-item";
+          itemBtn.dataset.action = "togglePlaylist";
+          itemBtn.dataset.playlistId = pl.id;
+          itemBtn.textContent = `${inPl ? "✓ " : "+ "}${pl.name}`;
+          plWrap.appendChild(itemBtn);
+        }
+      } else {
+        plWrap.hidden = true;
+      }
+    }
+
     menu.hidden = false;
-    const mw = menu.offsetWidth || 200;
-    const mh = menu.offsetHeight || 190;
+    const mw = menu.offsetWidth || 210;
+    const mh = menu.offsetHeight || 220;
     menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - mw - 8))}px`;
     menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - mh - 8))}px`;
   }
@@ -1831,7 +1873,79 @@
     document.getElementById("btn-stop").disabled = state.status.state === "stopped";
 
     renderWallpaperAudioControl(wp);
+    renderWallpaperDisplayControl(wp);
+    renderWallpaperPlaylistControl(wp);
     renderPropertiesEditor(wp);
+  }
+
+  function renderWallpaperDisplayControl(wp) {
+    const card = document.getElementById("wp-display-card");
+    if (!card) return;
+    const supportsDisplay = wp.wallpaperType === "Scene" || wp.wallpaperType === "Video";
+    card.hidden = !supportsDisplay;
+    if (!supportsDisplay) return;
+
+    const alignSel = document.getElementById("wp-alignment");
+    const speedInp = document.getElementById("wp-speed");
+    const speedVal = document.getElementById("wp-speed-val");
+    const align = wp.alignment || "cover";
+    const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
+
+    alignSel.value = align;
+    speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
+    speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
+    updateSliderFill(speedInp);
+  }
+
+  function renderWallpaperPlaylistControl(wp) {
+    const card = document.getElementById("wp-playlist-card");
+    if (!card) return;
+    if (!state.playlistsDraft || state.playlistsDraft.length === 0) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const sel = document.getElementById("wp-playlist-select");
+    const btn = document.getElementById("btn-wp-playlist-toggle");
+    const prevId = sel.value;
+    sel.innerHTML = "";
+    for (const pl of state.playlistsDraft) {
+      const opt = document.createElement("option");
+      opt.value = pl.id;
+      opt.textContent = pl.name;
+      sel.appendChild(opt);
+    }
+    if (state.playlistsDraft.some((p) => p.id === prevId)) {
+      sel.value = prevId;
+    } else if (state.activePlaylistIdDraft && state.playlistsDraft.some((p) => p.id === state.activePlaylistIdDraft)) {
+      sel.value = state.activePlaylistIdDraft;
+    }
+    syncInspectorPlaylistButton(wp);
+  }
+
+  function syncInspectorPlaylistButton(wp) {
+    const sel = document.getElementById("wp-playlist-select");
+    const btn = document.getElementById("btn-wp-playlist-toggle");
+    if (!sel || !btn || !wp) return;
+    const pl = state.playlistsDraft.find((p) => p.id === sel.value);
+    const inPl = pl ? (pl.items || []).includes(wp.normKey) : false;
+    btn.textContent = inPl ? "Remove" : "Add";
+  }
+
+  function toggleWallpaperInPlaylist(playlistId, wp) {
+    const pl = state.playlistsDraft.find((p) => p.id === playlistId);
+    if (!pl || !wp) return;
+    const idx = pl.items.indexOf(wp.normKey);
+    if (idx >= 0) {
+      pl.items.splice(idx, 1);
+    } else {
+      pl.items.push(wp.normKey);
+    }
+    post({
+      cmd: "savePlaylists",
+      playlists: state.playlistsDraft,
+      active_playlist_id: state.activePlaylistIdDraft,
+    });
   }
 
   function renderWallpaperAudioControl(wp) {
@@ -2000,6 +2114,10 @@
   function formatNum(v) { return Number.isInteger(v) ? String(v) : v.toFixed(2); }
 
   function renderDisplays() {
+    const curMode = (state.settings && state.settings.displayMode) || "per_monitor";
+    document.querySelectorAll("#display-mode-pivot .win-seg").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.displayMode === curMode);
+    });
     const canvas = document.getElementById("monitor-canvas");
     const list = document.getElementById("displays-list");
     canvas.innerHTML = "";
@@ -2087,6 +2205,12 @@
     document.getElementById("set-pause-fs").checked = Boolean(state.settings.pauseOnFullscreen);
     document.getElementById("set-pause-max").checked = Boolean(state.settings.pauseOnMaximized);
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
+    const pauseBatteryEl = document.getElementById("set-pause-battery");
+    if (pauseBatteryEl) pauseBatteryEl.checked = Boolean(state.settings.pauseOnBattery);
+    const muteOtherEl = document.getElementById("set-mute-other-audio");
+    if (muteOtherEl) muteOtherEl.checked = Boolean(state.settings.muteOnOtherAudio);
+    const hotkeysEl = document.getElementById("set-global-hotkeys");
+    if (hotkeysEl) hotkeysEl.checked = state.settings.globalHotkeysEnabled !== false;
     document.getElementById("set-playlist-interval").value = String(state.settings.playlistIntervalMinutes || 0);
     document.getElementById("set-playlist-fav").checked = Boolean(state.settings.playlistFavoritesOnly);
     document.getElementById("set-playlist-shuffle").checked = Boolean(state.settings.playlistShuffle);
@@ -2112,6 +2236,159 @@
       updDesc.textContent = `frame-rust v${state.appVersion} · Queries GitHub Releases on startup`;
     }
     renderExtraDirs();
+    renderSettingsTab();
+    renderAppRules();
+    renderPlaylistsManager();
+  }
+
+  function renderSettingsTab() {
+    const activeTab = state.settingsTab || "quality";
+    document.querySelectorAll("#settings-subnav .settings-subtab").forEach((btn) => {
+      const active = btn.dataset.settingsTab === activeTab;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll("[data-settings-pane]").forEach((pane) => {
+      pane.hidden = pane.dataset.settingsPane !== activeTab;
+    });
+  }
+
+  function renderAppRules() {
+    const list = document.getElementById("app-rules-list");
+    if (!list) return;
+    list.innerHTML = "";
+    if (!state.appRulesDraft || state.appRulesDraft.length === 0) {
+      const li = document.createElement("li");
+      li.className = "dir-empty";
+      li.textContent = "No application rules configured yet.";
+      list.appendChild(li);
+      return;
+    }
+    const actionMeta = {
+      pause: { label: "Pause", cls: "is-pause" },
+      keep_running: { label: "Keep Running", cls: "is-keep" },
+      mute: { label: "Mute Audio", cls: "is-mute" },
+    };
+    state.appRulesDraft.forEach((rule, idx) => {
+      const li = document.createElement("li");
+      li.className = "dir-item";
+      const main = document.createElement("div");
+      main.className = "rule-item-main";
+      const code = document.createElement("code");
+      code.textContent = rule.exe_name;
+      const badge = document.createElement("span");
+      const meta = actionMeta[rule.action] || actionMeta.pause;
+      badge.className = `rule-badge ${meta.cls}`;
+      badge.textContent = meta.label;
+      main.appendChild(code);
+      main.appendChild(badge);
+      const rm = document.createElement("button");
+      rm.className = "win-btn btn-sm";
+      rm.textContent = "Remove";
+      rm.addEventListener("click", () => {
+        state.appRulesDraft.splice(idx, 1);
+        post({ cmd: "saveAppRules", rules: state.appRulesDraft });
+      });
+      li.appendChild(main);
+      li.appendChild(rm);
+      list.appendChild(li);
+    });
+  }
+
+  function addOrUpdateAppRule(exeRaw, action) {
+    let exe = String(exeRaw || "").trim();
+    if (!exe) return;
+    exe = exe.split(/[\\/]/).pop().trim().toLowerCase();
+    if (!exe) return;
+    if (!exe.endsWith(".exe")) exe += ".exe";
+    const existing = state.appRulesDraft.find((r) => r.exe_name.toLowerCase() === exe);
+    if (existing) {
+      existing.action = action;
+    } else {
+      state.appRulesDraft.push({ exe_name: exe, action });
+    }
+    post({ cmd: "saveAppRules", rules: state.appRulesDraft });
+  }
+
+  function renderPlaylistsManager() {
+    const sel = document.getElementById("set-active-playlist");
+    const list = document.getElementById("playlists-list");
+    if (!sel || !list) return;
+    sel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "All Wallpapers (or Favorites fallback)";
+    sel.appendChild(defOpt);
+    for (const pl of state.playlistsDraft) {
+      const opt = document.createElement("option");
+      opt.value = pl.id;
+      opt.textContent = `${pl.name} (${(pl.items || []).length})`;
+      sel.appendChild(opt);
+    }
+    sel.value = state.activePlaylistIdDraft || "";
+
+    list.innerHTML = "";
+    if (state.playlistsDraft.length === 0) {
+      const li = document.createElement("li");
+      li.className = "dir-empty";
+      li.textContent = "No custom playlists yet. Create one above, then right-click any wallpaper to add it.";
+      list.appendChild(li);
+      return;
+    }
+    state.playlistsDraft.forEach((pl, idx) => {
+      const li = document.createElement("li");
+      li.className = "dir-item";
+      const main = document.createElement("div");
+      main.className = "rule-item-main";
+      const title = document.createElement("strong");
+      title.textContent = pl.name;
+      const count = document.createElement("span");
+      count.className = "meta-chip";
+      const n = (pl.items || []).length;
+      count.textContent = `${n} wallpaper${n === 1 ? "" : "s"}`;
+      main.appendChild(title);
+      main.appendChild(count);
+      if (state.activePlaylistIdDraft === pl.id) {
+        const act = document.createElement("span");
+        act.className = "meta-chip is-accent";
+        act.textContent = "Active";
+        main.appendChild(act);
+      }
+      const actions = document.createElement("div");
+      actions.className = "header-actions";
+      if (state.activePlaylistIdDraft !== pl.id) {
+        const useBtn = document.createElement("button");
+        useBtn.className = "win-btn btn-sm";
+        useBtn.textContent = "Use";
+        useBtn.addEventListener("click", () => {
+          state.activePlaylistIdDraft = pl.id;
+          post({
+            cmd: "savePlaylists",
+            playlists: state.playlistsDraft,
+            active_playlist_id: state.activePlaylistIdDraft,
+          });
+        });
+        actions.appendChild(useBtn);
+      }
+      const delBtn = document.createElement("button");
+      delBtn.className = "win-btn btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", () => {
+        const removed = state.playlistsDraft.splice(idx, 1)[0];
+        if (removed && state.activePlaylistIdDraft === removed.id) {
+          state.activePlaylistIdDraft = null;
+        }
+        post({
+          cmd: "savePlaylists",
+          playlists: state.playlistsDraft,
+          active_playlist_id: state.activePlaylistIdDraft,
+        });
+      });
+      actions.appendChild(delBtn);
+      li.appendChild(main);
+      li.appendChild(actions);
+      list.appendChild(li);
+    });
   }
 
   function syncFpsPresetButtons(fps) {
@@ -2517,6 +2794,13 @@
         post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
       } else if (action === "removeImported") {
         post({ cmd: "removeImported", path: wp.path });
+      } else if (action === "deleteFromDisk") {
+        if (window.confirm(`Permanently delete "${wp.title}" from disk?`)) {
+          post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
+        }
+      } else if (action === "togglePlaylist") {
+        const pid = btn.dataset.playlistId;
+        if (pid) toggleWallpaperInPlaylist(pid, wp);
       }
     });
 
@@ -2705,6 +2989,99 @@
     document.getElementById("btn-pause").addEventListener("click", () => post({ cmd: "togglePause" }));
     document.getElementById("btn-mute").addEventListener("click", () => post({ cmd: "toggleMute" }));
     document.getElementById("btn-reload").addEventListener("click", () => post({ cmd: "reloadWallpaper" }));
+    document.getElementById("btn-next-wp").addEventListener("click", () => post({ cmd: "nextWallpaper" }));
+    document.getElementById("btn-next-wallpaper-now").addEventListener("click", () => post({ cmd: "nextWallpaper" }));
+
+    document.querySelectorAll("#display-mode-pivot .win-seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.displayMode;
+        if (mode) post({ cmd: "setDisplayMode", mode });
+      });
+    });
+
+    document.querySelectorAll("#settings-subnav .settings-subtab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.settingsTab = btn.dataset.settingsTab || "quality";
+        renderSettingsTab();
+      });
+    });
+
+    const wpAlignSel = document.getElementById("wp-alignment");
+    const wpSpeedInp = document.getElementById("wp-speed");
+    const wpSpeedVal = document.getElementById("wp-speed-val");
+    function pushWallpaperDisplay() {
+      const wp = selectedWallpaper();
+      if (!wp) return;
+      post({
+        cmd: "saveWallpaperDisplay",
+        path: wp.path,
+        alignment: wpAlignSel.value || "cover",
+        playback_speed: Number(wpSpeedInp.value) || 1.0,
+        apply_now: true,
+      });
+    }
+    wpAlignSel.addEventListener("change", pushWallpaperDisplay);
+    wpSpeedInp.addEventListener("input", () => {
+      wpSpeedVal.textContent = `${Number(wpSpeedInp.value).toFixed(2)}×`;
+      updateSliderFill(wpSpeedInp);
+    });
+    wpSpeedInp.addEventListener("change", pushWallpaperDisplay);
+
+    const wpPlSel = document.getElementById("wp-playlist-select");
+    wpPlSel.addEventListener("change", () => syncInspectorPlaylistButton(selectedWallpaper()));
+    document.getElementById("btn-wp-playlist-toggle").addEventListener("click", () => {
+      const wp = selectedWallpaper();
+      if (wp && wpPlSel.value) toggleWallpaperInPlaylist(wpPlSel.value, wp);
+    });
+
+    const ruleExeInp = document.getElementById("app-rule-exe");
+    const ruleActionSel = document.getElementById("app-rule-action");
+    document.getElementById("btn-add-app-rule").addEventListener("click", () => {
+      addOrUpdateAppRule(ruleExeInp.value, ruleActionSel.value || "pause");
+      ruleExeInp.value = "";
+    });
+    ruleExeInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addOrUpdateAppRule(ruleExeInp.value, ruleActionSel.value || "pause");
+        ruleExeInp.value = "";
+      }
+    });
+    document.querySelectorAll("#app-rule-chips .quick-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        addOrUpdateAppRule(chip.dataset.quickExe, chip.dataset.quickAction || "pause");
+      });
+    });
+
+    const plNameInp = document.getElementById("playlist-new-name");
+    function createNamedPlaylist() {
+      const name = (plNameInp.value || "").trim();
+      if (!name) return;
+      const slug = `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      state.playlistsDraft.push({ id: slug, name, items: [] });
+      if (!state.activePlaylistIdDraft) state.activePlaylistIdDraft = slug;
+      plNameInp.value = "";
+      post({
+        cmd: "savePlaylists",
+        playlists: state.playlistsDraft,
+        active_playlist_id: state.activePlaylistIdDraft,
+      });
+    }
+    document.getElementById("btn-create-playlist").addEventListener("click", createNamedPlaylist);
+    plNameInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        createNamedPlaylist();
+      }
+    });
+    document.getElementById("set-active-playlist").addEventListener("change", (e) => {
+      state.activePlaylistIdDraft = e.target.value || null;
+      post({
+        cmd: "savePlaylists",
+        playlists: state.playlistsDraft,
+        active_playlist_id: state.activePlaylistIdDraft,
+      });
+    });
 
     document.getElementById("btn-insp-fav").addEventListener("click", () => {
       const wp = selectedWallpaper();
@@ -2893,6 +3270,9 @@
         pause_on_fullscreen: document.getElementById("set-pause-fs").checked,
         pause_on_maximized: document.getElementById("set-pause-max").checked,
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
+        pause_on_battery: document.getElementById("set-pause-battery").checked,
+        mute_on_other_audio: document.getElementById("set-mute-other-audio").checked,
+        global_hotkeys_enabled: document.getElementById("set-global-hotkeys").checked,
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
         close_to_tray: document.getElementById("set-close-tray").checked,
         start_with_windows: document.getElementById("set-start-windows").checked,

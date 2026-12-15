@@ -72,6 +72,12 @@
                 <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </button>
+            <button class="win-icon-btn" id="btn-next-wp" title="Next Wallpaper (Ctrl+Alt+N)">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                <polygon points="2.5,3 10,8 2.5,13"/>
+                <rect x="11.2" y="3" width="2.2" height="10" rx="0.6"/>
+              </svg>
+            </button>
           </div>
 
           <div class="header-sep"></div>
@@ -306,6 +312,35 @@
                 </div>
               </div>
 
+              <div class="wp-display-card" id="wp-display-card" hidden>
+                <div class="prop-row">
+                  <div class="prop-label">Alignment</div>
+                  <select id="wp-alignment" class="win-select win-select-sm">
+                    <option value="cover">Cover (Fill)</option>
+                    <option value="contain">Contain (Fit)</option>
+                    <option value="stretch">Stretch</option>
+                    <option value="center">Center (1:1)</option>
+                  </select>
+                </div>
+                <div class="prop-row is-stacked" id="wp-speed-row">
+                  <div class="prop-label">Playback Speed</div>
+                  <div class="prop-slider-wrap">
+                    <input type="range" class="win-slider" id="wp-speed" min="0.25" max="2" step="0.05" value="1" />
+                    <span class="mono-val" id="wp-speed-val">1.00×</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wp-playlist-card" id="wp-playlist-card" hidden>
+                <div class="prop-row">
+                  <div class="prop-label">Playlist</div>
+                  <div class="wp-playlist-inline">
+                    <select id="wp-playlist-select" class="win-select win-select-sm"></select>
+                    <button class="win-btn btn-sm" id="btn-wp-playlist-toggle">Add</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="props-list" id="props-list"></div>
               <div class="props-footer" id="props-footer" hidden>
                 <button class="win-btn-accent btn-sm" id="btn-save-props">Apply Changes</button>
@@ -508,9 +543,16 @@
           <div class="page-head-row">
             <div>
               <h1 class="page-title">Displays</h1>
-              <p class="page-subtitle">Click a display to assign an independent wallpaper to that monitor</p>
+              <p class="page-subtitle">Choose how wallpapers span your monitors or click a display to assign individually</p>
             </div>
-            <button class="win-btn" id="btn-refresh-displays">Refresh Topology</button>
+            <div class="header-actions">
+              <div class="win-pivot" id="display-mode-pivot" title="Multi-monitor layout mode">
+                <button class="win-seg is-active" data-display-mode="per_monitor">Per Display</button>
+                <button class="win-seg" data-display-mode="clone">Clone</button>
+                <button class="win-seg" data-display-mode="span">Span All</button>
+              </div>
+              <button class="win-btn" id="btn-refresh-displays">Refresh Topology</button>
+            </div>
           </div>
 
           <section class="win-card">
@@ -536,6 +578,14 @@
             </div>
           </div>
 
+          <nav class="settings-subnav" id="settings-subnav" role="tablist" aria-label="Settings Categories">
+            <button class="settings-subtab is-active" data-settings-tab="quality" role="tab" aria-selected="true">Quality &amp; Performance</button>
+            <button class="settings-subtab" data-settings-tab="playback" role="tab" aria-selected="false">Playback &amp; Rules</button>
+            <button class="settings-subtab" data-settings-tab="playlists" role="tab" aria-selected="false">Playlists &amp; Hotkeys</button>
+            <button class="settings-subtab" data-settings-tab="system" role="tab" aria-selected="false">Library &amp; System</button>
+          </nav>
+
+          <section class="settings-pane" data-settings-pane="quality">
           <div class="settings-group-label">Graphics Quality &amp; Performance</div>
           <div class="settings-stack">
             <div class="win-setting-card">
@@ -688,7 +738,9 @@
               </select>
             </div>
           </div>
+          </section>
 
+          <section class="settings-pane" data-settings-pane="playback" hidden>
           <div class="settings-group-label">Smart Pause &amp; Power</div>
           <div class="settings-stack">
 
@@ -730,57 +782,22 @@
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-pause-bat" /><span class="win-toggle-track"></span></label>
             </div>
-          </div>
-
-          <div class="settings-group-label">Playlist Auto-Cycle</div>
-          <div class="settings-stack">
-            <div class="win-setting-card">
-              <div class="setting-lead">
-                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
-                  <circle cx="9" cy="9" r="6.2"/><path d="M9 5.5V9.2L11.8 10.8" stroke-linecap="round"/>
-                </svg>
-                <div>
-                  <div class="setting-title">Rotate wallpaper automatically</div>
-                  <div class="setting-desc">Cycles your wallpapers automatically on a schedule</div>
-                </div>
-              </div>
-              <select id="set-playlist-interval" class="win-select">
-                <option value="0">Off</option>
-                <option value="5">Every 5 minutes</option>
-                <option value="15">Every 15 minutes</option>
-                <option value="30">Every 30 minutes</option>
-                <option value="60">Every 1 hour</option>
-              </select>
-            </div>
 
             <div class="win-setting-card">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
-                  <path d="M9 2.6L11 6.7L15.4 7.3L12.2 10.4L13 14.8L9 12.7L5 14.8L5.8 10.4L2.6 7.3L7 6.7L9 2.6Z" stroke-linejoin="round"/>
+                  <rect x="2.5" y="5.5" width="11.5" height="7" rx="1.3"/><path d="M15.5 7.8V10.2M6.2 7.5V10.5M9.5 7.5V10.5" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Playlist source: Favorites only</div>
-                  <div class="setting-desc">Limit automatic rotation to starred favorite wallpapers</div>
+                  <div class="setting-title">Pause on laptop battery power</div>
+                  <div class="setting-desc">Suspends animations whenever unplugged from AC power, even if Battery Saver is off</div>
                 </div>
               </div>
-              <label class="win-toggle"><input type="checkbox" id="set-playlist-fav" /><span class="win-toggle-track"></span></label>
-            </div>
-
-            <div class="win-setting-card">
-              <div class="setting-lead">
-                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
-                  <path d="M3 5.5H6L12 12.5H15M15 5.5H12L10.2 7.6M3 12.5H6L7.8 10.4" stroke-linecap="round"/>
-                </svg>
-                <div>
-                  <div class="setting-title">Shuffle playlist order</div>
-                  <div class="setting-desc">Pick the next wallpaper randomly instead of alphabetically</div>
-                </div>
-              </div>
-              <label class="win-toggle"><input type="checkbox" id="set-playlist-shuffle" /><span class="win-toggle-track"></span></label>
+              <label class="win-toggle"><input type="checkbox" id="set-pause-battery" /><span class="win-toggle-track"></span></label>
             </div>
           </div>
 
-          <div class="settings-group-label">Audio &amp; Window Behavior</div>
+          <div class="settings-group-label">Audio Controls</div>
           <div class="settings-stack">
             <div class="win-setting-card">
               <div class="setting-lead">
@@ -811,6 +828,147 @@
               <label class="win-toggle"><input type="checkbox" id="set-muted" /><span class="win-toggle-track"></span></label>
             </div>
 
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 7H6L9.5 4V14L6 11H3V7Z" stroke-linejoin="round"/><path d="M12.5 5.5A4.8 4.8 0 0 1 12.5 12.5" stroke-linecap="round"/><circle cx="15" cy="9" r="1.2" fill="currentColor" stroke="none"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Mute when another app plays audio</div>
+                  <div class="setting-desc">Automatically silences wallpaper sound while music, videos, or calls are playing</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-mute-other-audio" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Per-Application Rules</div>
+          <div class="settings-stack">
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title">Application-specific overrides</div>
+                  <div class="setting-desc">Override pause or audio behavior when a specific Windows executable is focused</div>
+                </div>
+              </div>
+              <div class="rule-add-row">
+                <input type="text" id="app-rule-exe" class="win-input" placeholder="e.g. chrome.exe, obs64.exe, vlc.exe" spellcheck="false" />
+                <select id="app-rule-action" class="win-select">
+                  <option value="pause">Pause</option>
+                  <option value="keep_running">Keep Running</option>
+                  <option value="mute">Mute Audio</option>
+                </select>
+                <button class="win-btn-accent" id="btn-add-app-rule">Add Rule</button>
+              </div>
+              <div class="quick-chips" id="app-rule-chips">
+                <span class="quick-chips-label">Quick add:</span>
+                <button type="button" class="quick-chip" data-quick-exe="chrome.exe" data-quick-action="keep_running">chrome.exe · Keep Running</button>
+                <button type="button" class="quick-chip" data-quick-exe="obs64.exe" data-quick-action="pause">obs64.exe · Pause</button>
+                <button type="button" class="quick-chip" data-quick-exe="vlc.exe" data-quick-action="mute">vlc.exe · Mute</button>
+                <button type="button" class="quick-chip" data-quick-exe="Discord.exe" data-quick-action="keep_running">Discord.exe · Keep Running</button>
+              </div>
+              <ul class="dir-list" id="app-rules-list"></ul>
+            </div>
+          </div>
+          </section>
+
+          <section class="settings-pane" data-settings-pane="playlists" hidden>
+          <div class="settings-group-label">Custom Playlists</div>
+          <div class="settings-stack">
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title">Named playlists</div>
+                  <div class="setting-desc">Create curated collections and add wallpapers from the Inspector or right-click menu</div>
+                </div>
+                <button class="win-btn" id="btn-next-wallpaper-now">Next Wallpaper Now</button>
+              </div>
+              <div class="rule-add-row">
+                <input type="text" id="playlist-new-name" class="win-input" placeholder="New playlist name (e.g. Night Chill, 4K Nature)…" spellcheck="false" />
+                <button class="win-btn-accent" id="btn-create-playlist">Create Playlist</button>
+              </div>
+              <div class="playlist-active-row">
+                <label for="set-active-playlist" class="setting-desc">Active rotation source:</label>
+                <select id="set-active-playlist" class="win-select"></select>
+              </div>
+              <ul class="dir-list" id="playlists-list"></ul>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Playlist Auto-Cycle</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="9" cy="9" r="6.2"/><path d="M9 5.5V9.2L11.8 10.8" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Rotate wallpaper automatically</div>
+                  <div class="setting-desc">Cycles your active playlist or library automatically on a schedule</div>
+                </div>
+              </div>
+              <select id="set-playlist-interval" class="win-select">
+                <option value="0">Off</option>
+                <option value="5">Every 5 minutes</option>
+                <option value="15">Every 15 minutes</option>
+                <option value="30">Every 30 minutes</option>
+                <option value="60">Every 1 hour</option>
+              </select>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M9 2.6L11 6.7L15.4 7.3L12.2 10.4L13 14.8L9 12.7L5 14.8L5.8 10.4L2.6 7.3L7 6.7L9 2.6Z" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Fallback source: Favorites only</div>
+                  <div class="setting-desc">When no named playlist is active, limit rotation to starred favorite wallpapers</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-playlist-fav" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 5.5H6L12 12.5H15M15 5.5H12L10.2 7.6M3 12.5H6L7.8 10.4" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Shuffle playlist order</div>
+                  <div class="setting-desc">Pick the next wallpaper randomly instead of sequentially</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-playlist-shuffle" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Global Keyboard Shortcuts</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2" y="4.5" width="14" height="9" rx="1.6"/><path d="M5 7.5H6.5M8.2 7.5H9.8M11.5 7.5H13M6 10.5H12" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Enable system-wide global hotkeys</div>
+                  <div class="setting-desc">Control wallpapers from any app, even when frame-rust is closed to the system tray</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-global-hotkeys" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card hotkey-legend-card">
+              <div class="hotkey-row"><span>Pause / Resume wallpaper</span><kbd class="kbd-badge">Ctrl + Alt + P</kbd></div>
+              <div class="hotkey-row"><span>Mute / Unmute wallpaper audio</span><kbd class="kbd-badge">Ctrl + Alt + M</kbd></div>
+              <div class="hotkey-row"><span>Next wallpaper in playlist</span><kbd class="kbd-badge">Ctrl + Alt + N</kbd></div>
+            </div>
+          </div>
+          </section>
+
+          <section class="settings-pane" data-settings-pane="system" hidden>
+          <div class="settings-group-label">Window &amp; Startup Behavior</div>
+          <div class="settings-stack">
             <div class="win-setting-card">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
@@ -894,6 +1052,7 @@
               <button class="win-btn" id="btn-open-logs">Open Logs Folder</button>
             </div>
           </div>
+          </section>
         </div>
       </main>
 
@@ -1108,11 +1267,25 @@
   <div class="ctx-menu" id="ctx-menu" hidden role="menu">
     <button class="ctx-item" data-action="apply" role="menuitem">Apply Wallpaper</button>
     <button class="ctx-item" data-action="favorite" id="ctx-fav-label" role="menuitem">Add to Favorites</button>
+    <div class="ctx-playlists" id="ctx-playlists-wrap" hidden></div>
     <button class="ctx-item" data-action="openFolder" role="menuitem">Open in File Explorer</button>
     <button class="ctx-item" data-action="copyId" role="menuitem">Copy ID</button>
     <div class="ctx-sep"></div>
     <button class="ctx-item" data-action="resetProps" role="menuitem">Reset Properties</button>
     <button class="ctx-item is-danger" data-action="removeImported" id="ctx-remove-btn" role="menuitem" hidden>Remove from Library</button>
+    <button class="ctx-item is-danger" data-action="deleteFromDisk" id="ctx-delete-btn" role="menuitem" hidden>Delete from Disk</button>
+  </div>
+
+  <!-- Native Drag & Drop Import Overlay -->
+  <div class="drop-overlay" id="drop-overlay" hidden>
+    <div class="drop-overlay-card">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M12 16V4M7 9L12 4L17 9" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M4 16V18.5A1.5 1.5 0 0 0 5.5 20H18.5A1.5 1.5 0 0 0 20 18.5V16" stroke-linecap="round"/>
+      </svg>
+      <div class="drop-overlay-title">Drop files or folders to import</div>
+      <div class="drop-overlay-sub">Supports MP4, MKV, WebM, GIF, PNG, JPG, HTML, EXE, and wallpaper project folders</div>
+    </div>
   </div>
 
   <script src="https://frameui.localhost/app.js"></script>
