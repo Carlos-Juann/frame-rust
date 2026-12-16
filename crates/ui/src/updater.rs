@@ -409,13 +409,25 @@ Start-Sleep -Milliseconds 300
 # 3. Run unattended passive Windows Installer upgrade (shows native progress bar, zero reboot).
 $exitCode = -1
 if ($msiPath -and (Test-Path -LiteralPath $msiPath)) {
-  $quotedMsi = '"' + $msiPath.Replace('"', '""') + '"'
-  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart') -Wait -PassThru
-  if ($p) { $exitCode = $p.ExitCode }
-  Write-Log "msiexec exited with code $exitCode"
-  if ($exitCode -eq 0) {
-    Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+  try {
+    $quotedMsi = '"' + $msiPath.Replace('"', '""') + '"'
+    $msiArgs = @('/i', $quotedMsi, '/passive', '/norestart')
+    if ($env:FRAME_UPDATE_MSI_LOG) {
+      $quotedLog = '"' + $env:FRAME_UPDATE_MSI_LOG.Replace('"', '""') + '"'
+      $msiArgs += @('/l*v', $quotedLog)
+    }
+    Write-Log "Launching msiexec.exe $($msiArgs -join ' ')"
+    $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
+    if ($p) { $exitCode = $p.ExitCode }
+    Write-Log "msiexec exited with code $exitCode"
+    if ($exitCode -eq 0) {
+      Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+    }
+  } catch {
+    Write-Log "msiexec failed: $_"
   }
+} else {
+  Write-Log "MSI path missing or not found: $msiPath"
 }
 
 # 4. Relaunch the upgraded frame-rust.exe automatically.
@@ -430,6 +442,27 @@ if ($targetExe) {
   Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)
 }
 "#;
+
+/// Win32 creation flags for the detached windowless updater helper.
+///
+/// IMPORTANT: Never combine `CREATE_NO_WINDOW` (0x0800_0000) with `DETACHED_PROCESS` (0x0000_0008):
+/// `CreateProcessW` rejects that combination with `ERROR_INVALID_PARAMETER` (87).
+#[cfg(windows)]
+const UPDATER_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0000_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+
+fn resolve_powershell_exe() -> PathBuf {
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let full = PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if full.is_file() {
+            return full;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
 
 /// Spawns a detached, windowless updater helper that waits for `wait_pid` (`frame-rust.exe`)
 /// and any `frame-tools.exe` workers to exit, runs `msiexec.exe /i <msi> /passive /norestart`,
@@ -459,16 +492,16 @@ pub fn launch_detached_msi_upgrade(
                 .join("frame-rust")
                 .join("frame-rust.exe")
         });
-    let log_path = std::env::var_os("LOCALAPPDATA")
+    let logs_dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("frame-rust").join("logs").join("update.log"));
-    if let Some(ref lp) = log_path
-        && let Some(parent) = lp.parent()
-    {
-        let _ = fs::create_dir_all(parent);
+        .map(|base| base.join("frame-rust").join("logs"));
+    if let Some(ref ld) = logs_dir {
+        let _ = fs::create_dir_all(ld);
     }
+    let log_path = logs_dir.as_ref().map(|d| d.join("update.log"));
+    let msi_log_path = logs_dir.as_ref().map(|d| d.join("msi-upgrade.log"));
 
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = Command::new(resolve_powershell_exe());
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -479,6 +512,9 @@ pub fn launch_detached_msi_upgrade(
         "-File",
     ])
     .arg(&script_path)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
     .env("FRAME_UPDATE_PID", wait_pid.to_string())
     .env("FRAME_UPDATE_MSI", msi_path);
     if let Some(exe) = relaunch_exe {
@@ -490,13 +526,12 @@ pub fn launch_detached_msi_upgrade(
     if let Some(lp) = log_path {
         cmd.env("FRAME_UPDATE_LOG", lp);
     }
+    if let Some(mlp) = msi_log_path {
+        cmd.env("FRAME_UPDATE_MSI_LOG", mlp);
+    }
     #[cfg(windows)]
     {
-        // CREATE_NO_WINDOW (0x0800_0000) | DETACHED_PROCESS (0x0000_0008): zero console flash
-        // and completely independent process lifetime after frame-rust.exe exits.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.creation_flags(UPDATER_CREATION_FLAGS);
     }
 
     cmd.spawn()
@@ -758,5 +793,45 @@ mod tests {
         assert!(DETACHED_MSI_UPDATER_PS1.contains("'/passive'"));
         assert!(DETACHED_MSI_UPDATER_PS1.contains("'/norestart'"));
         assert!(DETACHED_MSI_UPDATER_PS1.contains("Start-Process -FilePath $targetExe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawns_windowless_powershell_with_exact_updater_creation_flags() {
+        let dir = std::env::temp_dir().join(format!("frame-rust-upd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("probe.ps1");
+        let marker = dir.join("ok.txt");
+        fs::write(
+            &script,
+            "Set-Content -Path $env:FRAME_TEST_MARKER -Value 'ok' -NoNewline",
+        )
+        .unwrap();
+
+        let mut cmd = Command::new(resolve_powershell_exe());
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env("FRAME_TEST_MARKER", &marker)
+        .creation_flags(UPDATER_CREATION_FLAGS);
+
+        let mut child = cmd
+            .spawn()
+            .expect("CreateProcessW must accept UPDATER_CREATION_FLAGS");
+        let status = child.wait().expect("probe powershell exited");
+        assert!(status.success(), "probe powershell status: {status}");
+        assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "ok");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
