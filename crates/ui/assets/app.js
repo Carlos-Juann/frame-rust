@@ -2518,7 +2518,7 @@
 
     document.getElementById("ob-btn-back").hidden = ob.step <= 1;
     document.getElementById("ob-btn-discover").hidden = ob.step !== 3;
-    document.getElementById("ob-btn-next").textContent = ob.step === 3 ? "Start Using frame-rust" : "Next";
+    document.getElementById("ob-btn-next").textContent = ob.step === 3 ? "Finish" : "Next";
   }
 
   function finishOnboarding(openDiscoverAfter) {
