@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
-    SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness,
+    SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, trim_process_working_set,
 };
 use frame_render::{
     Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
@@ -235,6 +235,7 @@ impl Live2DRenderBundle {
             Live2DRenderer::load(&gpu, model3_path, target_format, clear_color, bg_image)
                 .map_err(|e| e.to_string())?;
         renderer.set_alignment(alignment);
+        trim_process_working_set();
 
         Ok(Self {
             surfaces,
@@ -330,7 +331,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
         span_all_monitors: has_flag(args, "--span"),
-        ..DesktopHostConfig::default()
+        start_hidden: true,
     })
     .map_err(|e| e.to_string())?;
 
@@ -400,72 +401,108 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now() - pause_poll_interval;
     let mut last_step = Instant::now();
+    let mut next_frame = Instant::now();
     let start = Instant::now();
     let mut manual_paused = false;
+    let mut was_all_paused = false;
+    let mut windows_revealed = false;
     let mut rendered_frames: u64 = 0;
     let mut prev_lbutton_down = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        if let Some(limit) = max_seconds
-            && start.elapsed() >= Duration::from_secs(limit)
-        {
-            break;
-        }
+        // Drift-free frame pacing loop: wait cleanly until `next_frame` even when raw mouse
+        // input wakes `MsgWaitForMultipleObjectsEx`, avoiding irregular micro-stutter frames.
+        let ev = loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break None;
+            }
+            if let Some(limit) = max_seconds
+                && start.elapsed() >= Duration::from_secs(limit)
+            {
+                break None;
+            }
 
-        if let Some(ref mut t) = tray {
-            for cmd in t.poll_commands() {
-                match cmd {
-                    TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
-                    TrayCommand::TogglePause => {
-                        manual_paused = !manual_paused;
-                        t.update_status(
-                            manual_paused,
-                            false,
-                            &format!(
-                                "frame-rust — {title}{}",
-                                if manual_paused { " (Paused)" } else { "" }
-                            ),
-                        );
-                    }
-                    TrayCommand::ToggleMute => {}
-                    TrayCommand::Reload => {
-                        bundle = Live2DRenderBundle::build(
-                            &host,
-                            gpu_cfg,
-                            &model3_path,
-                            clear_color,
-                            bg_image.as_deref(),
-                            alignment,
-                        )?;
-                    }
-                    TrayCommand::Exit => {
-                        stop_flag.store(true, Ordering::Release);
+            if let Some(ref mut t) = tray {
+                for cmd in t.poll_commands() {
+                    match cmd {
+                        TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
+                        TrayCommand::TogglePause => {
+                            manual_paused = !manual_paused;
+                            t.update_status(
+                                manual_paused,
+                                false,
+                                &format!(
+                                    "frame-rust — {title}{}",
+                                    if manual_paused { " (Paused)" } else { "" }
+                                ),
+                            );
+                        }
+                        TrayCommand::ToggleMute => {}
+                        TrayCommand::Reload => {
+                            bundle = Live2DRenderBundle::build(
+                                &host,
+                                gpu_cfg,
+                                &model3_path,
+                                clear_color,
+                                bg_image.as_deref(),
+                                alignment,
+                            )?;
+                        }
+                        TrayCommand::Exit => {
+                            stop_flag.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
-        }
 
-        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
-        if check_pause {
-            last_pause_check = Instant::now();
-        }
-        let ev = host.poll_events(check_pause).map_err(|e| e.to_string())?;
-        if ev.quit_requested {
+            let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+            if check_pause {
+                last_pause_check = Instant::now();
+            }
+            let ev = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+            if ev.quit_requested {
+                break None;
+            }
+            if !ev.topology_diff.is_empty() {
+                bundle.sync_with_host(&host)?;
+            }
+
+            let all_paused = manual_paused
+                || (!ev.pause_states.is_empty() && ev.pause_states.values().all(|r| r.is_paused()));
+            // Paint 1 initial frame before pausing so the desktop is never blank on maximized start.
+            if all_paused && windows_revealed {
+                if !was_all_paused {
+                    was_all_paused = true;
+                    bundle.gpu.wait_idle();
+                    trim_process_working_set();
+                }
+                last_step = Instant::now();
+                host.wait_for_events(250);
+                next_frame = Instant::now();
+                continue;
+            }
+            was_all_paused = false;
+
+            let now = Instant::now();
+            if now >= next_frame || !windows_revealed {
+                break Some(ev);
+            }
+            let wait_ms = (next_frame - now).as_millis().min(250) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            } else {
+                std::thread::yield_now();
+            }
+        };
+
+        let Some(ev) = ev else {
             break;
-        }
-        if !ev.topology_diff.is_empty() {
-            bundle.sync_with_host(&host)?;
-        }
+        };
 
-        let all_paused = manual_paused
-            || (!ev.pause_states.is_empty() && ev.pause_states.values().all(|r| r.is_paused()));
-        if all_paused {
-            last_step = Instant::now();
-            host.wait_for_events(250);
-            continue;
-        }
+        let now = Instant::now();
+        next_frame = (next_frame + frame_period).max(now);
 
-        // Feed mouse tracking & click hit-area triggers
+        // Feed smooth cursor tracking & click hit-area triggers
         let cursor = host.sample_cursor_now().cloned();
         let (raw_downs, _raw_ups) = host.take_raw_left_button_events();
         let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
@@ -486,14 +523,14 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         }
         prev_lbutton_down = lbutton_down;
 
-        let dt = last_step.elapsed().as_secs_f32() * speed;
-        last_step = Instant::now();
+        let dt = now.duration_since(last_step).as_secs_f32() * speed;
+        last_step = now;
         bundle.renderer.step(dt);
 
         let mut need_rebuild = false;
         for win in host.windows() {
             let dev = &win.monitor().device_name;
-            if ev.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
+            if windows_revealed && ev.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
                 continue;
             }
             if let Some(ms) = bundle.surfaces.get(dev) {
@@ -510,6 +547,10 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        if !windows_revealed {
+            host.reveal_windows();
+            windows_revealed = true;
+        }
         if need_rebuild {
             bundle = Live2DRenderBundle::build(
                 &host,
@@ -519,14 +560,6 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 bg_image.as_deref(),
                 alignment,
             )?;
-        }
-
-        let wait_ms = frame_period
-            .saturating_sub(last_step.elapsed())
-            .as_millis()
-            .min(u128::from(u32::MAX)) as u32;
-        if wait_ms > 0 {
-            host.wait_for_events(wait_ms);
         }
     }
 

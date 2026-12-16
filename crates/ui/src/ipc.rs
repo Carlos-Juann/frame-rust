@@ -745,7 +745,15 @@ fn imported_path_to_ui(
             .unwrap_or_default();
         properties.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
 
-        let disp = settings.display_override_for_path(path);
+        let disp = settings
+            .explicit_display_override_for_path(path)
+            .unwrap_or_else(|| {
+                let mut d = frame_scene::WallpaperDisplayOverride::default();
+                if wallpaper_type == "Live2D" {
+                    d.alignment = "contain".to_string();
+                }
+                d
+            });
         return Some(UiWallpaperItem {
             key: key.to_string(),
             id: format!("local:{}", title.to_ascii_lowercase().replace(' ', "_")),
@@ -820,7 +828,15 @@ fn imported_path_to_ui(
         (None, None, false)
     };
 
-    let disp = settings.display_override_for_path(path);
+    let disp = settings
+        .explicit_display_override_for_path(path)
+        .unwrap_or_else(|| {
+            let mut d = frame_scene::WallpaperDisplayOverride::default();
+            if wallpaper_type == "Live2D" {
+                d.alignment = "contain".to_string();
+            }
+            d
+        });
     Some(UiWallpaperItem {
         key: key.to_string(),
         id: format!("file.{ext}"),

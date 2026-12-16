@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mocari::ModelRuntime;
 use mocari::animation::{Breath, BreathParameter, EyeBlink, LookAt, ModelAnimator};
 use mocari::assets::{RuntimeModel, load_model_runtime};
 use mocari::json::{Motion3, Pose3};
@@ -352,7 +353,9 @@ struct DrawSlice {
 
 /// Cached GPU resources and runtime state for rendering a Live2D Cubism model.
 pub struct Live2DRenderer {
-    model: RuntimeModel,
+    /// Mutable Cubism runtime (detached from `RuntimeModel` after GPU texture upload so
+    /// uncompressed CPU RGBA8 texture atlases are freed immediately from RAM).
+    runtime: ModelRuntime,
     animator: ModelAnimator,
     /// Part indices belonging to `pose3.json` mutually exclusive groups (used to prevent
     /// motion-fade × pose-fade double transparency ghosting).
@@ -433,7 +436,7 @@ impl Live2DRenderer {
         clear_color: [f32; 3],
         bg_image_path: Option<&Path>,
     ) -> Result<Self> {
-        let mut model = load_model_runtime(model3_path).map_err(|e| {
+        let model = load_model_runtime(model3_path).map_err(|e| {
             RenderError::ShaderCompile(format!(
                 "Failed to load Live2D model `{}`: {e}",
                 model3_path.display()
@@ -470,9 +473,10 @@ impl Live2DRenderer {
         };
 
         // Stabilize physics in the clean default pose first and compute tight visual framing bounds.
-        model.runtime_mut().stabilize_physics();
-        let _ = animator.update(model.runtime_mut(), 0.0);
-        let model_bounds = ModelBounds::from_default_pose(canvas, model.runtime().meshes());
+        let mut runtime = model.runtime().clone();
+        runtime.stabilize_physics();
+        let _ = animator.update(&mut runtime, 0.0);
+        let model_bounds = ModelBounds::from_default_pose(canvas, runtime.meshes());
 
         let device = gpu.device();
         let queue = gpu.queue();
@@ -580,7 +584,7 @@ impl Live2DRenderer {
         let bg_view = bg_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bg_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("live2d bg ub"),
-            contents: &f32_slice_as_bytes(&[0.0; 16]),
+            contents: &pack_f32_16(&[0.0; 16]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -770,6 +774,8 @@ impl Live2DRenderer {
                 bind_group,
             });
         }
+        // Drop `RuntimeModel` immediately after GPU upload to free all uncompressed CPU RGBA8 atlases.
+        drop(model);
 
         // Transform uniform buffer
         let identity: [f32; 16] = [
@@ -777,7 +783,7 @@ impl Live2DRenderer {
         ];
         let transform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("live2d transform ub"),
-            contents: &f32_slice_as_bytes(&identity),
+            contents: &pack_f32_16(&identity),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let transform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -959,7 +965,7 @@ impl Live2DRenderer {
         });
 
         Ok(Self {
-            model,
+            runtime,
             animator,
             pose_part_indices,
             idle_motions,
@@ -1048,8 +1054,7 @@ impl Live2DRenderer {
         let model_y = (ndc_y - self.last_mvp[13]) / sy;
 
         let hit_name = self
-            .model
-            .runtime()
+            .runtime
             .hit_test(model_x, model_y)
             .map(|hit| hit.name().to_ascii_lowercase());
 
@@ -1066,8 +1071,8 @@ impl Live2DRenderer {
                     self.next_tap_idx = self.next_tap_idx.wrapping_add(1);
                     self.tap_motions.get(idx)
                 })
-        } else if self.model.runtime().model().hit_areas().is_empty() {
-            let hit_any = self.model.runtime().meshes().iter().any(|m| {
+        } else if self.runtime.model().hit_areas().is_empty() {
+            let hit_any = self.runtime.meshes().iter().any(|m| {
                 m.opacity() > 0.05 && {
                     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                     for v in m.vertices() {
@@ -1127,7 +1132,7 @@ impl Live2DRenderer {
 
         // Run the full Cubism update sequence with clean Pose3 part-opacity handoff so
         // motion fades NEVER double-multiply with `pose_opacities` (which caused disappearing/ghosting hands).
-        let runtime = self.model.runtime_mut();
+        let runtime = &mut self.runtime;
         runtime.reset_parameters();
         runtime.reset_part_opacities();
         runtime.set_opacity(1.0);
@@ -1185,7 +1190,7 @@ impl Live2DRenderer {
 
         let device = gpu.device();
         let queue = gpu.queue();
-        queue.write_buffer(&self.transform_buffer, 0, &f32_slice_as_bytes(&mvp));
+        queue.write_buffer(&self.transform_buffer, 0, &pack_f32_16(&mvp));
 
         // Update background uniform (radial studio vignette or aspect-covered background image).
         let (uv_sx, uv_sy, uv_ox, uv_oy, has_img) = if let Some((bw, bh)) = self.bg_image_size {
@@ -1227,10 +1232,10 @@ impl Live2DRenderer {
             0.0,
             0.0,
         ];
-        queue.write_buffer(&self.bg_uniform_buffer, 0, &f32_slice_as_bytes(&bg_ub));
+        queue.write_buffer(&self.bg_uniform_buffer, 0, &pack_f32_16(&bg_ub));
 
         // 1. Gather drawable metadata, sort order, and pack vertex/index buffers.
-        let meshes = self.model.runtime().meshes();
+        let meshes = self.runtime.meshes();
         self.drawable_infos.clear();
         self.drawable_infos
             .extend(meshes.iter().map(DrawableInfo::from_mesh));
@@ -1324,7 +1329,7 @@ impl Live2DRenderer {
                 queue.write_buffer(
                     &self.mask_uniform_buffer,
                     (ctx_idx * UNIFORM_ALIGN) as u64,
-                    &f32_slice_as_bytes(&mask_ub),
+                    &pack_f32_24(&mask_ub),
                 );
 
                 let mut clip_ub = [0.0f32; 24];
@@ -1334,7 +1339,7 @@ impl Live2DRenderer {
                 queue.write_buffer(
                     &self.clip_uniform_buffer,
                     (ctx_idx * UNIFORM_ALIGN) as u64,
-                    &f32_slice_as_bytes(&clip_ub),
+                    &pack_f32_24(&clip_ub),
                 );
 
                 for &d_idx in ctx.drawable_indices() {
@@ -1922,10 +1927,18 @@ pub fn parse_live2d_bg_color(raw: &str) -> Option<[f32; 3]> {
     }
 }
 
-fn f32_slice_as_bytes(floats: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(floats.len() * 4);
-    for &f in floats {
-        out.extend_from_slice(&f.to_ne_bytes());
+fn pack_f32_16(floats: &[f32; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (i, &f) in floats.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
+    }
+    out
+}
+
+fn pack_f32_24(floats: &[f32; 24]) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    for (i, &f) in floats.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
     }
     out
 }

@@ -1896,7 +1896,7 @@
     const alignSel = document.getElementById("wp-alignment");
     const speedInp = document.getElementById("wp-speed");
     const speedVal = document.getElementById("wp-speed-val");
-    const align = wp.alignment || "cover";
+    const align = wp.alignment || (wp.wallpaperType === "Live2D" ? "contain" : "cover");
     const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
     alignSel.value = align;

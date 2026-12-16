@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.0.3` + Native Live2D & README Upgrade** — Implemented native Live2D Cubism 3/4/5 support (`mocari 0.4.3` MIT + `wgpu 31` renderer, addressing GitHub Issue #1) and upgraded `README.md` with UI screenshot and end-user-first install flow.
+- **`v2.1.0` Release Ready** — Native Live2D Cubism 3/4/5 support (with `.zip`/`.7z` auto-import, auto-preview, smooth idle/LookAt, zero-ghosting `Pose3`, studio/custom backdrop, CPU atlas drop + working-set trim, drift-free frame pacing), Windows 11 native Setup & Import UI polish, and end-user `README.md`.
 
 ## Completed
   - **Native Live2D Cubism 3/4/5 Support (`crates/render/src/live2d.rs`, `crates/scene/src/{project,library}.rs`, `crates/tools/src/{live2d,main,phase5}.rs`, `crates/ui/src/{ipc,window,app}.rs`, `crates/ui/assets/{app.js,index.html}`)**:
