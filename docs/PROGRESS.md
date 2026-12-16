@@ -4,6 +4,10 @@
 - **`v2.0.3` Released** — Scene timeline keyframe animations (`c0..c3` cubic Bezier), hidden (`visible: false`) SceneScript controller support, and Steam Workshop Preset (`dependency` + `preset`) support.
 
 ## Completed
+  - **Interactive Pointer Tracking, `cursorripple` Simulation & `cursorEnter`/`cursorLeave` (`crates/render/src/scene_renderer.rs`, `crates/scene/src/material.rs`, `crates/script/src/preamble.rs`, `crates/tools/src/phase4b.rs`)**:
+    - Fixed `g_PointerPosition` screen-space Y orientation (`[mouse_x, mouse_y]`), tracked `g_PointerPositionLast` across frames, wired `g_PointerState` (live left-button down + click pulse), `g_Frametime`, and `g_EffectTextureProjectionMatrix` / `g_EffectTextureProjectionMatrixInverse` via `Mat4::invert`.
+    - Added `EffectFboSpec.fit` (`fit: 512`) and automatic persistent dedicated FBO allocation for stateful temporal effects (`cursorripple` ping-pong buffers), visually verified with a V-shaped water wake on `3299228616` (`RMSE = 6.648, Max = 238`).
+    - Exported and hit-tested `cursorEnter` / `cursorLeave` callbacks in `frame-script` and enabled on-demand Raw Input button capture for both cursor scripts and `g_PointerState` shaders (`needs_pointer_buttons()`).
   - **Compose `copybackground: false` & `ropetrail` Particle Length Fixes (`crates/render/src/{scene_renderer,particles}.rs`)**:
     - Respected `obj.copybackground == Some(false)` on local `passthrough` composition layers so transparent effect layers (e.g. `3299228616` `Bar 3` with `scroll`) start transparent instead of capturing and scrolling a cutout of the underlying background.
     - Separated `RendererKind::RopeTrail` (`ropetrail`/`rope`) from `SpriteTrail` so `length` is evaluated as trail duration in seconds (`0.5 * eff_speed * length`) instead of multiplying by `half_size * tex_aspect`, eliminating screen-spanning laser-line shooting stars on `3299228616` (`Shooting_Star_01`).

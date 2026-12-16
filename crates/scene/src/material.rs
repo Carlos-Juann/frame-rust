@@ -214,6 +214,9 @@ pub struct EffectFboSpec {
     /// Resolution divisor relative to layer size (`2` = half width & height, `4` = quarter, `1` = full).
     #[serde(default, deserialize_with = "crate::flex::opt_f32")]
     pub scale: Option<f32>,
+    /// Optional target maximum dimension in pixels (e.g. `512` for `cursorripple` simulation buffers).
+    #[serde(default, deserialize_with = "crate::flex::opt_u32")]
+    pub fit: Option<u32>,
     /// Pixel format hint (e.g. `"rgba_backbuffer"`, `"rgba8888"`, `"rgba16161616f"`).
     #[serde(default)]
     pub format: Option<String>,

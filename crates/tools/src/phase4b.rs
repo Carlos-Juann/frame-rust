@@ -47,6 +47,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let demo_audio = has_flag(args, "--demo-audio");
     let demo_media = has_flag(args, "--demo-media");
     let demo_click = has_flag(args, "--demo-click");
+    let demo_pointer_move = has_flag(args, "--demo-pointer-move");
 
     let cfg = GpuContextConfig {
         backend: GraphicsBackendPreference::Dx12WithVulkanFallback,
@@ -107,14 +108,40 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     if demo_click {
         let _ = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None);
         renderer.dispatch_cursor_down(0.5, 0.5);
+        renderer.set_pointer_buttons(true, true);
         let mut t = 1.0 / 30.0;
         while t < time_sec {
-            let _ = renderer.render_to_rgba(&gpu, 64, 64, t, None);
+            let _ = renderer.render_to_rgba(&gpu, 64, 64, t, Some((0.5, 0.5)));
+            renderer.set_pointer_buttons(false, false);
             t += 1.0 / 30.0;
         }
     }
+    let mut final_cursor = None;
+    if demo_pointer_move {
+        let steps = 18usize;
+        let dt = 1.0 / 30.0;
+        let start_t = (time_sec - (steps as f32) * dt).max(0.0);
+        for i in 0..steps {
+            let frac = i as f32 / (steps - 1) as f32;
+            let cx = 0.35 + 0.30 * frac;
+            let cy = 0.55;
+            if i == steps / 2 {
+                renderer.set_pointer_buttons(true, true);
+            } else {
+                renderer.set_pointer_buttons(false, false);
+            }
+            let _ = renderer.render_to_rgba(
+                &gpu,
+                width,
+                height,
+                start_t + i as f32 * dt,
+                Some((cx, cy)),
+            );
+            final_cursor = Some((cx, cy));
+        }
+    }
     renderer
-        .render_to_png(&gpu, width, height, time_sec, None, &out_path)
+        .render_to_png(&gpu, width, height, time_sec, final_cursor, &out_path)
         .map_err(|e| e.to_string())?;
     let render_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
@@ -524,9 +551,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut next_frame = Instant::now();
     let mut prev_lbutton_down = false;
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
-    // Enable hardware-latched Raw Input button capture on-demand ONLY for interactive scenes
-    // with `cursorDown`/`cursorClick`/`cursorUp`/`cursorMove` handlers (zero overhead on static scenes).
-    if !synthetic && bundle.renderer.has_cursor_scripts() {
+    // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
+    // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
+    if !synthetic && bundle.renderer.needs_pointer_buttons() {
         let _ = host.enable_raw_mouse_input_now();
     }
     // Clear any latched primary-button state from before the wallpaper started.
@@ -724,6 +751,9 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 || (lbutton_down && !prev_lbutton_down)
                 || (!prev_lbutton_down && lbutton_pressed);
             let triggered_up = raw_ups > 0 || (!lbutton_down && prev_lbutton_down);
+            bundle
+                .renderer
+                .set_pointer_buttons(lbutton_down, triggered_down);
             if triggered_down {
                 bundle
                     .renderer
@@ -741,8 +771,11 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                     .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
             }
             prev_lbutton_down = lbutton_down;
-        } else if !lbutton_down {
-            prev_lbutton_down = false;
+        } else {
+            bundle.renderer.set_pointer_buttons(false, false);
+            if !lbutton_down {
+                prev_lbutton_down = false;
+            }
         }
         let mut any_rendered = false;
 

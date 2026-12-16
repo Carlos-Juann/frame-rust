@@ -608,6 +608,90 @@ impl Mat4 {
         Self::mul(Self::mul(rot_z, rot_y), rot_x)
     }
 
+    /// Computes the general 4×4 matrix inverse (returning `None` for singular matrices).
+    fn invert(&self) -> Option<Self> {
+        let m = &self.0;
+        let mut inv = [0.0f32; 16];
+
+        inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+            + m[9] * m[7] * m[14]
+            + m[13] * m[6] * m[11]
+            - m[13] * m[7] * m[10];
+        inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+            - m[8] * m[7] * m[14]
+            - m[12] * m[6] * m[11]
+            + m[12] * m[7] * m[10];
+        inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+            + m[8] * m[7] * m[13]
+            + m[12] * m[5] * m[11]
+            - m[12] * m[7] * m[9];
+        inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+            - m[8] * m[6] * m[13]
+            - m[12] * m[5] * m[10]
+            + m[12] * m[6] * m[9];
+
+        inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+            - m[9] * m[3] * m[14]
+            - m[13] * m[2] * m[11]
+            + m[13] * m[3] * m[10];
+        inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+            + m[8] * m[3] * m[14]
+            + m[12] * m[2] * m[11]
+            - m[12] * m[3] * m[10];
+        inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+            - m[8] * m[3] * m[13]
+            - m[12] * m[1] * m[11]
+            + m[12] * m[3] * m[9];
+        inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+            + m[8] * m[2] * m[13]
+            + m[12] * m[1] * m[10]
+            - m[12] * m[2] * m[9];
+
+        inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+            + m[5] * m[3] * m[14]
+            + m[13] * m[2] * m[7]
+            - m[13] * m[3] * m[6];
+        inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+            - m[4] * m[3] * m[14]
+            - m[12] * m[2] * m[7]
+            + m[12] * m[3] * m[6];
+        inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+            + m[4] * m[3] * m[13]
+            + m[12] * m[1] * m[7]
+            - m[12] * m[3] * m[5];
+        inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+            - m[4] * m[2] * m[13]
+            - m[12] * m[1] * m[6]
+            + m[12] * m[2] * m[5];
+
+        inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+            - m[5] * m[3] * m[10]
+            - m[9] * m[2] * m[7]
+            + m[9] * m[3] * m[6];
+        inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+            + m[4] * m[3] * m[10]
+            + m[8] * m[2] * m[7]
+            - m[8] * m[3] * m[6];
+        inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+            - m[4] * m[3] * m[9]
+            - m[8] * m[1] * m[7]
+            + m[8] * m[3] * m[5];
+        inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+            + m[4] * m[2] * m[9]
+            + m[8] * m[1] * m[6]
+            - m[8] * m[2] * m[5];
+
+        let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+        if det.abs() <= 1e-12 || !det.is_finite() {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        for v in &mut inv {
+            *v *= inv_det;
+        }
+        Some(Self(inv))
+    }
+
     /// Orthographic projection mapping `[left, right] × [bottom, top] × [near, far]`
     /// into `wgpu` clip space `[-1, 1] × [-1, 1] × [0, 1]`.
     fn ortho_wgpu(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Self {
@@ -1474,9 +1558,12 @@ pub struct SceneRenderer {
     sound_specs: Vec<SoundLayerSpec>,
     uses_audio: bool,
     uses_media: bool,
+    uses_pointer_buttons: bool,
     audio_spectrum: RefCell<AudioSpectrumSnapshot>,
     script_engine: Option<RefCell<SceneScriptEngine>>,
     last_time_sec: Cell<Option<f32>>,
+    last_pointer: Cell<Option<[f32; 2]>>,
+    pointer_state: Cell<[f32; 4]>,
     ubo_scratch: RefCell<Vec<u8>>,
     report: SceneLoadReport,
 }
@@ -3922,6 +4009,24 @@ impl SceneRenderer {
         let uses_media = script_engine
             .as_ref()
             .is_some_and(SceneScriptEngine::uses_media);
+        let uses_pointer_buttons = nodes.iter().any(|n| match n {
+            SceneNode::Image(layer) => layer.passes.iter().any(|p| {
+                p.vs_uniforms
+                    .uniforms
+                    .iter()
+                    .chain(p.fs_uniforms.uniforms.iter())
+                    .any(|u| u.name == "g_PointerState")
+            }),
+            SceneNode::Model3D(m3d) => m3d.submeshes.iter().any(|s| {
+                s.pass
+                    .vs_uniforms
+                    .uniforms
+                    .iter()
+                    .chain(s.pass.fs_uniforms.uniforms.iter())
+                    .any(|u| u.name == "g_PointerState")
+            }),
+            SceneNode::Particle(_) | SceneNode::Text(_) | SceneNode::ScriptController(_) => false,
+        });
 
         Ok(Self {
             ortho_width: ortho_w as f32,
@@ -3962,9 +4067,12 @@ impl SceneRenderer {
             sound_specs,
             uses_audio,
             uses_media,
+            uses_pointer_buttons,
             audio_spectrum: RefCell::new(AudioSpectrumSnapshot::SILENT),
             script_engine: script_engine.map(RefCell::new),
             last_time_sec: Cell::new(None),
+            last_pointer: Cell::new(None),
+            pointer_state: Cell::new([0.0; 4]),
             ubo_scratch: RefCell::new(Vec::with_capacity(2048)),
             report,
         })
@@ -3984,12 +4092,29 @@ impl SceneRenderer {
     }
 
     /// Returns `true` if any compiled SceneScript exports cursor interaction callbacks
-    /// (`cursorDown`, `cursorUp`, `cursorClick`, or `cursorMove`).
+    /// (`cursorDown`, `cursorUp`, `cursorClick`, `cursorMove`, `cursorEnter`, or `cursorLeave`).
     #[must_use]
     pub fn has_cursor_scripts(&self) -> bool {
         self.script_engine
             .as_ref()
             .is_some_and(|se| se.borrow().has_cursor_handlers())
+    }
+
+    /// Returns `true` if this scene benefits from hardware-latched primary mouse button tracking
+    /// (either interactive SceneScript cursor callbacks or `g_PointerState` shaders such as `cursorripple`).
+    #[must_use]
+    pub fn needs_pointer_buttons(&self) -> bool {
+        self.uses_pointer_buttons || self.has_cursor_scripts()
+    }
+
+    /// Updates live pointer button state for `g_PointerState` (`[leftDown, rightDown, leftClicked, rightClicked]`).
+    pub fn set_pointer_buttons(&self, left_down: bool, left_clicked: bool) {
+        let mut st = self.pointer_state.get();
+        st[0] = if left_down { 1.0 } else { 0.0 };
+        if left_clicked {
+            st[2] = 1.0;
+        }
+        self.pointer_state.set(st);
     }
 
     /// Drains any one-shot sound layer names triggered by SceneScript `layer.play()` calls.
@@ -4502,6 +4627,17 @@ impl SceneRenderer {
         let cx = self.ortho_width * 0.5;
         let cy = self.ortho_height * 0.5;
         let (mouse_x, mouse_y) = cursor_norm.unwrap_or((0.5, 0.5));
+        let frametime = match self.last_time_sec.replace(Some(time_sec)) {
+            Some(prev) => (time_sec - prev).clamp(1.0 / 240.0, 0.1),
+            None => 1.0 / 60.0,
+        };
+        let cur_ptr = [mouse_x, mouse_y];
+        let prev_ptr = self.last_pointer.replace(Some(cur_ptr)).unwrap_or(cur_ptr);
+        let ptr_state = self.pointer_state.get();
+        if ptr_state[2] != 0.0 || ptr_state[3] != 0.0 {
+            self.pointer_state
+                .set([ptr_state[0], ptr_state[1], 0.0, 0.0]);
+        }
         let parallax_dx = if self.parallax_enabled {
             (mouse_x - 0.5)
                 * self.parallax_amount
@@ -4890,8 +5026,13 @@ impl SceneRenderer {
                         brightness: m3d.brightness,
                         alpha: m3d_alpha,
                         time_sec,
+                        frametime,
                         viewport: [ref_rt.texture_size.0 as f32, ref_rt.texture_size.1 as f32],
-                        pointer: [mouse_x, 1.0 - mouse_y],
+                        pointer: cur_ptr,
+                        pointer_last: prev_ptr,
+                        pointer_state: ptr_state,
+                        effect_tex_proj: Mat4::identity(),
+                        effect_tex_proj_inv: Mat4::identity(),
                         textures: &sub.pass.textures,
                         constants: &sub.pass.constants,
                         scripted_constants: &[],
@@ -4986,10 +5127,6 @@ impl SceneRenderer {
 
         // Advance SceneScript engine once per frame if this scene has active scripts.
         let audio_snap = *self.audio_spectrum.borrow();
-        let frametime = match self.last_time_sec.replace(Some(time_sec)) {
-            Some(prev) => (time_sec - prev).clamp(0.0, 0.1),
-            None => 1.0 / 60.0,
-        };
         let cursor_world = self.cursor_world_pos(mouse_x, mouse_y);
         if let Some(se_cell) = &self.script_engine {
             let mut se = se_cell.borrow_mut();
@@ -5258,8 +5395,13 @@ impl SceneRenderer {
                         brightness: 1.0,
                         alpha: di.alpha,
                         time_sec,
+                        frametime,
                         viewport: [vw, vh],
-                        pointer: [mouse_x, 1.0 - mouse_y],
+                        pointer: cur_ptr,
+                        pointer_last: prev_ptr,
+                        pointer_state: ptr_state,
+                        effect_tex_proj: Mat4::identity(),
+                        effect_tex_proj_inv: Mat4::identity(),
                         textures: &tpl.pass.textures,
                         constants: &tpl.pass.constants,
                         scripted_constants: &[],
@@ -5510,8 +5652,13 @@ impl SceneRenderer {
                                 brightness: m3d.brightness,
                                 alpha,
                                 time_sec,
+                                frametime,
                                 viewport: [vw, vh],
-                                pointer: [mouse_x, 1.0 - mouse_y],
+                                pointer: cur_ptr,
+                                pointer_last: prev_ptr,
+                                pointer_state: ptr_state,
+                                effect_tex_proj: Mat4::identity(),
+                                effect_tex_proj_inv: Mat4::identity(),
                                 textures: &sub.pass.textures,
                                 constants: &sub.pass.constants,
                                 scripted_constants: &pass_scripted_consts,
@@ -5841,6 +5988,11 @@ impl SceneRenderer {
                         }
                     };
 
+                    let effect_tex_proj = layer
+                        .local_ortho
+                        .invert()
+                        .map_or(Mat4::identity(), |inv_lo| Mat4::mul(world_mvp, inv_lo));
+                    let effect_tex_proj_inv = effect_tex_proj.invert().unwrap_or(Mat4::identity());
                     let ctx = UniformEvalContext {
                         mvp: pass_mvp,
                         effect_mvp: world_mvp,
@@ -5855,8 +6007,13 @@ impl SceneRenderer {
                         brightness: layer.brightness,
                         alpha: layer_alpha,
                         time_sec,
+                        frametime,
                         viewport: pass_viewport,
-                        pointer: [mouse_x, 1.0 - mouse_y],
+                        pointer: cur_ptr,
+                        pointer_last: prev_ptr,
+                        pointer_state: ptr_state,
+                        effect_tex_proj,
+                        effect_tex_proj_inv,
                         textures: &cpass.textures,
                         constants: &cpass.constants,
                         scripted_constants: &pass_scripted_consts,
@@ -6062,8 +6219,13 @@ impl SceneRenderer {
                                             brightness: 1.0,
                                             alpha: 1.0,
                                             time_sec,
+                                            frametime,
                                             viewport: cm_vp,
-                                            pointer: [mouse_x, 1.0 - mouse_y],
+                                            pointer: cur_ptr,
+                                            pointer_last: prev_ptr,
+                                            pointer_state: ptr_state,
+                                            effect_tex_proj: Mat4::identity(),
+                                            effect_tex_proj_inv: Mat4::identity(),
                                             textures: &sub.pass.textures,
                                             constants: &sub.pass.constants,
                                             scripted_constants: &[],
@@ -7466,16 +7628,69 @@ fn build_layer_effect_passes(
     for (eff_idx, (scene_eff, eff_def)) in parsed_effects.into_iter().enumerate() {
         let is_last_effect = eff_idx + 1 == total_effects;
 
-        // Reuse shared named FBOs from `rt_pool` (`slot = 2 + fbo_idx`, so slots 0/1 remain `ping_a`/`ping_b`).
+        // Identify FBOs that carry persistent temporal state across frames (either explicitly marked
+        // `unique: true` or read in a pass `bind` before any pass in this effect writes to them,
+        // such as `cursorripple`'s `_rt_EightBuffer1` / `_rt_EightBuffer2` simulation ping-pong).
+        let mut stateful_fbos: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for p in &eff_def.passes {
+                for b in &p.bind {
+                    if !b.name.is_empty() && b.name != "previous" && !written.contains(&b.name) {
+                        stateful_fbos.insert(b.name.clone());
+                    }
+                }
+                if let Some(t) = p.target.as_deref()
+                    && !t.is_empty()
+                {
+                    written.insert(t.to_string());
+                }
+            }
+            if !stateful_fbos.is_empty() {
+                // Keep all simulation buffers in a stateful effect dedicated so ping-pong never aliases.
+                for fbo in &eff_def.fbos {
+                    if !fbo.name.is_empty() {
+                        stateful_fbos.insert(fbo.name.clone());
+                    }
+                }
+            }
+        }
+        // Reuse shared named FBOs from `rt_pool` for stateless effects (`slot = 2 + fbo_idx`),
+        // and allocate dedicated persistent RTs for stateful effects (`cursorripple`, fluid sim).
         let mut fbo_map: HashMap<String, Arc<GpuTexture>> = HashMap::new();
         for (fbo_idx, fbo) in eff_def.fbos.iter().enumerate() {
             if fbo.name.is_empty() {
                 continue;
             }
-            let div = fbo.scale.unwrap_or(1.0).max(0.25);
-            let fw = ((layer_rt_size.0 as f32 / div).round() as u32).clamp(1, rt_max_dim);
-            let fh = ((layer_rt_size.1 as f32 / div).round() as u32).clamp(1, rt_max_dim);
-            let rt = rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx);
+            let (fw, fh) = if let Some(fit) = fbo.fit
+                && fit > 0
+            {
+                let max_side = layer_rt_size.0.max(layer_rt_size.1).max(1) as f32;
+                let target_max = fit.min(rt_max_dim) as f32;
+                let s = (target_max / max_side).min(1.0);
+                (
+                    ((layer_rt_size.0 as f32 * s).round() as u32).clamp(1, rt_max_dim),
+                    ((layer_rt_size.1 as f32 * s).round() as u32).clamp(1, rt_max_dim),
+                )
+            } else {
+                let div = fbo.scale.unwrap_or(1.0).max(0.25);
+                (
+                    ((layer_rt_size.0 as f32 / div).round() as u32).clamp(1, rt_max_dim),
+                    ((layer_rt_size.1 as f32 / div).round() as u32).clamp(1, rt_max_dim),
+                )
+            };
+            let is_persistent = fbo.unique == Some(true) || stateful_fbos.contains(&fbo.name);
+            let rt = if is_persistent {
+                Arc::new(GpuTexture::render_target(
+                    gpu,
+                    fw,
+                    fh,
+                    OFFSCREEN_FORMAT,
+                    &format!("rt-persist-{}-{}", layer_name, fbo.name),
+                ))
+            } else {
+                rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx)
+            };
             fbo_map.insert(fbo.name.clone(), rt);
         }
 
@@ -9490,8 +9705,13 @@ struct UniformEvalContext<'a> {
     brightness: f32,
     alpha: f32,
     time_sec: f32,
+    frametime: f32,
     viewport: [f32; 2],
     pointer: [f32; 2],
+    pointer_last: [f32; 2],
+    pointer_state: [f32; 4],
+    effect_tex_proj: Mat4,
+    effect_tex_proj_inv: Mat4,
     textures: &'a [Arc<GpuTexture>],
     constants: &'a BTreeMap<String, Value>,
     scripted_constants: &'a [(&'a str, f32)],
@@ -9529,6 +9749,12 @@ fn pack_uniform_buffer_into(
         match u.name.as_str() {
             "g_ModelViewProjectionMatrix" => write_bytes(buf, off, ctx.mvp.as_bytes()),
             "g_EffectModelViewProjectionMatrix" => write_bytes(buf, off, ctx.effect_mvp.as_bytes()),
+            "g_EffectTextureProjectionMatrix" => {
+                write_bytes(buf, off, ctx.effect_tex_proj.as_bytes())
+            }
+            "g_EffectTextureProjectionMatrixInverse" => {
+                write_bytes(buf, off, ctx.effect_tex_proj_inv.as_bytes())
+            }
             "g_ModelMatrix" | "g_AltModelMatrix" => write_bytes(buf, off, ctx.model.as_bytes()),
             "g_NormalModelMatrix" | "g_AltNormalModelMatrix" => {
                 write_f32s(buf, off, &ctx.normal_mat3)
@@ -9665,7 +9891,7 @@ fn pack_uniform_buffer_into(
             "g_UserAlpha" | "g_Alpha" => write_f32s(buf, off, &[ctx.alpha]),
             "g_Time" => write_f32s(buf, off, &[ctx.time_sec]),
             "g_Daytime" => write_f32s(buf, off, &[0.5]),
-            "g_Frametime" => write_f32s(buf, off, &[1.0 / 60.0]),
+            "g_Frametime" => write_f32s(buf, off, &[ctx.frametime]),
             "g_Screen" => write_f32s(
                 buf,
                 off,
@@ -9683,7 +9909,9 @@ fn pack_uniform_buffer_into(
                     1.0 / ctx.viewport[1].max(1.0),
                 ],
             ),
-            "g_PointerPosition" | "g_PointerPositionLast" => write_f32s(buf, off, &ctx.pointer),
+            "g_PointerPosition" => write_f32s(buf, off, &ctx.pointer),
+            "g_PointerPositionLast" => write_f32s(buf, off, &ctx.pointer_last),
+            "g_PointerState" => write_f32s(buf, off, &ctx.pointer_state),
             name if name.starts_with("g_Texture") && name.ends_with("Resolution") => {
                 let slot = name
                     .trim_start_matches("g_Texture")

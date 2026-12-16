@@ -722,6 +722,18 @@ globalThis.__weDispatchCursorUp = function(wx, wy, wz) {
     }
 };
 
+globalThis.__weHitTestLayer = function(layer, wx, wy) {
+    if (!layer || !layer.origin) return true;
+    const sz = layer.size;
+    if (!sz || (sz.x <= 0 && sz.y <= 0)) return true;
+    const sx = layer.scale ? Math.abs(layer.scale.x) : 1.0;
+    const sy = layer.scale ? Math.abs(layer.scale.y) : 1.0;
+    const hw = Math.abs(sz.x) * sx * 0.5;
+    const hh = Math.abs(sz.y) * sy * 0.5;
+    if (hw <= 0 || hh <= 0) return true;
+    return Math.abs(wx - layer.origin.x) <= hw && Math.abs(wy - layer.origin.y) <= hh;
+};
+
 globalThis.__weDispatchCursorMove = function(wx, wy, wz) {
     const ev = {
         worldPosition: new Vec3(wx, wy, wz),
@@ -733,13 +745,27 @@ globalThis.__weDispatchCursorMove = function(wx, wy, wz) {
         if (rec.cursorMove) {
             try { rec.cursorMove(ev); } catch (_) {}
         }
+        if (rec.cursorEnter || rec.cursorLeave) {
+            const inside = globalThis.__weHitTestLayer(rec.layer, wx, wy);
+            if (inside && !rec._hovered) {
+                rec._hovered = true;
+                if (rec.cursorEnter) {
+                    try { rec.cursorEnter(ev); } catch (_) {}
+                }
+            } else if (!inside && rec._hovered) {
+                rec._hovered = false;
+                if (rec.cursorLeave) {
+                    try { rec.cursorLeave(ev); } catch (_) {}
+                }
+            }
+        }
     }
 };
 
 globalThis.__weHasCursorHandlers = function() {
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
-        if (rec && (rec.cursorDown || rec.cursorUp || rec.cursorClick || rec.cursorMove)) {
+        if (rec && (rec.cursorDown || rec.cursorUp || rec.cursorClick || rec.cursorMove || rec.cursorEnter || rec.cursorLeave)) {
             return true;
         }
     }
@@ -832,6 +858,10 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              cursorUp: typeof cursorUp === 'function' ? cursorUp : null,\n\
              cursorClick: typeof cursorClick === 'function' ? cursorClick : null,\n\
              cursorMove: typeof cursorMove === 'function' ? cursorMove : null,\n\
+             cursorEnter: typeof cursorEnter === 'function' ? cursorEnter : null,\n\
+             cursorLeave: typeof cursorLeave === 'function' ? cursorLeave : null,\n\
+             layer: thisLayer,\n\
+             _hovered: false,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
              applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,\n\
