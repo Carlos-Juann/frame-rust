@@ -33,16 +33,10 @@ const MAX_CLIPPING_CONTEXTS: usize = 36;
 /// Byte alignment for dynamic uniform buffer offsets (safe across all D3D12/Vulkan GPUs).
 const UNIFORM_ALIGN: usize = 256;
 
-/// WGSL shaders for Live2D mask generation, unmasked drawables, and masked drawables.
-const LIVE2D_WGSL: &str = r#"
+/// WGSL shaders for unmasked and masked Live2D drawables.
+const LIVE2D_DRAW_WGSL: &str = r#"
 struct TransformUniform {
     mvp: mat4x4<f32>,
-};
-
-struct MaskUniform {
-    mvp: mat4x4<f32>,
-    channel_flag: vec4<f32>,
-    clip_bounds: vec4<f32>, // x_min, y_min, x_max, y_max in mask NDC [-1, 1]
 };
 
 struct ClipUniform {
@@ -65,13 +59,7 @@ struct VertexOut {
     @location(1) opacity: f32,
     @location(2) multiply_color: vec3<f32>,
     @location(3) screen_color: vec3<f32>,
-    @location(4) mask_uv: vec2<f32>,
-};
-
-struct MaskVertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) ndc_pos: vec2<f32>,
+    @location(4) clip_coord: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -89,18 +77,15 @@ var t_mask: texture_2d<f32>;
 @group(2) @binding(2)
 var s_mask: sampler;
 
-@group(0) @binding(0)
-var<uniform> u_mask: MaskUniform;
-
 @vertex
 fn vs_unmasked(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip_pos = u_transform.mvp * vec4<f32>(v.position, 0.0, 1.0);
-    out.uv = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
+    out.uv = v.uv;
     out.opacity = v.opacity;
     out.multiply_color = v.multiply_color;
     out.screen_color = v.screen_color;
-    out.mask_uv = vec2<f32>(0.0, 0.0);
+    out.clip_coord = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     return out;
 }
 
@@ -109,12 +94,11 @@ fn vs_masked(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     let pos = vec4<f32>(v.position, 0.0, 1.0);
     out.clip_pos = u_transform.mvp * pos;
-    out.uv = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
+    out.uv = v.uv;
     out.opacity = v.opacity;
     out.multiply_color = v.multiply_color;
     out.screen_color = v.screen_color;
-    let clip_coord = u_clip.clip_matrix * pos;
-    out.mask_uv = clip_coord.xy;
+    out.clip_coord = u_clip.clip_matrix * pos;
     return out;
 }
 
@@ -132,29 +116,62 @@ fn fs_masked(in: VertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_color, s_linear, in.uv);
     let rgb_mul = tex.rgb * in.multiply_color;
     let rgb = rgb_mul + in.screen_color - rgb_mul * in.screen_color;
-    let mask_sample = textureSample(t_mask, s_mask, in.mask_uv);
+    let mask_uv = in.clip_coord.xy / in.clip_coord.w;
+    let mask_sample = textureSample(t_mask, s_mask, mask_uv);
     let raw_mask = clamp(dot(mask_sample, u_clip.channel_flag), 0.0, 1.0);
     let mask_alpha = select(raw_mask, 1.0 - raw_mask, u_clip.inverted.x > 0.5);
-    let alpha = tex.a * in.opacity * mask_alpha;
-    return vec4<f32>(rgb * alpha, alpha);
+    let alpha = tex.a * in.opacity;
+    return vec4<f32>(rgb * alpha, alpha) * mask_alpha;
 }
+"#;
+
+/// WGSL shader for rendering clipping mask drawables into the shared RGBA mask atlas.
+const LIVE2D_MASK_WGSL: &str = r#"
+struct MaskUniform {
+    mvp: mat4x4<f32>,
+    channel_flag: vec4<f32>,
+    clip_bounds: vec4<f32>, // x_min, y_min, x_max, y_max in mask NDC [-1, 1]
+};
+
+struct VertexIn {
+    @location(0) position: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) opacity: f32,
+    @location(3) multiply_color: vec3<f32>,
+    @location(4) screen_color: vec3<f32>,
+};
+
+struct MaskVertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) clip_coord: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_mask: MaskUniform;
+
+@group(1) @binding(0)
+var t_color: texture_2d<f32>;
+@group(1) @binding(1)
+var s_linear: sampler;
 
 @vertex
 fn vs_mask(v: VertexIn) -> MaskVertexOut {
     var out: MaskVertexOut;
     let clip = u_mask.mvp * vec4<f32>(v.position, 0.0, 1.0);
     out.clip_pos = clip;
-    out.uv = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
-    out.ndc_pos = clip.xy;
+    out.uv = v.uv;
+    out.clip_coord = clip;
     return out;
 }
 
 @fragment
 fn fs_mask(in: MaskVertexOut) -> @location(0) vec4<f32> {
-    let inside = step(u_mask.clip_bounds.x, in.ndc_pos.x)
-        * step(in.ndc_pos.x, u_mask.clip_bounds.z)
-        * step(u_mask.clip_bounds.y, in.ndc_pos.y)
-        * step(in.ndc_pos.y, u_mask.clip_bounds.w);
+    let pos = in.clip_coord.xy / in.clip_coord.w;
+    let inside = step(u_mask.clip_bounds.x, pos.x)
+        * step(u_mask.clip_bounds.y, pos.y)
+        * step(pos.x, u_mask.clip_bounds.z)
+        * step(pos.y, u_mask.clip_bounds.w);
     let alpha = textureSample(t_color, s_linear, in.uv).a * inside;
     return u_mask.channel_flag * alpha;
 }
@@ -242,6 +259,7 @@ pub struct Live2DRenderer {
     index_buffer: wgpu::Buffer,
     index_capacity: usize,
     vertex_scratch: Vec<u8>,
+    mesh_vertex_tmp: Vec<u8>,
     index_scratch: Vec<u8>,
     draw_slices: Vec<Option<DrawSlice>>,
     drawable_infos: Vec<DrawableInfo>,
@@ -312,9 +330,13 @@ impl Live2DRenderer {
         let device = gpu.device();
         let queue = gpu.queue();
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("frame-rust live2d shader"),
-            source: wgpu::ShaderSource::Wgsl(LIVE2D_WGSL.into()),
+        let draw_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("frame-rust live2d draw shader"),
+            source: wgpu::ShaderSource::Wgsl(LIVE2D_DRAW_WGSL.into()),
+        });
+        let mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("frame-rust live2d mask shader"),
+            source: wgpu::ShaderSource::Wgsl(LIVE2D_MASK_WGSL.into()),
         });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -563,13 +585,13 @@ impl Live2DRenderer {
             label: Some("live2d mask pipeline"),
             layout: Some(&mask_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &mask_shader,
                 entry_point: Some("vs_mask"),
                 buffers: &[Some(vertex_layout.clone())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &mask_shader,
                 entry_point: Some("fs_mask"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -619,7 +641,7 @@ impl Live2DRenderer {
         let pipelines_unmasked = blend_modes.map(|mode| {
             create_drawable_pipeline(
                 device,
-                &shader,
+                &draw_shader,
                 &unmasked_pl,
                 &vertex_layout,
                 target_format,
@@ -630,7 +652,7 @@ impl Live2DRenderer {
         let pipelines_masked = blend_modes.map(|mode| {
             create_drawable_pipeline(
                 device,
-                &shader,
+                &draw_shader,
                 &masked_pl,
                 &vertex_layout,
                 target_format,
@@ -684,6 +706,7 @@ impl Live2DRenderer {
             index_buffer,
             index_capacity,
             vertex_scratch: Vec::with_capacity(vertex_capacity),
+            mesh_vertex_tmp: Vec::with_capacity(16 * 1024),
             index_scratch: Vec::with_capacity(index_capacity),
             draw_slices: Vec::with_capacity(drawable_count),
             drawable_infos: Vec::with_capacity(drawable_count),
@@ -752,6 +775,28 @@ impl Live2DRenderer {
                     self.next_tap_idx = self.next_tap_idx.wrapping_add(1);
                     self.tap_motions.get(idx)
                 })
+        } else if self.model.runtime().model().hit_areas().is_empty() {
+            // Models without explicit HitAreas (e.g. wanko_touch): trigger tap motion if click hits any visible mesh.
+            let hit_any = self.model.runtime().meshes().iter().any(|m| {
+                m.opacity() > 0.05 && {
+                    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for v in m.vertices() {
+                        let [vx, vy] = v.position();
+                        x0 = x0.min(vx);
+                        y0 = y0.min(vy);
+                        x1 = x1.max(vx);
+                        y1 = y1.max(vy);
+                    }
+                    model_x >= x0 && model_x <= x1 && model_y >= y0 && model_y <= y1
+                }
+            });
+            if hit_any {
+                let idx = self.next_tap_idx % self.tap_motions.len();
+                self.next_tap_idx = self.next_tap_idx.wrapping_add(1);
+                self.tap_motions.get(idx)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -822,7 +867,9 @@ impl Live2DRenderer {
                 continue;
             }
             let vertex_offset = self.vertex_scratch.len() as u64;
-            encode_vertices_from_drawable(mesh, &mut self.vertex_scratch);
+            // Note: `encode_vertices_from_drawable` clears its target Vec before writing.
+            encode_vertices_from_drawable(mesh, &mut self.mesh_vertex_tmp);
+            self.vertex_scratch.extend_from_slice(&self.mesh_vertex_tmp);
 
             // Pad index offset to 4 bytes (required by wgpu COPY_BUFFER_ALIGNMENT / index alignment).
             while !self.index_scratch.len().is_multiple_of(4) {

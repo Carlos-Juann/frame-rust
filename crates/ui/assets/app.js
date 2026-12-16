@@ -189,7 +189,7 @@
       mediaOnly: false,
       customizableOnly: false,
       hideAnime: false,
-      types: new Set(WE_TYPES),
+      types: new Set(LIB_TYPES),
       ratings: new Set(WE_RATINGS),
       tags: new Set(), // empty = all tags allowed
     },
@@ -562,7 +562,7 @@
       f.mediaOnly ||
       f.customizableOnly ||
       f.hideAnime ||
-      f.types.size < WE_TYPES.length ||
+      f.types.size < LIB_TYPES.length ||
       f.ratings.size < WE_RATINGS.length ||
       f.tags.size > 0
     );
@@ -2650,7 +2650,7 @@
         mediaOnly: false,
         customizableOnly: false,
         hideAnime: false,
-        types: new Set(WE_TYPES),
+        types: new Set(LIB_TYPES),
         ratings: new Set(WE_RATINGS),
         tags: new Set(),
       };

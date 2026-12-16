@@ -93,7 +93,16 @@ pub fn extract_wallpaper_archive_into(
     // `scan_wallpaper_library` discovers it cleanly under `downloads/`.
     let title = derive_title(stem, &found.rel_entry);
     if !dest_dir.join("project.json").is_file() {
-        let preview_rel = find_preview_image(&dest_dir);
+        let mut preview_rel = find_preview_image(&dest_dir);
+        if preview_rel.is_none()
+            && found.we_type == "live2d"
+            && render_live2d_preview_thumbnail(
+                &dest_dir.join(&found.rel_entry),
+                &dest_dir.join("preview.png"),
+            )
+        {
+            preview_rel = Some("preview.png".to_string());
+        }
         write_wrapper_project_json(
             &dest_dir,
             &title,
@@ -448,6 +457,44 @@ fn fnv1a_hash_str(s: &str) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
+}
+
+/// Renders an offscreen `640×360` preview PNG for an imported Live2D model using the
+/// companion `frame-tools.exe` binary (windowless). Returns `true` if `out_png` was created.
+fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Some(tools_exe) = locate_frame_tools_exe() else {
+        return false;
+    };
+    let status = std::process::Command::new(tools_exe)
+        .arg("render-live2d")
+        .arg(model3_path)
+        .arg("--out")
+        .arg(out_png)
+        .arg("--width")
+        .arg("640")
+        .arg("--height")
+        .arg("360")
+        .arg("--time")
+        .arg("0.5")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    status.is_ok_and(|s| s.success()) && out_png.is_file()
+}
+
+fn locate_frame_tools_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [
+        dir.join("frame-tools.exe"),
+        dir.join("bin").join("frame-tools.exe"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
 }
 
 #[cfg(test)]
