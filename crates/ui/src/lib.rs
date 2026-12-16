@@ -4,6 +4,7 @@
 //! isolated background wallpaper worker supervisor.
 
 pub mod app;
+pub mod archive;
 pub mod autostart;
 pub mod catalog;
 pub mod hotkeys;

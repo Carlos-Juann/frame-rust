@@ -1335,6 +1335,21 @@ impl UiApp {
                     }
                     let target = if chosen.is_dir() {
                         chosen
+                    } else if crate::archive::is_supported_archive(&chosen) {
+                        match crate::archive::extract_wallpaper_archive(&chosen) {
+                            Ok(extracted) => {
+                                last_name = extracted.title;
+                                added += 1;
+                                continue;
+                            }
+                            Err(err) => {
+                                self.push_state_to_ui(Some(UiToast {
+                                    kind: "err".into(),
+                                    message: err,
+                                }));
+                                continue;
+                            }
+                        }
                     } else {
                         let ext = chosen
                             .extension()
@@ -1690,6 +1705,27 @@ impl UiApp {
             UiRequest::ImportWallpaperFile => {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
                 if let Some(chosen) = pick_wallpaper_file_dialog(owner) {
+                    if crate::archive::is_supported_archive(&chosen) {
+                        match crate::archive::extract_wallpaper_archive(&chosen) {
+                            Ok(extracted) => {
+                                self.rescan_library();
+                                self.push_state_to_ui(Some(UiToast {
+                                    kind: "ok".into(),
+                                    message: format!(
+                                        "Extracted {} ({}) into library",
+                                        extracted.title, extracted.kind_label
+                                    ),
+                                }));
+                            }
+                            Err(err) => {
+                                self.push_state_to_ui(Some(UiToast {
+                                    kind: "err".into(),
+                                    message: err,
+                                }));
+                            }
+                        }
+                        return;
+                    }
                     // If user picked `project.json` or `scene.pkg` inside a wallpaper folder, import the parent folder.
                     let import_target =
                         if chosen

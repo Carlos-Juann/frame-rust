@@ -393,7 +393,7 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
     let title_wide = encode_wide("Import Wallpaper File");
     let f_all_n = encode_wide("All Supported Wallpapers");
     let f_all_s = encode_wide(
-        "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json",
+        "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json;*.zip;*.7z",
     );
     let f_vid_n = encode_wide("Video & GIF (*.mp4, *.mkv, *.webm, *.gif)");
     let f_vid_s = encode_wide("*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif");
@@ -405,6 +405,8 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
     let f_scn_s = encode_wide("project.json;*.pkg;scene.json");
     let f_l2d_n = encode_wide("Live2D Cubism Model (*.model3.json)");
     let f_l2d_s = encode_wide("*.model3.json");
+    let f_arc_n = encode_wide("Wallpaper & Live2D Archives (*.zip, *.7z)");
+    let f_arc_s = encode_wide("*.zip;*.7z");
 
     let filters = [
         COMDLG_FILTERSPEC {
@@ -430,6 +432,10 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
         COMDLG_FILTERSPEC {
             pszName: PCWSTR::from_raw(f_l2d_n.as_ptr()),
             pszSpec: PCWSTR::from_raw(f_l2d_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_arc_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_arc_s.as_ptr()),
         },
     ];
 
