@@ -13,20 +13,27 @@
       AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
-    <!-- Cleanly close running frame-rust UI and wallpaper workers during manual or automatic MSI upgrades -->
+    <!-- Suppress Windows Restart Manager's redundant "Files in Use" OK dialogs; CloseApplication handles clean shutdown silently -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
+    <!-- Cleanly close running frame-rust UI and wallpaper workers without nagging prompts -->
     <util:CloseApplication
       Id="CloseFrameRust"
       Target="frame-rust.exe"
       CloseMessage="yes"
+      EndSessionMessage="yes"
       TerminateProcess="1"
-      Timeout="5"
+      Timeout="2"
+      PromptToContinue="no"
       RebootPrompt="no" />
     <util:CloseApplication
       Id="CloseFrameTools"
       Target="frame-tools.exe"
       CloseMessage="yes"
+      EndSessionMessage="yes"
       TerminateProcess="1"
-      Timeout="3"
+      Timeout="2"
+      PromptToContinue="no"
       RebootPrompt="no" />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -101,8 +108,8 @@
       <ComponentGroupRef Id="Shortcuts" />
     </Feature>
 
-    <!-- Full native Windows Installer Setup Wizard (Welcome, License, Destination Folder, Progress, Finish) -->
-    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <!-- Streamlined 1-screen native Windows Installer (License + Install -> Progress -> Finish) -->
+    <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="installer\license.rtf" />
 
     <!-- Optional "Launch frame-rust" checkbox on the Finish dialog -->
