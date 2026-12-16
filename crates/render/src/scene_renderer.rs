@@ -1808,6 +1808,7 @@ impl SceneRenderer {
                         .unwrap_or(true)
                 });
                 let is_passthrough_local_compose = is_compose_object(obj)
+                    && obj.copybackground != Some(false)
                     && obj
                         .config
                         .as_ref()
@@ -3329,12 +3330,13 @@ impl SceneRenderer {
                             capture_scene_into = Some(Arc::clone(&ping_a));
                         }
                     } else if is_compose {
-                        let is_passthrough = obj
-                            .config
-                            .as_ref()
-                            .and_then(|c| c.get("passthrough"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let is_passthrough = obj.copybackground != Some(false)
+                            && obj
+                                .config
+                                .as_ref()
+                                .and_then(|c| c.get("passthrough"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
                         if is_passthrough
                             && let Some(srt) = scene_rt.as_ref()
                             && let Ok((vs_meta, fs_meta)) = translate_we_shader_pair(

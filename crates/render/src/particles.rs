@@ -756,6 +756,11 @@ impl ParticleCustomShader {
                             length,
                             min_length,
                             max_length,
+                        }
+                        | RendererKind::RopeTrail {
+                            length,
+                            min_length,
+                            max_length,
                         } => [length, max_length, min_length, 0.0],
                         RendererKind::Sprite => [0.0, 1.0, 0.0, 0.0],
                     };
@@ -886,6 +891,13 @@ enum EmitterKind {
 enum RendererKind {
     Sprite,
     SpriteTrail {
+        length: f32,
+        min_length: f32,
+        max_length: f32,
+    },
+    /// Ribbon/rope trail (`ropetrail` / `rope`) where `length` is trail duration in seconds
+    /// (`world_length = speed * length`), NOT a multiplier on `half_size * tex_aspect`.
+    RopeTrail {
         length: f32,
         min_length: f32,
         max_length: f32,
@@ -1298,7 +1310,10 @@ impl ParticleLayer {
             &texture,
             fallback_white,
             !sprite_uv_frames.is_empty(),
-            matches!(renderer_kind, RendererKind::SpriteTrail { .. }),
+            matches!(
+                renderer_kind,
+                RendererKind::SpriteTrail { .. } | RendererKind::RopeTrail { .. }
+            ),
             max_count,
             target_format,
             blend,
@@ -1749,6 +1764,25 @@ impl ParticleLayer {
                         .min(max_length)
                         .max(min_length.max(1.0));
                     (dx, dy, half_size, half_size * up_scale * self.tex_aspect)
+                }
+                RendererKind::RopeTrail {
+                    length,
+                    min_length,
+                    max_length,
+                } => {
+                    let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
+                    let (dx, dy) = if raw_speed > 1e-3 {
+                        (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    // WE `ropetrail`/`rope` `length` is trail duration in seconds, so world-space
+                    // trail length is `eff_speed * length` (half-length `0.5 * eff_speed * length`),
+                    // clamped by `[min_length, max_length]` in world units.
+                    let eff_speed = raw_speed * self.speed_mult.max(0.01);
+                    let world_len = (eff_speed * length).clamp(min_length, max_length);
+                    let half_len = (0.5 * world_len).max(half_size);
+                    (dx, dy, half_size, half_len)
                 }
             };
 
@@ -2278,14 +2312,21 @@ fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
 
 fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
     for r in entries {
-        if r.name.eq_ignore_ascii_case("spritetrail")
-            || r.name.eq_ignore_ascii_case("rope")
-            || r.name.eq_ignore_ascii_case("ropetrail")
-        {
+        if r.name.eq_ignore_ascii_case("spritetrail") {
             let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
             let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
             let max_length = r.get_f32("maxlength").unwrap_or(100.0).max(1.0);
             return RendererKind::SpriteTrail {
+                length,
+                min_length,
+                max_length,
+            };
+        }
+        if r.name.eq_ignore_ascii_case("rope") || r.name.eq_ignore_ascii_case("ropetrail") {
+            let length = r.get_f32("length").unwrap_or(0.5).max(0.01);
+            let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
+            let max_length = r.get_f32("maxlength").unwrap_or(256.0).max(1.0);
+            return RendererKind::RopeTrail {
                 length,
                 min_length,
                 max_length,

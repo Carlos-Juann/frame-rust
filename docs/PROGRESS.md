@@ -4,6 +4,9 @@
 - **`v2.0.3` Released** — Scene timeline keyframe animations (`c0..c3` cubic Bezier), hidden (`visible: false`) SceneScript controller support, and Steam Workshop Preset (`dependency` + `preset`) support.
 
 ## Completed
+  - **Compose `copybackground: false` & `ropetrail` Particle Length Fixes (`crates/render/src/{scene_renderer,particles}.rs`)**:
+    - Respected `obj.copybackground == Some(false)` on local `passthrough` composition layers so transparent effect layers (e.g. `3299228616` `Bar 3` with `scroll`) start transparent instead of capturing and scrolling a cutout of the underlying background.
+    - Separated `RendererKind::RopeTrail` (`ropetrail`/`rope`) from `SpriteTrail` so `length` is evaluated as trail duration in seconds (`0.5 * eff_speed * length`) instead of multiplying by `half_size * tex_aspect`, eliminating screen-spanning laser-line shooting stars on `3299228616` (`Shooting_Star_01`).
   - **Scene Timeline Keyframes, Hidden Script Controllers & Workshop Presets (`crates/render/src/{timeline,scene_renderer}.rs`, `crates/scene/src/{project,library,scene}.rs`, `crates/tools/src/{phase3,phase4b,phase5}.rs`)**:
     - Implemented clean-room multi-channel (`c0..c3`) cubic Bezier timeline keyframe evaluator (`TimelineTrack`: `loop`, `mirror`, `single`, `wraploop`, `relative`) wired into `Image`, `Model3D`, `Text`, `Particle`, and shader `constantshadervalues` — unfreezing timeline-animated Workshop scenes (`3477054430` `mc-stars` starry sky went from `MAE=0.000` frozen to live rotation, `3846170330` animated effect alpha).
     - Preserved hidden (`visible: false`) SceneScript controller objects via zero-GPU `SceneNode::ScriptController` and allowed layers with scripted/animated `visible` to remain loaded, unfreezing controller-driven scenes (`3444535389` *Cat and bee-SYKM* went from `MAE=0.000` frozen to `RMSE=6.310` live bee flight & cat tracking).
