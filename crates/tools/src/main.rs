@@ -1,6 +1,7 @@
 //! Developer CLI utilities (desktop embedding probes, GPU swapchain
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
+mod live2d;
 mod phase3;
 mod phase4a;
 mod phase4b;
@@ -65,6 +66,8 @@ fn main() -> ExitCode {
         "render-scene" => phase4b::cmd_render_scene(&args[1..]),
         "compare" => phase4b::cmd_compare(&args[1..]),
         "run-scene" => phase4b::cmd_run_scene(&args[1..]),
+        "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
+        "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
         "run-web" => phase3::cmd_run_web(&args[1..]),
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         "probe-audio" => cmd_probe_audio(&args[1..]),

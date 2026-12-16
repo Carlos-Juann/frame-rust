@@ -75,6 +75,8 @@ pub enum WallpaperType {
     Application,
     /// User-saved preset referencing another wallpaper.
     Preset,
+    /// Native Live2D Cubism 3/4/5 model wallpaper (`*.model3.json`).
+    Live2D,
     /// Unrecognized `type` value preserved for forward compatibility.
     Other(String),
 }
@@ -89,6 +91,7 @@ impl WallpaperType {
             "web" => Self::Web,
             "application" => Self::Application,
             "preset" => Self::Preset,
+            "live2d" => Self::Live2D,
             _ => Self::Other(raw.to_string()),
         }
     }
@@ -198,6 +201,14 @@ impl WallpaperProject {
         if matches!(parsed, WallpaperType::Other(ref s) if s.trim().is_empty()) {
             if self.preset_target().is_some() || !self.preset_overrides().is_empty() {
                 return WallpaperType::Preset;
+            }
+            if self
+                .file
+                .trim()
+                .to_ascii_lowercase()
+                .ends_with(".model3.json")
+            {
+                return WallpaperType::Live2D;
             }
             let ext = Path::new(self.file.trim())
                 .extension()
@@ -352,6 +363,12 @@ fn infer_dir_entry(dir: &Path) -> Option<(&'static str, String)> {
         })
     {
         return Some(("scene", pkg.clone()));
+    }
+    if let Some(model3) = entries
+        .iter()
+        .find(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+    {
+        return Some(("live2d", model3.clone()));
     }
     if let Some(scene) = entries
         .iter()

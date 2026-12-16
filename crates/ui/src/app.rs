@@ -1351,23 +1351,25 @@ impl UiApp {
                                 .parent()
                                 .map(std::path::Path::to_path_buf)
                                 .unwrap_or(chosen)
-                        } else if matches!(
-                            ext.as_str(),
-                            "mp4"
-                                | "mkv"
-                                | "webm"
-                                | "mov"
-                                | "avi"
-                                | "gif"
-                                | "png"
-                                | "jpg"
-                                | "jpeg"
-                                | "webp"
-                                | "bmp"
-                                | "html"
-                                | "htm"
-                                | "exe"
-                        ) {
+                        } else if fname.ends_with(".model3.json")
+                            || matches!(
+                                ext.as_str(),
+                                "mp4"
+                                    | "mkv"
+                                    | "webm"
+                                    | "mov"
+                                    | "avi"
+                                    | "gif"
+                                    | "png"
+                                    | "jpg"
+                                    | "jpeg"
+                                    | "webp"
+                                    | "bmp"
+                                    | "html"
+                                    | "htm"
+                                    | "exe"
+                            )
+                        {
                             chosen
                         } else {
                             continue;

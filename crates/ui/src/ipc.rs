@@ -696,11 +696,20 @@ fn imported_path_to_ui(
                 frame_scene::WallpaperType::Video => "Video",
                 frame_scene::WallpaperType::Web => "Web",
                 frame_scene::WallpaperType::Application => "Application",
+                frame_scene::WallpaperType::Live2D => "Live2D",
                 _ => "Scene",
             })
             .unwrap_or_else(|| {
                 if path.join("index.html").is_file() {
                     "Web"
+                } else if std::fs::read_dir(path).ok().is_some_and(|mut rd| {
+                    rd.any(|e| {
+                        e.ok()
+                            .and_then(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
+                            .is_some_and(|n| n.ends_with(".model3.json"))
+                    })
+                }) {
+                    "Live2D"
                 } else {
                     "Scene"
                 }
@@ -774,19 +783,35 @@ fn imported_path_to_ui(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (wallpaper_type, is_previewable_image) = match ext.as_str() {
-        "mp4" | "mkv" | "webm" | "mov" | "avi" => ("Video", false),
-        "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => ("Video", true),
-        "html" | "htm" => ("Web", false),
-        "exe" => ("Application", false),
-        "pkg" | "json" => ("Scene", false),
-        _ => return None,
+    let is_live2d = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model3.json"));
+    let (wallpaper_type, is_previewable_image) = if is_live2d {
+        ("Live2D", false)
+    } else {
+        match ext.as_str() {
+            "mp4" | "mkv" | "webm" | "mov" | "avi" => ("Video", false),
+            "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => ("Video", true),
+            "html" | "htm" => ("Web", false),
+            "exe" => ("Application", false),
+            "pkg" | "json" => ("Scene", false),
+            _ => return None,
+        }
     };
-    let title = path
+    let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("Imported")
-        .to_string();
+        .unwrap_or("Imported");
+    let title = if is_live2d {
+        raw_stem
+            .strip_suffix(".model3")
+            .or_else(|| raw_stem.strip_suffix(".MODEL3"))
+            .unwrap_or(raw_stem)
+            .to_string()
+    } else {
+        raw_stem.to_string()
+    };
     let (preview_url, preview_thumb_url, preview_is_animated) = if is_previewable_image {
         previews.insert(key.to_string(), path.to_path_buf());
         let (full, thumb, anim) = format_preview_urls(key, path);

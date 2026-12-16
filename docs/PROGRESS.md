@@ -1,9 +1,14 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.0.3` Released** — Scene timeline keyframe animations (`c0..c3` cubic Bezier), hidden (`visible: false`) SceneScript controller support, and Steam Workshop Preset (`dependency` + `preset`) support.
+- **`v2.0.3` + Native Live2D & README Upgrade** — Implemented native Live2D Cubism 3/4/5 support (`mocari 0.4.3` MIT + `wgpu 31` renderer, addressing GitHub Issue #1) and upgraded `README.md` with UI screenshot and end-user-first install flow.
 
 ## Completed
+  - **Native Live2D Cubism 3/4/5 Support (`crates/render/src/live2d.rs`, `crates/scene/src/{project,library}.rs`, `crates/tools/src/{live2d,main,phase5}.rs`, `crates/ui/src/{ipc,window,app}.rs`, `crates/ui/assets/{app.js,index.html}`)**:
+    - Added `mocari = { version = "0.4.3", default-features = false }` (MIT, `#![forbid(unsafe_code)]`, zero duplicate `wgpu` crates, zero proprietary Cubism SDK binaries) and built a native `wgpu 31` `Live2DRenderer` supporting premultiplied `Normal`/`Additive`/`Multiplicative` blend modes, 4-channel RGBA clipping mask atlas (`1024×1024`, normal & inverted masks), aspect-correct `Contain`/`Cover`/`Stretch` projection, procedural `EyeBlink`, `Breath`, `LookAt` cursor tracking, `Physics3`, `Pose3`, auto-looping `Idle` motions, and click hit-area tap motions.
+    - Added `WallpaperType::Live2D`, `frame-tools run-live2d`, `frame-tools render-live2d`, unified `run-wallpaper` dispatch, and `frame-ui` `.model3.json` file-picker / folder / Drag & Drop import + `Live2D` Library filter + Display alignment/speed controls.
+  - **End-User `README.md` Upgrade (`README.md`, `docs/assets/screenshot-ui.png`)**:
+    - Embedded the Windows 11 `frame-rust` UI screenshot immediately after the intro paragraph, added a dynamic latest-release badge and top-level **Download & Install** section, updated verified shader coverage to `488/488 (100%)`, documented Live2D support, and moved developer CLI/architecture into a clean collapsible section.
   - **Interactive Pointer Tracking, `cursorripple` Simulation & `cursorEnter`/`cursorLeave` (`crates/render/src/scene_renderer.rs`, `crates/scene/src/material.rs`, `crates/script/src/preamble.rs`, `crates/tools/src/phase4b.rs`)**:
     - Fixed `g_PointerPosition` screen-space Y orientation (`[mouse_x, mouse_y]`), tracked `g_PointerPositionLast` across frames, wired `g_PointerState` (live left-button down + click pulse), `g_Frametime`, and `g_EffectTextureProjectionMatrix` / `g_EffectTextureProjectionMatrixInverse` via `Mat4::invert`.
     - Added `EffectFboSpec.fit` (`fit: 512`) and automatic persistent dedicated FBO allocation for stateful temporal effects (`cursorripple` ping-pong buffers), visually verified with a V-shaped water wake on `3299228616` (`RMSE = 6.648, Max = 238`).

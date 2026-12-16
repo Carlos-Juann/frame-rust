@@ -710,6 +710,7 @@ dependencies = [
  "frame-scene",
  "frame-script",
  "image",
+ "mocari",
  "naga",
  "pollster",
  "raw-window-handle",
@@ -1554,6 +1555,19 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "mocari"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9efa6757e0c91e908a31c2a41b2e5ea13bd9b290a1a8aaa5dd2a4fdec5129619"
+dependencies = [
+ "image",
+ "png",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -19,8 +19,8 @@ use frame_desktop_host::{
 use frame_scene::{AppSettings, WallpaperProject, WallpaperType, scan_wallpaper_library};
 
 use crate::{
-    cmd_run_video, has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, phase3,
-    phase4b,
+    cmd_run_video, has_flag, install_ctrlc_flag, live2d, parse_opt_u64_flag, parse_str_flag,
+    phase3, phase4b,
 };
 
 /// `frame-tools list-library [--extra-dir <path>] [--type scene|video|web|application]`
@@ -398,6 +398,17 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             forward_common_flags(flag_args, &mut fwd);
             cmd_run_app(&fwd)
         }
+        WallpaperType::Live2D => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            live2d::cmd_run_live2d(&fwd)
+        }
         other => Err(format!(
             "unsupported wallpaper type `{other:?}` for `{}`",
             resolved_path.display()
@@ -517,6 +528,13 @@ fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
             "cannot detect wallpaper type in directory `{}` (no scene/web/video/application files found)",
             path.display()
         ));
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+    {
+        return Ok(WallpaperType::Live2D);
     }
     let ext = path
         .extension()

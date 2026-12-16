@@ -6637,6 +6637,58 @@ impl SceneMonitorSurface {
         }
         Ok(())
     }
+
+    /// Presents one Live2D frame onto this monitor's swapchain.
+    pub fn render_live2d_frame(
+        &self,
+        gpu: &GpuContext,
+        renderer: &mut crate::live2d::Live2DRenderer,
+    ) -> Result<()> {
+        let (frame, reconfigure_after_present) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.reconfigure(gpu);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+                    }
+                    wgpu::CurrentSurfaceTexture::Outdated => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Outdated));
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost));
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        return Err(RenderError::SurfaceAcquire(
+                            SurfaceAcquireFailure::Validation,
+                        ));
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(RenderError::SurfaceAcquire(
+                    SurfaceAcquireFailure::Validation,
+                ));
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.render_to_view(gpu, &view, self.config.width, self.config.height);
+        gpu.queue().present(frame);
+        if reconfigure_after_present {
+            self.reconfigure(gpu);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]

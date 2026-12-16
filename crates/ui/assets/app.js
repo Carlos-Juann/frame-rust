@@ -2,6 +2,7 @@
   "use strict";
 
   const WE_TYPES = ["Scene", "Video", "Web", "Application"];
+  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   const WE_RESOLUTIONS = [
     "1920 x 1080",
@@ -453,7 +454,7 @@
     // 1. Installed Filter Drawer checkboxes
     const libTypesEl = document.getElementById("lib-f-types");
     libTypesEl.innerHTML = "";
-    for (const t of WE_TYPES) {
+    for (const t of LIB_TYPES) {
       libTypesEl.appendChild(makeCheckbox(t, state.libFilters.types.has(t), (checked) => {
         if (checked) state.libFilters.types.add(t); else state.libFilters.types.delete(t);
         updateFilterBadges();
@@ -1885,7 +1886,10 @@
   function renderWallpaperDisplayControl(wp) {
     const card = document.getElementById("wp-display-card");
     if (!card) return;
-    const supportsDisplay = wp.wallpaperType === "Scene" || wp.wallpaperType === "Video";
+    const supportsDisplay =
+      wp.wallpaperType === "Scene" ||
+      wp.wallpaperType === "Video" ||
+      wp.wallpaperType === "Live2D";
     card.hidden = !supportsDisplay;
     if (!supportsDisplay) return;
 

@@ -403,6 +403,8 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
     let f_web_s = encode_wide("*.html;*.htm;*.exe");
     let f_scn_n = encode_wide("Wallpaper Engine Scene (project.json, *.pkg)");
     let f_scn_s = encode_wide("project.json;*.pkg;scene.json");
+    let f_l2d_n = encode_wide("Live2D Cubism Model (*.model3.json)");
+    let f_l2d_s = encode_wide("*.model3.json");
 
     let filters = [
         COMDLG_FILTERSPEC {
@@ -424,6 +426,10 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
         COMDLG_FILTERSPEC {
             pszName: PCWSTR::from_raw(f_scn_n.as_ptr()),
             pszSpec: PCWSTR::from_raw(f_scn_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_l2d_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_l2d_s.as_ptr()),
         },
     ];
 
