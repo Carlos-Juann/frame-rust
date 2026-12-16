@@ -411,8 +411,18 @@ impl AppSettings {
             .unwrap_or_default()
     }
 
+    /// Returns the saved per-wallpaper display override only if the user explicitly configured one.
+    #[must_use]
+    pub fn explicit_display_override_for_path(
+        &self,
+        wallpaper_path: &Path,
+    ) -> Option<WallpaperDisplayOverride> {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.wallpaper_display.get(&key).cloned()
+    }
+
     /// Saves per-wallpaper alignment (`"cover"|"contain"|"stretch"|"center"`) and playback speed
-    /// (`0.25..=2.0`) override, removing the entry when reset back to defaults.
+    /// (`0.25..=2.0`) override.
     pub fn set_display_override_for_path(
         &mut self,
         wallpaper_path: &Path,
@@ -426,17 +436,13 @@ impl AppSettings {
         } else {
             1.0
         };
-        if norm_align == "cover" && (clamped_speed - 1.0).abs() < 0.005 {
-            self.wallpaper_display.remove(&key);
-        } else {
-            self.wallpaper_display.insert(
-                key,
-                WallpaperDisplayOverride {
-                    alignment: norm_align,
-                    playback_speed: clamped_speed,
-                },
-            );
-        }
+        self.wallpaper_display.insert(
+            key,
+            WallpaperDisplayOverride {
+                alignment: norm_align,
+                playback_speed: clamped_speed,
+            },
+        );
     }
 
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
@@ -700,6 +706,8 @@ mod tests {
         assert!(cfg.active_playlist_id.is_none());
 
         cfg.set_display_override_for_path(wp, "cover", 1.0);
-        assert!(cfg.wallpaper_display.is_empty());
+        let explicit = cfg.explicit_display_override_for_path(wp).unwrap();
+        assert_eq!(explicit.alignment, "cover");
+        assert!((explicit.playback_speed - 1.0).abs() < 1e-5);
     }
 }

@@ -80,6 +80,36 @@ fn resolve_clear_color(
     [0.09, 0.11, 0.14]
 }
 
+fn resolve_bg_image(
+    input: &Path,
+    project: Option<&WallpaperProject>,
+    settings: &AppSettings,
+) -> Option<PathBuf> {
+    let overrides = settings.property_overrides_for_path(input);
+    let raw = overrides
+        .get("backgroundimage")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            project
+                .and_then(|p| p.all_properties().get("backgroundimage"))
+                .and_then(|pr| pr.value.as_str())
+        })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_file() {
+        return Some(p);
+    }
+    let rel = if input.is_dir() {
+        input.join(trimmed)
+    } else {
+        input.parent().map(|d| d.join(trimmed)).unwrap_or(p)
+    };
+    rel.is_file().then_some(rel)
+}
+
 /// `frame-tools render-live2d <model3-or-dir> --out <out.png> [--width 1920] [--height 1080] [--time 0.0]`
 pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
     let input = args
@@ -102,6 +132,7 @@ pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
     let (model3_path, project) = resolve_model3_path(&input)?;
     let settings = AppSettings::load_or_default(&AppSettings::default_path()).unwrap_or_default();
     let clear_color = resolve_clear_color(&input, project.as_ref(), &settings);
+    let bg_image = resolve_bg_image(&input, project.as_ref(), &settings);
 
     let gpu_cfg = GpuContextConfig {
         backend: GraphicsBackendPreference::Dx12,
@@ -113,8 +144,9 @@ pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
     let gpu = GpuContext::new(instance, None, gpu_cfg).map_err(|e| e.to_string())?;
 
     let t0 = Instant::now();
-    let mut renderer = Live2DRenderer::load_offscreen(&gpu, &model3_path, clear_color)
-        .map_err(|e| e.to_string())?;
+    let mut renderer =
+        Live2DRenderer::load_offscreen(&gpu, &model3_path, clear_color, bg_image.as_deref())
+            .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if time_sec > 0.0 {
@@ -161,6 +193,7 @@ impl Live2DRenderBundle {
         gpu_cfg: GpuContextConfig,
         model3_path: &Path,
         clear_color: [f32; 3],
+        bg_image: Option<&Path>,
         alignment: SceneAlignment,
     ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
@@ -198,8 +231,9 @@ impl Live2DRenderBundle {
             surfaces.insert(dev, ms);
         }
 
-        let mut renderer = Live2DRenderer::load(&gpu, model3_path, target_format, clear_color)
-            .map_err(|e| e.to_string())?;
+        let mut renderer =
+            Live2DRenderer::load(&gpu, model3_path, target_format, clear_color, bg_image)
+                .map_err(|e| e.to_string())?;
         renderer.set_alignment(alignment);
 
         Ok(Self {
@@ -272,8 +306,13 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     let saved_settings =
         AppSettings::load_or_default(&AppSettings::default_path()).unwrap_or_default();
     let clear_color = resolve_clear_color(&input, project.as_ref(), &saved_settings);
-    let disp = saved_settings.display_override_for_path(&input);
-    let alignment = SceneAlignment::parse(&disp.alignment);
+    let bg_image = resolve_bg_image(&input, project.as_ref(), &saved_settings);
+    // Live2D characters default to `Contain` (full character framed, never zoomed 1.78×)
+    // unless the user explicitly selects another alignment override.
+    let alignment = saved_settings
+        .explicit_display_override_for_path(&input)
+        .map(|disp| SceneAlignment::parse(&disp.alignment))
+        .unwrap_or(SceneAlignment::Contain);
 
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
@@ -306,8 +345,14 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         allow_software_fallback: false,
     };
 
-    let mut bundle =
-        Live2DRenderBundle::build(&host, gpu_cfg, &model3_path, clear_color, alignment)?;
+    let mut bundle = Live2DRenderBundle::build(
+        &host,
+        gpu_cfg,
+        &model3_path,
+        clear_color,
+        bg_image.as_deref(),
+        alignment,
+    )?;
     let title = project
         .as_ref()
         .map(|p| p.title.trim())
@@ -389,6 +434,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                             gpu_cfg,
                             &model3_path,
                             clear_color,
+                            bg_image.as_deref(),
                             alignment,
                         )?;
                     }
@@ -465,8 +511,14 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
             }
         }
         if need_rebuild {
-            bundle =
-                Live2DRenderBundle::build(&host, gpu_cfg, &model3_path, clear_color, alignment)?;
+            bundle = Live2DRenderBundle::build(
+                &host,
+                gpu_cfg,
+                &model3_path,
+                clear_color,
+                bg_image.as_deref(),
+                alignment,
+            )?;
         }
 
         let wait_ms = frame_period

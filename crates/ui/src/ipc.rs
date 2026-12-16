@@ -868,7 +868,15 @@ fn wallpaper_entry_to_ui(
 
     let overrides = settings.property_overrides_for_path(&entry.dir);
     let audio_ov = settings.audio_override_for_path(&entry.dir);
-    let disp = settings.display_override_for_path(&entry.dir);
+    let disp = settings
+        .explicit_display_override_for_path(&entry.dir)
+        .unwrap_or_else(|| {
+            let mut d = frame_scene::WallpaperDisplayOverride::default();
+            if entry.wallpaper_type == frame_scene::WallpaperType::Live2D {
+                d.alignment = "contain".to_string();
+            }
+            d
+        });
     let description = entry
         .project
         .description

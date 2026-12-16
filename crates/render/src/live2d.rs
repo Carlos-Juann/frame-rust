@@ -5,16 +5,19 @@
 //! - Cubism art-mesh deformation, draw order sorting, and multiply/screen tints
 //! - Premultiplied-alpha `Normal`, `Additive`, and `Multiplicative` blend modes
 //! - 4-channel RGBA clipping mask atlas (normal & inverted masks)
-//! - Procedural `EyeBlink`, `Breath`, `LookAt` (cursor head/eye tracking),
-//!   `Physics3`, `Pose3`, auto-looping `Idle` motions, and tap hit-area motions.
+//! - Smart bounding-box centering & framing (`Contain` default so models are never clipped)
+//! - Universal Cubism 2/3/4/5 parameter binding for `EyeBlink`, `Breath`, `LookAt`
+//!   (head/eye/body cursor tracking), `Physics3`, `Pose3` (zero double-fade ghosting),
+//!   smooth fade-in/fade-out idle motion scheduling, and tap hit-area reactions
+//! - Subtle radial studio backdrop or optional user-selected background image.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mocari::animation::{Breath, EyeBlink, LookAt, ModelAnimator};
+use mocari::animation::{Breath, BreathParameter, EyeBlink, LookAt, ModelAnimator};
 use mocari::assets::{RuntimeModel, load_model_runtime};
-use mocari::json::Motion3;
-use mocari::moc3::Moc3DrawableBlendMode;
+use mocari::json::{Motion3, Pose3};
+use mocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
 use mocari::motion::{MotionPlayer, MotionPriority, load_motion};
 use mocari::render::common::{
     ClippingPlan, DrawableInfo, DrawableVertex, draw_order_indices, encode_indices,
@@ -32,6 +35,55 @@ const MASK_ATLAS_SIZE: u32 = 1024;
 const MAX_CLIPPING_CONTEXTS: usize = 36;
 /// Byte alignment for dynamic uniform buffer offsets (safe across all D3D12/Vulkan GPUs).
 const UNIFORM_ALIGN: usize = 256;
+
+/// WGSL shader for subtle studio radial backdrop or user-provided background image.
+const LIVE2D_BG_WGSL: &str = r#"
+struct BgUniform {
+    color_center: vec4<f32>,
+    color_edge: vec4<f32>,
+    uv_scale_offset: vec4<f32>, // xy = scale, zw = offset (for cover crop)
+    flags: vec4<f32>,           // x > 0.5 => sample background image
+};
+
+struct BgOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_bg: BgUniform;
+@group(0) @binding(1)
+var t_bg: texture_2d<f32>;
+@group(0) @binding(2)
+var s_bg: sampler;
+
+@vertex
+fn vs_bg(@builtin(vertex_index) idx: u32) -> BgOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(3.0, 1.0)
+    );
+    let p = positions[idx];
+    var out: BgOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
+    if (u_bg.flags.x > 0.5) {
+        let uv = in.uv * u_bg.uv_scale_offset.xy + u_bg.uv_scale_offset.zw;
+        let tex = textureSample(t_bg, s_bg, uv);
+        return vec4<f32>(tex.rgb, 1.0);
+    }
+    let d = length((in.uv - vec2<f32>(0.5, 0.48)) * vec2<f32>(1.25, 1.1));
+    let t = clamp(d, 0.0, 1.0);
+    let col = mix(u_bg.color_center.rgb, u_bg.color_edge.rgb, t * t);
+    return vec4<f32>(col, 1.0);
+}
+"#;
 
 /// WGSL shaders for unmasked and masked Live2D drawables.
 const LIVE2D_DRAW_WGSL: &str = r#"
@@ -198,6 +250,83 @@ pub struct Live2DLoadReport {
     pub canvas_size: [f32; 2],
 }
 
+/// Default-pose visible bounding box in model coordinates, used for smart framing.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelBounds {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+
+impl ModelBounds {
+    /// Computes tight visible mesh bounds with an 8% breathing margin around the character.
+    #[must_use]
+    pub fn from_default_pose(
+        canvas: mocari::moc3::Moc3CanvasInfo,
+        meshes: &[Moc3DrawableMesh],
+    ) -> Self {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for mesh in meshes {
+            if mesh.opacity() <= 0.01 {
+                continue;
+            }
+            for v in mesh.vertices() {
+                let [x, y] = v.position();
+                if x.is_finite() && y.is_finite() {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if max_x > min_x + 1e-3 && max_y > min_y + 1e-3 {
+            let pad_x = (max_x - min_x) * 0.08;
+            let pad_y = (max_y - min_y) * 0.08;
+            return Self {
+                min_x: min_x - pad_x,
+                max_x: max_x + pad_x,
+                min_y: min_y - pad_y,
+                max_y: max_y + pad_y,
+            };
+        }
+        let ppu = canvas.pixels_per_unit();
+        let (w, h) = if ppu.is_finite() && ppu > 1e-4 {
+            (
+                (canvas.width() / ppu).max(0.5),
+                (canvas.height() / ppu).max(0.5),
+            )
+        } else {
+            (2.0, 2.0)
+        };
+        Self {
+            min_x: -w * 0.5,
+            max_x: w * 0.5,
+            min_y: -h * 0.5,
+            max_y: h * 0.5,
+        }
+    }
+
+    #[must_use]
+    pub fn width(self) -> f32 {
+        (self.max_x - self.min_x).max(0.1)
+    }
+
+    #[must_use]
+    pub fn height(self) -> f32 {
+        (self.max_y - self.min_y).max(0.1)
+    }
+
+    #[must_use]
+    pub fn center(self) -> (f32, f32) {
+        (
+            (self.min_x + self.max_x) * 0.5,
+            (self.min_y + self.max_y) * 0.5,
+        )
+    }
+}
+
 /// Preloaded motion entry ready to be cloned into a [`MotionPlayer`].
 #[derive(Clone)]
 struct PreloadedMotion {
@@ -225,15 +354,29 @@ struct DrawSlice {
 pub struct Live2DRenderer {
     model: RuntimeModel,
     animator: ModelAnimator,
+    /// Part indices belonging to `pose3.json` mutually exclusive groups (used to prevent
+    /// motion-fade × pose-fade double transparency ghosting).
+    pose_part_indices: Vec<usize>,
     idle_motions: Vec<PreloadedMotion>,
     tap_motions: Vec<PreloadedMotion>,
     next_idle_idx: usize,
     next_tap_idx: usize,
+    /// Cooldown in seconds before gently fading into the next idle gesture.
+    idle_cooldown_sec: f32,
     alignment: SceneAlignment,
     clear_color: [f32; 3],
+    bg_image_size: Option<(u32, u32)>,
+    model_bounds: ModelBounds,
     last_mvp: [f32; 16],
     last_viewport: (u32, u32),
     report: Live2DLoadReport,
+
+    // Background pass
+    pipeline_bg: wgpu::RenderPipeline,
+    bg_uniform_buffer: wgpu::Buffer,
+    _bg_texture: wgpu::Texture,
+    _bg_view: wgpu::TextureView,
+    bg_bind_group: wgpu::BindGroup,
 
     // GPU pipelines
     pipeline_mask: wgpu::RenderPipeline,
@@ -271,12 +414,14 @@ impl Live2DRenderer {
         gpu: &GpuContext,
         model3_path: &Path,
         clear_color: [f32; 3],
+        bg_image_path: Option<&Path>,
     ) -> Result<Self> {
         Self::load(
             gpu,
             model3_path,
             wgpu::TextureFormat::Rgba8Unorm,
             clear_color,
+            bg_image_path,
         )
     }
 
@@ -286,6 +431,7 @@ impl Live2DRenderer {
         model3_path: &Path,
         target_format: wgpu::TextureFormat,
         clear_color: [f32; 3],
+        bg_image_path: Option<&Path>,
     ) -> Result<Self> {
         let mut model = load_model_runtime(model3_path).map_err(|e| {
             RenderError::ShaderCompile(format!(
@@ -295,6 +441,7 @@ impl Live2DRenderer {
         })?;
 
         let (idle_motions, tap_motions) = preload_model_motions(&model);
+        let pose_part_indices = collect_pose_part_indices(&model);
         let canvas = model.runtime().canvas();
         let has_physics = model.runtime().physics().is_some();
         let hit_area_count = model.runtime().model().hit_areas().len();
@@ -312,24 +459,28 @@ impl Live2DRenderer {
             canvas_size: [canvas.width(), canvas.height()],
         };
 
+        // Build Cubism 2/3/4/5-aware procedural controllers (handles both `ParamAngleX` and `PARAM_ANGLE_X`).
+        let breath = build_breath_controller(model.runtime());
+        let look_at = build_look_at_controller(model.runtime());
         let mut animator = ModelAnimator {
-            eye_blink: Some(EyeBlink::default()),
-            breath: Some(Breath::default()),
-            look_at: Some(LookAt::default()),
+            eye_blink: Some(EyeBlink::new(4.2, 0.09, 0.05, 0.14)),
+            breath: Some(breath),
+            look_at: Some(look_at),
             ..ModelAnimator::default()
         };
 
-        // Stabilize physics and kick off the first idle motion if present.
+        // Stabilize physics in the clean default pose first and compute tight visual framing bounds.
         model.runtime_mut().stabilize_physics();
-        if let Some(first_idle) = idle_motions.first() {
-            let player = make_motion_player(first_idle, true);
-            animator.motions.play(player, MotionPriority::Idle);
-        }
         let _ = animator.update(model.runtime_mut(), 0.0);
+        let model_bounds = ModelBounds::from_default_pose(canvas, model.runtime().meshes());
 
         let device = gpu.device();
         let queue = gpu.queue();
 
+        let bg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("frame-rust live2d bg shader"),
+            source: wgpu::ShaderSource::Wgsl(LIVE2D_BG_WGSL.into()),
+        });
         let draw_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("frame-rust live2d draw shader"),
             source: wgpu::ShaderSource::Wgsl(LIVE2D_DRAW_WGSL.into()),
@@ -350,7 +501,138 @@ impl Live2DRenderer {
             ..Default::default()
         });
 
-        // Bind group layouts
+        // Background pass resources
+        let bg_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("live2d bg bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let (bg_tex_w, bg_tex_h, bg_pixels, bg_image_size) = match bg_image_path
+            .and_then(|p| image::open(p).ok())
+            .map(|img| img.to_rgba8())
+        {
+            Some(rgba) => {
+                let (w, h) = (rgba.width().max(1), rgba.height().max(1));
+                (w, h, rgba.into_raw(), Some((w, h)))
+            }
+            None => (1, 1, vec![0, 0, 0, 255], None),
+        };
+        let bg_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("live2d bg texture"),
+            size: wgpu::Extent3d {
+                width: bg_tex_w,
+                height: bg_tex_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &bg_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bg_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bg_tex_w * 4),
+                rows_per_image: Some(bg_tex_h),
+            },
+            wgpu::Extent3d {
+                width: bg_tex_w,
+                height: bg_tex_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let bg_view = bg_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("live2d bg ub"),
+            contents: &f32_slice_as_bytes(&[0.0; 16]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("live2d bg bg"),
+            layout: &bg_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bg_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&bg_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let bg_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("live2d bg pl"),
+            bind_group_layouts: &[Some(&bg_bgl)],
+            immediate_size: 0,
+        });
+        let pipeline_bg = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("live2d bg pipeline"),
+            layout: Some(&bg_pl),
+            vertex: wgpu::VertexState {
+                module: &bg_shader,
+                entry_point: Some("vs_bg"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &bg_shader,
+                entry_point: Some("fs_bg"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Drawable bind group layouts
         let transform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("live2d transform bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -661,7 +943,6 @@ impl Live2DRenderer {
             )
         });
 
-        // Initial dynamic vertex/index buffers
         let vertex_capacity = 256 * 1024;
         let index_capacity = 64 * 1024;
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -680,15 +961,26 @@ impl Live2DRenderer {
         Ok(Self {
             model,
             animator,
+            pose_part_indices,
             idle_motions,
             tap_motions,
-            next_idle_idx: 1,
+            next_idle_idx: 0,
             next_tap_idx: 0,
+            // Start cleanly in default pose (breathing + blinking + cursor tracking), then
+            // gently play the first idle gesture after a brief moment.
+            idle_cooldown_sec: 1.5,
             alignment: SceneAlignment::Contain,
             clear_color,
+            bg_image_size,
+            model_bounds,
             last_mvp: identity,
             last_viewport: (1920, 1080),
             report,
+            pipeline_bg,
+            bg_uniform_buffer,
+            _bg_texture: bg_texture,
+            _bg_view: bg_view,
+            bg_bind_group,
             pipeline_mask,
             pipelines_unmasked,
             pipelines_masked,
@@ -747,7 +1039,6 @@ impl Live2DRenderer {
     pub fn dispatch_cursor_down(&mut self, nx: f32, ny: f32) {
         let ndc_x = nx.clamp(0.0, 1.0) * 2.0 - 1.0;
         let ndc_y = 1.0 - ny.clamp(0.0, 1.0) * 2.0;
-        // Invert simple scale+translate MVP: ndc_x = m[0]*mx + m[12], ndc_y = m[5]*my + m[13]
         let sx = self.last_mvp[0];
         let sy = self.last_mvp[5];
         if sx.abs() < 1e-6 || sy.abs() < 1e-6 {
@@ -776,7 +1067,6 @@ impl Live2DRenderer {
                     self.tap_motions.get(idx)
                 })
         } else if self.model.runtime().model().hit_areas().is_empty() {
-            // Models without explicit HitAreas (e.g. wanko_touch): trigger tap motion if click hits any visible mesh.
             let hit_any = self.model.runtime().meshes().iter().any(|m| {
                 m.opacity() > 0.05 && {
                     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -802,12 +1092,13 @@ impl Live2DRenderer {
         };
 
         if let Some(motion) = chosen {
-            let player = make_motion_player(motion, false);
+            let player = make_smooth_once_player(motion);
             self.animator.motions.play(player, MotionPriority::Normal);
+            self.idle_cooldown_sec = 3.5;
         }
     }
 
-    /// Advances animations, procedural eye-blink/breath/look-at, physics, and meshes by `dt` seconds.
+    /// Advances animations, procedural eye-blink/breath/look-at, physics, pose, and meshes by `dt` seconds.
     pub fn step(&mut self, dt_seconds: f32) {
         let dt = if dt_seconds.is_finite() {
             dt_seconds.clamp(0.0, 0.1)
@@ -815,14 +1106,66 @@ impl Live2DRenderer {
             0.0
         };
 
+        // Smooth idle gesture scheduler: play each idle motion once with smooth fade-in & fade-out,
+        // resting naturally in breathing + blink + cursor tracking between gestures so short clips
+        // never abruptly cut or twitch in a hard loop.
         if self.animator.motions.is_empty() && !self.idle_motions.is_empty() {
-            let idx = self.next_idle_idx % self.idle_motions.len();
-            self.next_idle_idx = self.next_idle_idx.wrapping_add(1);
-            let player = make_motion_player(&self.idle_motions[idx], true);
-            self.animator.motions.play(player, MotionPriority::Idle);
+            self.idle_cooldown_sec -= dt;
+            if self.idle_cooldown_sec <= 0.0 {
+                let idx = self.next_idle_idx % self.idle_motions.len();
+                self.next_idle_idx = self.next_idle_idx.wrapping_add(1);
+                let entry = &self.idle_motions[idx];
+                let duration = entry.motion.meta().duration();
+                let player = make_smooth_once_player(entry);
+                self.animator.motions.play(player, MotionPriority::Idle);
+                // Short demo clips (< 3s, e.g. Shizuku 1.57s) get a calm 4.5s natural rest between
+                // gestures; longer natural idle animations (>= 3s, e.g. Wanko 6–10s) transition
+                // after a short 1.2s breath.
+                self.idle_cooldown_sec = if duration < 3.0 { 4.5 } else { 1.2 };
+            }
         }
 
-        let _ = self.animator.update(self.model.runtime_mut(), dt);
+        // Run the full Cubism update sequence with clean Pose3 part-opacity handoff so
+        // motion fades NEVER double-multiply with `pose_opacities` (which caused disappearing/ghosting hands).
+        let runtime = self.model.runtime_mut();
+        runtime.reset_parameters();
+        runtime.reset_part_opacities();
+        runtime.set_opacity(1.0);
+
+        self.animator.motions.tick(dt);
+        self.animator.motions.apply(runtime);
+        if let Some(blink) = &mut self.animator.eye_blink {
+            blink.update(runtime, &self.animator.motions, dt);
+        }
+        self.animator.expressions.tick(dt);
+        self.animator.expressions.apply(runtime);
+        if let Some(breath) = &mut self.animator.breath {
+            breath.update(runtime, dt);
+        }
+        if let Some(look_at) = &mut self.animator.look_at {
+            look_at.update(runtime, dt);
+        }
+        if let Some(lip_sync) = &self.animator.lip_sync {
+            lip_sync.apply(runtime);
+        }
+        runtime.apply_parameter_overrides();
+        runtime.apply_physics(dt);
+
+        // Snap mutually-exclusive Pose3 part overrides to crisp binary (0 or 1) for group selection,
+        // let `apply_pose(dt)` compute smooth opaque crossfades, then set pose-group base overrides
+        // to `1.0` so `update_meshes()` uses `1.0 * pose_opacities` with zero double-fade ghosting.
+        for &part_idx in &self.pose_part_indices {
+            if let Some(cur) = runtime.part_opacity_by_index(part_idx) {
+                let snapped = if cur >= 0.5 { 1.0 } else { 0.0 };
+                runtime.set_part_opacity_by_index(part_idx, snapped);
+            }
+        }
+        runtime.apply_pose(dt);
+        for &part_idx in &self.pose_part_indices {
+            runtime.set_part_opacity_by_index(part_idx, 1.0);
+        }
+
+        let _ = runtime.update_meshes();
     }
 
     /// Renders the current Live2D frame into `target_view`.
@@ -837,18 +1180,54 @@ impl Live2DRenderer {
         let vh = viewport_height.max(1);
         self.last_viewport = (vw, vh);
 
-        let mvp = compute_model_mvp(
-            self.model.runtime().canvas(),
-            self.model.runtime().meshes(),
-            vw,
-            vh,
-            self.alignment,
-        );
+        let mvp = compute_model_mvp(self.model_bounds, vw, vh, self.alignment);
         self.last_mvp = mvp;
 
         let device = gpu.device();
         let queue = gpu.queue();
         queue.write_buffer(&self.transform_buffer, 0, &f32_slice_as_bytes(&mvp));
+
+        // Update background uniform (radial studio vignette or aspect-covered background image).
+        let (uv_sx, uv_sy, uv_ox, uv_oy, has_img) = if let Some((bw, bh)) = self.bg_image_size {
+            let vp_aspect = (vw as f32) / (vh as f32);
+            let bg_aspect = (bw as f32) / (bh as f32);
+            if vp_aspect > bg_aspect {
+                let sy = bg_aspect / vp_aspect;
+                (1.0, sy, 0.0, (1.0 - sy) * 0.5, 1.0)
+            } else {
+                let sx = vp_aspect / bg_aspect;
+                (sx, 1.0, (1.0 - sx) * 0.5, 0.0, 1.0)
+            }
+        } else {
+            (1.0, 1.0, 0.0, 0.0, 0.0)
+        };
+        let c = self.clear_color;
+        let center_col = [
+            (c[0] + 0.07).min(1.0),
+            (c[1] + 0.08).min(1.0),
+            (c[2] + 0.10).min(1.0),
+            1.0,
+        ];
+        let edge_col = [c[0] * 0.65, c[1] * 0.65, c[2] * 0.65, 1.0];
+        let bg_ub: [f32; 16] = [
+            center_col[0],
+            center_col[1],
+            center_col[2],
+            center_col[3],
+            edge_col[0],
+            edge_col[1],
+            edge_col[2],
+            edge_col[3],
+            uv_sx,
+            uv_sy,
+            uv_ox,
+            uv_oy,
+            has_img,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        queue.write_buffer(&self.bg_uniform_buffer, 0, &f32_slice_as_bytes(&bg_ub));
 
         // 1. Gather drawable metadata, sort order, and pack vertex/index buffers.
         let meshes = self.model.runtime().meshes();
@@ -867,11 +1246,10 @@ impl Live2DRenderer {
                 continue;
             }
             let vertex_offset = self.vertex_scratch.len() as u64;
-            // Note: `encode_vertices_from_drawable` clears its target Vec before writing.
+            // `encode_vertices_from_drawable` clears its target buffer before writing.
             encode_vertices_from_drawable(mesh, &mut self.mesh_vertex_tmp);
             self.vertex_scratch.extend_from_slice(&self.mesh_vertex_tmp);
 
-            // Pad index offset to 4 bytes (required by wgpu COPY_BUFFER_ALIGNMENT / index alignment).
             while !self.index_scratch.len().is_multiple_of(4) {
                 self.index_scratch.push(0);
             }
@@ -1026,7 +1404,7 @@ impl Live2DRenderer {
             }
         }
 
-        // 4. Main drawable pass (sorted back-to-front by draw order).
+        // 4. Main pass: background backdrop + sorted Live2D drawables.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("live2d main pass"),
@@ -1050,6 +1428,12 @@ impl Live2DRenderer {
                 multiview_mask: None,
             });
 
+            // Background vignette or custom background image
+            pass.set_pipeline(&self.pipeline_bg);
+            pass.set_bind_group(0, &self.bg_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+
+            // Live2D art meshes sorted back-to-front
             pass.set_bind_group(0, &self.transform_bind_group, &[]);
 
             for &d_idx in &sorted_indices {
@@ -1208,6 +1592,88 @@ impl Live2DRenderer {
     }
 }
 
+/// Finds a parameter ID in `runtime` matching any candidate name case-insensitively.
+fn find_param_id(runtime: &mocari::ModelRuntime, candidates: &[&str]) -> Option<String> {
+    for &cand in candidates {
+        if let Some(found) = runtime
+            .parameter_ids()
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(cand))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+/// Builds a `Breath` controller supporting both Cubism 3/4 (`ParamBreath`) and Cubism 2 (`PARAM_BREATH`).
+fn build_breath_controller(runtime: &mocari::ModelRuntime) -> Breath {
+    let mut params = Vec::new();
+    if let Some(id) = find_param_id(runtime, &["ParamBreath", "PARAM_BREATH"]) {
+        params.push(BreathParameter::new(id, 0.5, 0.5, 3.2, 1.0));
+    }
+    if let Some(id) = find_param_id(runtime, &["ParamAngleZ", "PARAM_ANGLE_Z"]) {
+        params.push(BreathParameter::new(id, 0.0, 2.2, 6.4, 0.6));
+    }
+    Breath::new(params)
+}
+
+/// Builds a `LookAt` controller supporting both Cubism 3/4 and Cubism 2 parameter IDs.
+fn build_look_at_controller(runtime: &mocari::ModelRuntime) -> LookAt {
+    let mut bindings = Vec::new();
+    let specs: &[(&[&str], [f32; 2])] = &[
+        (&["ParamAngleX", "PARAM_ANGLE_X"], [26.0, 0.0]),
+        (&["ParamAngleY", "PARAM_ANGLE_Y"], [0.0, 22.0]),
+        (&["ParamAngleZ", "PARAM_ANGLE_Z"], [-7.0, 0.0]),
+        (&["ParamBodyAngleX", "PARAM_BODY_ANGLE_X"], [9.0, 0.0]),
+        (&["ParamEyeBallX", "PARAM_EYE_BALL_X"], [1.0, 0.0]),
+        (&["ParamEyeBallY", "PARAM_EYE_BALL_Y"], [0.0, 1.0]),
+    ];
+    for &(names, scale) in specs {
+        if let Some(id) = find_param_id(runtime, names) {
+            bindings.push((id, scale));
+        }
+    }
+    let mut look = LookAt::default();
+    look.set_response(7.5);
+    if !bindings.is_empty() {
+        look.set_bindings(bindings);
+    }
+    look
+}
+
+/// Collects all part indices belonging to `pose3.json` mutually-exclusive part groups.
+fn collect_pose_part_indices(model: &RuntimeModel) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let (Some(model_dir), Some(pose_file)) = (model.model_dir(), model.runtime().model().pose())
+    else {
+        return indices;
+    };
+    let Ok(src) = std::fs::read_to_string(model_dir.join(pose_file)) else {
+        return indices;
+    };
+    let Ok(pose) = Pose3::from_json_str(&src) else {
+        return indices;
+    };
+    for group in pose.groups() {
+        for part in group {
+            if let Some(idx) = model.runtime().part_index(part.id())
+                && !indices.contains(&idx)
+            {
+                indices.push(idx);
+            }
+            for link in part.links() {
+                if let Some(idx) = model.runtime().part_index(link)
+                    && !indices.contains(&idx)
+                {
+                    indices.push(idx);
+                }
+            }
+        }
+    }
+    indices
+}
+
 /// Preloads `"Idle"` and interactive tap motions declared in `.model3.json`.
 fn preload_model_motions(model: &RuntimeModel) -> (Vec<PreloadedMotion>, Vec<PreloadedMotion>) {
     let mut idle = Vec::new();
@@ -1239,22 +1705,23 @@ fn preload_model_motions(model: &RuntimeModel) -> (Vec<PreloadedMotion>, Vec<Pre
     (idle, tap)
 }
 
-fn make_motion_player(entry: &PreloadedMotion, looping: bool) -> MotionPlayer {
-    let mut player = MotionPlayer::from_shared(Arc::clone(&entry.motion));
-    let fade_in = entry.fade_in.unwrap_or_else(|| entry.motion.fade_in_time());
-    let fade_out = entry
+/// Creates a one-shot motion player with clamped, smooth fade-in and fade-out times so
+/// short clips never cut abruptly or spend most of their duration mid-fade.
+fn make_smooth_once_player(entry: &PreloadedMotion) -> MotionPlayer {
+    let duration = entry.motion.meta().duration().max(0.1);
+    let max_fade = (duration * 0.28).min(0.55);
+    let raw_in = entry.fade_in.unwrap_or_else(|| entry.motion.fade_in_time());
+    let raw_out = entry
         .fade_out
         .unwrap_or_else(|| entry.motion.fade_out_time());
+    let fade_in = raw_in.min(max_fade).max(0.18_f32.min(max_fade));
+    let fade_out = raw_out.min(max_fade).max(0.22_f32.min(max_fade));
+    let mut player = MotionPlayer::new_once((*entry.motion).clone());
+    player.set_loop_fade_in(false);
     player.set_fade_times(fade_in, fade_out);
-    if !looping && player.is_looping() {
-        let mut once = MotionPlayer::new_once((*entry.motion).clone());
-        once.set_fade_times(fade_in, fade_out);
-        return once;
-    }
     player
 }
 
-/// Maps [`Moc3DrawableBlendMode`] to an index in `0..3`.
 const fn blend_mode_index(mode: Moc3DrawableBlendMode) -> usize {
     match mode {
         Moc3DrawableBlendMode::Normal => 0,
@@ -1263,7 +1730,6 @@ const fn blend_mode_index(mode: Moc3DrawableBlendMode) -> usize {
     }
 }
 
-/// Returns the premultiplied-alpha [`wgpu::BlendState`] for a Live2D blend mode.
 const fn live2d_blend_state(mode: Moc3DrawableBlendMode) -> wgpu::BlendState {
     match mode {
         Moc3DrawableBlendMode::Normal => wgpu::BlendState {
@@ -1389,42 +1855,18 @@ fn create_drawable_pipeline(
     })
 }
 
-/// Computes an aspect-correct column-major 4x4 projection matrix mapping Live2D model
+/// Computes a centered, aspect-correct column-major 4x4 projection matrix mapping Live2D model
 /// coordinates into `wgpu` NDC `[-1, 1] x [-1, 1]`.
 #[must_use]
 pub fn compute_model_mvp(
-    canvas: mocari::moc3::Moc3CanvasInfo,
-    meshes: &[mocari::moc3::Moc3DrawableMesh],
+    bounds: ModelBounds,
     viewport_width: u32,
     viewport_height: u32,
     alignment: SceneAlignment,
 ) -> [f32; 16] {
-    let ppu = canvas.pixels_per_unit();
-    let (mut model_w, mut model_h) = if ppu.is_finite() && ppu > 1e-4 {
-        (canvas.width() / ppu, canvas.height() / ppu)
-    } else {
-        (2.0, 2.0)
-    };
-    if !model_w.is_finite() || model_w <= 1e-4 || !model_h.is_finite() || model_h <= 1e-4 {
-        // Fallback to mesh bounding box if canvas metadata is missing.
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for mesh in meshes {
-            for v in mesh.vertices() {
-                let [x, y] = v.position();
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        }
-        if max_x > min_x && max_y > min_y {
-            model_w = max_x - min_x;
-            model_h = max_y - min_y;
-        } else {
-            model_w = 2.0;
-            model_h = 2.0;
-        }
-    }
+    let model_w = bounds.width();
+    let model_h = bounds.height();
+    let (cx, cy) = bounds.center();
 
     let vp_aspect = (viewport_width.max(1) as f32) / (viewport_height.max(1) as f32);
     let model_aspect = model_w / model_h;
@@ -1451,11 +1893,14 @@ pub fn compute_model_mvp(
         }
     };
 
+    let tx = -cx * scale_x;
+    let ty = -cy * scale_y;
+
     [
         scale_x, 0.0, 0.0, 0.0, // col 0
         0.0, scale_y, 0.0, 0.0, // col 1
         0.0, 0.0, 1.0, 0.0, // col 2
-        0.0, 0.0, 0.0, 1.0, // col 3
+        tx, ty, 0.0, 1.0, // col 3
     ]
 }
 
@@ -1477,7 +1922,6 @@ pub fn parse_live2d_bg_color(raw: &str) -> Option<[f32; 3]> {
     }
 }
 
-/// Safe conversion from `&[f32]` to `&[u8]` without `unsafe`.
 fn f32_slice_as_bytes(floats: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(floats.len() * 4);
     for &f in floats {
@@ -1496,6 +1940,21 @@ mod tests {
         assert_eq!(parse_live2d_bg_color("2.0 -1.0 0.5"), Some([1.0, 0.0, 0.5]));
         assert_eq!(parse_live2d_bg_color("invalid"), None);
         assert_eq!(parse_live2d_bg_color("0.1 0.2"), None);
+    }
+
+    #[test]
+    fn compute_mvp_centers_offset_model_bounds() {
+        let bounds = ModelBounds {
+            min_x: -0.5,
+            max_x: 0.5,
+            min_y: -1.0,
+            max_y: 0.0,
+        };
+        let mvp = compute_model_mvp(bounds, 1920, 1080, SceneAlignment::Contain);
+        // Center y is -0.5, scale_y is 2.0 => ty should shift center to 0.0 (+1.0)
+        assert!((mvp[5] - 2.0).abs() < 1e-4);
+        assert!((mvp[13] - 1.0).abs() < 1e-4);
+        assert!(mvp[12].abs() < 1e-4);
     }
 
     #[test]

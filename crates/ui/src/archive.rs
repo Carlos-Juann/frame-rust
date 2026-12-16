@@ -392,6 +392,12 @@ fn write_wrapper_project_json(
                     "text": "Background Color",
                     "type": "color",
                     "value": "0.09 0.11 0.14"
+                },
+                "backgroundimage": {
+                    "order": 1,
+                    "text": "Background Image",
+                    "type": "file",
+                    "value": ""
                 }
             }
         }
