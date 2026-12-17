@@ -5,7 +5,7 @@
 <h1 align="center">frame-rust</h1>
 
 <p align="center">
-  Lightweight, open-source live wallpaper engine for Windows 10 &amp; 11 — written in Rust.
+  Lightweight, open-source live wallpaper engine for Windows 10 &amp; 11 in Rust — Wallpaper Engine scenes, Live2D, video, web, and apps.
 </p>
 
 <p align="center">
