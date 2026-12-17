@@ -19,7 +19,7 @@ use crate::shim::{
     MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
     build_apply_general_properties_js, build_apply_user_properties_js, build_audio_dispatch_js,
     build_directory_files_js, build_media_properties_js, build_media_thumbnail_js,
-    build_preload_shim_js, build_resolve_random_file_js, build_set_paused_js,
+    build_preload_shim_js_with_options, build_resolve_random_file_js, build_set_paused_js,
     project_properties_to_js_map,
 };
 
@@ -58,6 +58,10 @@ pub struct WebWallpaperConfig {
     pub devtools: bool,
     /// Mute Chromium/WebView2 audio playback for this web wallpaper.
     pub muted: bool,
+    /// Quality render resolution scale percentage (`50..=100`, default `100`).
+    pub render_scale_percent: u8,
+    /// Prefer high-performance discrete GPU for WebGL instead of integrated `low-power` GPU.
+    pub high_perf_gpu: bool,
 }
 
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
@@ -103,7 +107,13 @@ impl WebWallpaperView {
         }))
         .map_err(|e| WebError::Serialization(e.to_string()))?;
 
-        let preload_js = build_preload_shim_js(&initial_user_json, &initial_general_json);
+        let render_scale = (f32::from(config.render_scale_percent.clamp(50, 100))) / 100.0;
+        let preload_js = build_preload_shim_js_with_options(
+            &initial_user_json,
+            &initial_general_json,
+            render_scale,
+            !config.high_perf_gpu,
+        );
         let root_for_protocol = config.root_dir.clone();
         let entry_url = build_entry_url(&config.entry_file);
 
@@ -133,16 +143,20 @@ impl WebWallpaperView {
             });
         // Prevent Chromium from throttling or stalling animation frames when the WebView2
         // child sits behind desktop icons (`Progman`/`SHELLDLL_DefView`), while stripping
-        // unused browser services to minimize background RAM/CPU overhead.
+        // unused browser services and capping V8/GPU scratch pools to minimize RAM/GPU overhead.
         let mut browser_args = String::from(
             "--autoplay-policy=no-user-gesture-required \
-             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate \
+             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess \
              --disable-background-networking \
              --disable-component-update \
              --disable-sync \
              --disable-default-apps \
              --disable-extensions \
              --disable-speech-api \
+             --renderer-process-limit=1 \
+             --js-flags=--max-old-space-size=128,--optimize-for-size \
+             --force-gpu-mem-available-mb=128 \
+             --disk-cache-size=16777216 \
              --disable-background-timer-throttling \
              --disable-renderer-backgrounding \
              --disable-backgrounding-occluded-windows",

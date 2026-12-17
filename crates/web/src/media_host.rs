@@ -346,14 +346,17 @@ impl MediaWallpaperView {
 
         let mut args = String::from(
             "--autoplay-policy=no-user-gesture-required \
-             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate \
+             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess \
              --disable-background-networking \
              --disable-component-update \
              --disable-sync \
              --disable-default-apps \
              --disable-extensions \
              --disable-speech-api \
-             --js-flags=--max-old-space-size=64 \
+             --renderer-process-limit=1 \
+             --js-flags=--max-old-space-size=64,--optimize-for-size \
+             --force-gpu-mem-available-mb=128 \
+             --disk-cache-size=8388608 \
              --disable-background-timer-throttling \
              --disable-renderer-backgrounding \
              --disable-backgrounding-occluded-windows",

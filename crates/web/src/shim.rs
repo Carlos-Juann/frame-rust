@@ -73,11 +73,61 @@ pub fn build_preload_shim_js(
     initial_user_props_json: &str,
     initial_general_props_json: &str,
 ) -> String {
+    build_preload_shim_js_with_options(
+        initial_user_props_json,
+        initial_general_props_json,
+        1.0,
+        true,
+    )
+}
+
+/// Generates the preload JavaScript shim with explicit render-scale and low-power WebGL hints.
+#[must_use]
+pub fn build_preload_shim_js_with_options(
+    initial_user_props_json: &str,
+    initial_general_props_json: &str,
+    render_scale: f32,
+    prefer_low_power_gpu: bool,
+) -> String {
+    let clamped_scale = render_scale.clamp(0.5, 1.0);
+    let low_power_flag = if prefer_low_power_gpu {
+        "true"
+    } else {
+        "false"
+    };
     format!(
         r#"
 (function() {{
   if (window.__frameWeShimInstalled) return;
   window.__frameWeShimInstalled = true;
+
+  // Apply Quality render_scale to devicePixelRatio so WebGL/Canvas wallpapers scale pixel fill rate
+  // cleanly on Low/Medium presets without breaking CSS layout.
+  const __frameRenderScale = {clamped_scale:.4};
+  if (__frameRenderScale < 0.999) {{
+    try {{
+      const __nativeDpr = Number(window.devicePixelRatio) || 1;
+      const __scaledDpr = Math.max(0.5, __nativeDpr * __frameRenderScale);
+      Object.defineProperty(window, "devicePixelRatio", {{
+        configurable: true,
+        get: function() {{ return __scaledDpr; }},
+      }});
+    }} catch (_) {{}}
+  }}
+
+  // Prefer the integrated low-power GPU for WebGL contexts unless high_perf_gpu is enabled.
+  if ({low_power_flag} && typeof HTMLCanvasElement !== "undefined") {{
+    try {{
+      const __origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function(type, attrs) {{
+        if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {{
+          const merged = Object.assign({{}}, attrs || {{}}, {{ powerPreference: "low-power" }});
+          return __origGetContext.call(this, type, merged);
+        }}
+        return __origGetContext.call(this, type, attrs);
+      }};
+    }} catch (_) {{}}
+  }}
 
   const state = {{
     audioListeners: [],
@@ -181,6 +231,52 @@ pub fn build_preload_shim_js(
         origCAF(rafHandle);
         rafHandle = null;
       }}
+    }};
+  }}
+
+  // Suspend `setInterval` timers while paused so legacy interval-driven wallpapers also idle at 0% CPU/GPU.
+  if (typeof window.setInterval === "function" && typeof window.clearInterval === "function") {{
+    const origSetInterval = window.setInterval.bind(window);
+    const origClearInterval = window.clearInterval.bind(window);
+    let nextIntervalId = 1;
+    const intervals = new Map();
+
+    window.setInterval = function(handler, delay) {{
+      const extraArgs = Array.prototype.slice.call(arguments, 2);
+      const id = nextIntervalId++;
+      const entry = {{ handler: handler, delay: delay, args: extraArgs, nativeId: null }};
+      if (!state.paused) {{
+        entry.nativeId = origSetInterval.apply(window, [handler, delay].concat(extraArgs));
+      }}
+      intervals.set(id, entry);
+      return id;
+    }};
+
+    window.clearInterval = function(id) {{
+      const entry = intervals.get(id);
+      if (entry) {{
+        if (entry.nativeId !== null) origClearInterval(entry.nativeId);
+        intervals.delete(id);
+      }} else {{
+        origClearInterval(id);
+      }}
+    }};
+
+    state.pauseIntervals = function() {{
+      intervals.forEach(function(entry) {{
+        if (entry.nativeId !== null) {{
+          origClearInterval(entry.nativeId);
+          entry.nativeId = null;
+        }}
+      }});
+    }};
+
+    state.resumeIntervals = function() {{
+      intervals.forEach(function(entry) {{
+        if (entry.nativeId === null) {{
+          entry.nativeId = origSetInterval.apply(window, [entry.handler, entry.delay].concat(entry.args));
+        }}
+      }});
     }};
   }}
 
@@ -362,8 +458,10 @@ pub fn build_preload_shim_js(
       }} catch (_) {{}}
       if (state.paused) {{
         if (state.pauseRaf) state.pauseRaf();
+        if (state.pauseIntervals) state.pauseIntervals();
       }} else {{
         if (state.resumeRaf) state.resumeRaf();
+        if (state.resumeIntervals) state.resumeIntervals();
       }}
       const l = window.wallpaperPropertyListener;
       if (l && typeof l.setPaused === "function") {{
@@ -654,6 +752,11 @@ mod tests {
 
         let pause_js = build_set_paused_js(true);
         assert!(pause_js.contains("setPaused(true)"));
+
+        let scaled = build_preload_shim_js_with_options("{}", r#"{"fps":30}"#, 0.75, true);
+        assert!(scaled.contains("const __frameRenderScale = 0.7500;"));
+        assert!(scaled.contains(r#"powerPreference: "low-power""#));
+        assert!(scaled.contains("state.pauseIntervals"));
     }
 
     #[test]
