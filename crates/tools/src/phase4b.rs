@@ -343,6 +343,7 @@ impl SceneRenderBundle {
         )
         .map_err(|e| e.to_string())?;
         drop(assets);
+        renderer.run_script_gc();
         trim_process_working_set();
 
         Ok(Self {
@@ -546,6 +547,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut rendered_frames = 0u64;
     let mut paused_ticks = 0u64;
     let mut was_all_paused = false;
+    let mut static_frame_painted = false;
     let mut priority_lowered = false;
     let mut windows_revealed = ready_event.is_none();
     let mut next_frame = Instant::now();
@@ -630,6 +632,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                                 )
                             });
                             media_rev = 0;
+                            static_frame_painted = false;
                         }
                         TrayCommand::Exit => {
                             stop_flag.store(true, Ordering::Release);
@@ -651,6 +654,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
             if !ev.topology_diff.is_empty() || ev.explorer_reattached {
                 bundle.sync_with_host(&host)?;
+                static_frame_painted = false;
             }
             if bundle.gpu.is_device_lost() {
                 println!("GPU device lost detected; recreating scene GPU context...");
@@ -664,6 +668,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 )?;
                 // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
                 let _ = bundle.renderer.take_sound_specs();
+                static_frame_painted = false;
             }
             if manual_paused || ev.all_monitors_paused() {
                 if !windows_revealed {
@@ -688,8 +693,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 }
                 if !was_all_paused {
                     was_all_paused = true;
-                    // Drain in-flight GPU work and trim working set once on pause transition
-                    // so fullscreen games get maximum free RAM/VRAM immediately.
+                    // Drain in-flight GPU work, pause WASAPI FFT, run QuickJS GC, and trim working
+                    // set once on pause transition so fullscreen games get maximum free CPU/RAM/VRAM.
+                    if let Some(ref audio) = audio_capture {
+                        audio.set_paused(true);
+                    }
+                    bundle.renderer.run_script_gc();
                     bundle.gpu.wait_idle();
                     trim_process_working_set();
                 }
@@ -702,7 +711,27 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 next_frame = Instant::now();
                 continue;
             }
-            was_all_paused = false;
+            if was_all_paused {
+                was_all_paused = false;
+                static_frame_painted = false;
+                if let Some(ref audio) = audio_capture {
+                    audio.set_paused(false);
+                }
+            }
+            if static_frame_painted && bundle.renderer.is_strictly_static() {
+                if let Some(ref mut sp) = sound_player {
+                    let other_audio_active = other_audio_mon
+                        .as_ref()
+                        .is_some_and(OtherAudioMonitor::is_other_app_playing);
+                    let eff_muted = muted || ev.app_rule_mute || other_audio_active;
+                    sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
+                    sp.set_paused(eff_muted);
+                }
+                last_sim_tick = None;
+                host.wait_for_events(500);
+                next_frame = Instant::now();
+                continue;
+            }
 
             if now >= next_frame {
                 break ev;
@@ -778,10 +807,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             }
         }
         let mut any_rendered = false;
+        let mut all_rendered = !host.windows().is_empty();
 
         for win in host.windows() {
             let dev = &win.monitor().device_name;
             if events.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
+                all_rendered = false;
                 continue;
             }
             let cursor_norm = cursor.as_ref().and_then(|c| {
@@ -794,12 +825,22 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
             if let Some(surf) = bundle.surfaces.get(dev) {
                 match surf.render_scene_frame(&bundle.gpu, &bundle.renderer, elapsed, cursor_norm) {
                     Ok(()) => any_rendered = true,
-                    Err(err) => eprintln!("Monitor {dev} render warning: {err}"),
+                    Err(err) => {
+                        all_rendered = false;
+                        eprintln!("Monitor {dev} render warning: {err}");
+                    }
                 }
+            } else {
+                all_rendered = false;
             }
         }
         if any_rendered {
             rendered_frames += 1;
+            if all_rendered && bundle.renderer.is_strictly_static() {
+                static_frame_painted = true;
+                bundle.gpu.wait_idle();
+                trim_process_working_set();
+            }
             if rendered_frames == 1 {
                 if !windows_revealed {
                     host.reveal_windows();

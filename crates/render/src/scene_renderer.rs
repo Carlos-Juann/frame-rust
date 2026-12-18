@@ -1257,6 +1257,15 @@ impl LayerTimelines {
         }
     }
 
+    const fn has_any(&self) -> bool {
+        self.visible.is_some()
+            || self.alpha.is_some()
+            || self.color.is_some()
+            || self.origin.is_some()
+            || self.scale.is_some()
+            || self.angles.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_to(
         &self,
@@ -4107,6 +4116,76 @@ impl SceneRenderer {
         self.uses_pointer_buttons || self.has_cursor_scripts()
     }
 
+    /// Triggers an immediate QuickJS GC pass if this scene owns a SceneScript engine.
+    pub fn run_script_gc(&self) {
+        if let Some(se_cell) = &self.script_engine {
+            se_cell.borrow().run_gc();
+        }
+    }
+
+    /// Conservatively returns `true` only when the scene has no scripts, video textures,
+    /// parallax, camera path, audio/media/pointer reactivity, 3D/particle/text nodes,
+    /// puppets, spritesheets, timelines, multi-pass effects, or time/pointer uniforms.
+    /// When `true`, painting a single frame is identical to continuous rendering.
+    #[must_use]
+    pub fn is_strictly_static(&self) -> bool {
+        if self.script_engine.is_some()
+            || !self.video_textures.is_empty()
+            || !self.dynamic_nodes.borrow().is_empty()
+            || self.parallax_enabled
+            || self.camera_path.is_some()
+            || self.uses_audio
+            || self.uses_media
+            || self.uses_pointer_buttons
+            || self.reflection_target.is_some()
+            || self.shadow_map.is_some()
+            || self.ssao_pass.is_some()
+            || self.scene_bloom.is_some()
+        {
+            return false;
+        }
+        let is_dynamic_uniform = |name: &str| {
+            matches!(
+                name,
+                "g_Time"
+                    | "g_TimeOfDay"
+                    | "g_Daytime"
+                    | "g_Frametime"
+                    | "g_PointerPosition"
+                    | "g_PointerPositionLast"
+                    | "g_PointerState"
+            ) || name.starts_with("g_AudioSpectrum")
+        };
+        self.nodes.iter().all(|node| {
+            let SceneNode::Image(layer) = node else {
+                return false;
+            };
+            if layer.puppet_rig.is_some()
+                || !layer.secondary_puppets.is_empty()
+                || layer.spritesheet.is_some()
+                || layer.text_source.is_some()
+                || layer.timelines.has_any()
+                || layer.passes.len() > 1
+            {
+                return false;
+            }
+            layer.passes.iter().all(|pass| {
+                pass.animated_constants.is_empty()
+                    && pass.scripted_constants.is_empty()
+                    && !pass
+                        .vs_uniforms
+                        .uniforms
+                        .iter()
+                        .any(|u| is_dynamic_uniform(&u.name))
+                    && !pass
+                        .fs_uniforms
+                        .uniforms
+                        .iter()
+                        .any(|u| is_dynamic_uniform(&u.name))
+            })
+        })
+    }
+
     /// Updates live pointer button state for `g_PointerState` (`[leftDown, rightDown, leftClicked, rightClicked]`).
     pub fn set_pointer_buttons(&self, left_down: bool, left_clicked: bool) {
         let mut st = self.pointer_state.get();
@@ -4729,6 +4808,10 @@ impl SceneRenderer {
         // single-light uses 1024x1024, 2-4 lights use a 2x2 2048x2048 atlas in one RenderPass).
         let mut shadow_matrices = [Mat4::identity(); 4];
         let mut shadow_atlas_info = [1.0_f32, 1.0, 0.0, 1.0 / SHADOW_TILE_DIM as f32];
+        // Batch shadow, SSAO, and planar reflection passes into one lazy command encoder
+        // submitted before the main pass (their UBOs are mutually disjoint, while reflection
+        // shares `sub.pass.vs_ubo`/`fs_ubo` with the main pass and therefore stays separate).
+        let mut pre_encoder: Option<wgpu::CommandEncoder> = None;
         if let Some(ref sm) = self.shadow_map {
             let focus = persp_cam_frame.map_or([0.0, 0.0, 0.0], |(_, _, c, _)| c);
             let tile_scale = sm.tile_dim as f32 / sm.atlas_dim as f32;
@@ -4804,11 +4887,12 @@ impl SceneRenderer {
             ];
 
             if active_mask != 0 {
-                let mut s_enc =
+                let s_enc = pre_encoder.get_or_insert_with(|| {
                     gpu.device()
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("scene-shadow-map-encoder"),
-                        });
+                            label: Some("scene-prepass-encoder"),
+                        })
+                });
                 {
                     let mut rp = s_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("scene-shadow-map-pass"),
@@ -4859,7 +4943,6 @@ impl SceneRenderer {
                         }
                     }
                 }
-                gpu.queue().submit(std::iter::once(s_enc.finish()));
             }
         }
 
@@ -4898,11 +4981,12 @@ impl SceneRenderer {
                     ssao_draws.push((sub, offset as u32));
                 }
             }
-            let mut ao_enc = gpu
-                .device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("scene-ssao-encoder"),
-                });
+            let ao_enc = pre_encoder.get_or_insert_with(|| {
+                gpu.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("scene-prepass-encoder"),
+                    })
+            });
             {
                 let mut rp = ao_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene-ssao-depth-pass"),
@@ -4963,7 +5047,6 @@ impl SceneRenderer {
                 rp.set_bind_group(0, &ssao.ao_bg, &[]);
                 rp.draw(0..3, 0..1);
             }
-            gpu.queue().submit(std::iter::once(ao_enc.finish()));
             let ao_w = ssao.size.0 as f32;
             let ao_h = ssao.size.1 as f32;
             [ao_w, ao_h, vw / ao_w.max(1.0), vh / ao_h.max(1.0)]
@@ -4984,11 +5067,12 @@ impl SceneRenderer {
             let mirror_y = Mat4::scale(1.0, -1.0, 1.0);
             let audio_snap_ref = *self.audio_spectrum.borrow();
             let mut ref_ubo_buf = self.ubo_scratch.borrow_mut();
-            let mut ref_encoder =
+            let ref_encoder = pre_encoder.get_or_insert_with(|| {
                 gpu.device()
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("scene-reflection-encoder"),
-                    });
+                        label: Some("scene-prepass-encoder"),
+                    })
+            });
             let mut ref_draws: Vec<&PreparedModelSubmesh> = Vec::new();
             for node in &self.nodes {
                 let SceneNode::Model3D(m3d) = node else {
@@ -5116,7 +5200,10 @@ impl SceneRenderer {
                     rp.draw_indexed(0..sub.index_count, 0, 0..1);
                 }
             }
-            gpu.queue().submit(std::iter::once(ref_encoder.finish()));
+        }
+
+        if let Some(pre) = pre_encoder {
+            gpu.queue().submit(std::iter::once(pre.finish()));
         }
 
         let mut encoder = gpu

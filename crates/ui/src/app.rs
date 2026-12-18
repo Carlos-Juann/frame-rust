@@ -723,7 +723,12 @@ impl UiApp {
             }
 
             // 5. Watch Steam Workshop subscription, download, and content folders for automatic live import.
-            if last_workshop_watch.elapsed() >= Duration::from_secs(3) {
+            let watch_interval = if self.session.is_some() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(10)
+            };
+            if last_workshop_watch.elapsed() >= watch_interval {
                 last_workshop_watch = Instant::now();
                 let newly_sub = self.watcher.poll_newly_subscribed();
                 if !newly_sub.is_empty() && self.session.is_some() {
@@ -856,6 +861,8 @@ impl UiApp {
                 25
             } else if self.active_external_downloads > 0 {
                 50
+            } else if self.session.is_none() && self.pending_auto_resume.is_none() {
+                1000
             } else {
                 250
             };

@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -102,6 +102,8 @@ enum SampleEncoding {
 /// Live background WASAPI loopback capture producing Wallpaper Engine–compatible stereo FFT data.
 pub struct WasapiLoopbackCapture {
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     snapshot: Arc<Mutex<AudioSpectrumSnapshot>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -115,19 +117,37 @@ impl WasapiLoopbackCapture {
     #[must_use]
     pub fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let snapshot = Arc::new(Mutex::new(AudioSpectrumSnapshot::SILENT));
 
         let stop_bg = Arc::clone(&stop);
+        let paused_bg = Arc::clone(&paused);
+        let wake_bg = Arc::clone(&wake);
         let snap_bg = Arc::clone(&snapshot);
         let thread = thread::Builder::new()
             .name("frame-audio-wasapi".to_string())
-            .spawn(move || capture_thread_main(stop_bg, snap_bg))
+            .spawn(move || capture_thread_main(stop_bg, paused_bg, wake_bg, snap_bg))
             .ok();
 
         Self {
             stop,
+            paused,
+            wake,
             snapshot,
             thread,
+        }
+    }
+
+    /// Pauses or resumes WASAPI loopback capture and FFT processing (stopping the Windows
+    /// `IAudioClient` stream while paused so fullscreen games incur zero background FFT CPU).
+    pub fn set_paused(&self, paused: bool) {
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        if prev != paused {
+            let (lock, cvar) = &*self.wake;
+            if let Ok(_g) = lock.lock() {
+                cvar.notify_all();
+            }
         }
     }
 
@@ -143,6 +163,10 @@ impl WasapiLoopbackCapture {
     /// Signals the background capture thread to stop and waits for clean shutdown.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(_g) = lock.lock() {
+            cvar.notify_all();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -155,24 +179,36 @@ impl Drop for WasapiLoopbackCapture {
     }
 }
 
-fn capture_thread_main(stop: Arc<AtomicBool>, shared_snap: Arc<Mutex<AudioSpectrumSnapshot>>) {
+fn wait_for_wake(wake: &(Mutex<()>, Condvar), duration: Duration) {
+    let (lock, cvar) = wake;
+    if let Ok(guard) = lock.lock() {
+        let _ = cvar.wait_timeout(guard, duration);
+    }
+}
+
+fn capture_thread_main(
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
+    shared_snap: Arc<Mutex<AudioSpectrumSnapshot>>,
+) {
     let Ok(_com) = ComApartmentGuard::init_mta() else {
         tracing::warn!("WASAPI audio thread failed to initialize COM; audio spectrum disabled");
         return;
     };
 
     while !stop.load(Ordering::Acquire) {
-        if let Err(err) = run_capture_session(&stop, &shared_snap) {
+        if paused.load(Ordering::Acquire) {
+            wait_for_wake(&wake, Duration::from_millis(500));
+            continue;
+        }
+        if let Err(err) = run_capture_session(&stop, &paused, &wake, &shared_snap) {
             tracing::debug!(error = %err, "WASAPI loopback session ended; retrying if active");
             if let Ok(mut guard) = shared_snap.lock() {
                 *guard = AudioSpectrumSnapshot::SILENT;
             }
-            // Wait up to 1s before attempting to re-open the default render endpoint.
-            for _ in 0..20 {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(50));
+            if !stop.load(Ordering::Acquire) {
+                wait_for_wake(&wake, Duration::from_secs(1));
             }
         }
     }
@@ -180,6 +216,8 @@ fn capture_thread_main(stop: Arc<AtomicBool>, shared_snap: Arc<Mutex<AudioSpectr
 
 fn run_capture_session(
     stop: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
+    wake: &Arc<(Mutex<()>, Condvar)>,
     shared_snap: &Arc<Mutex<AudioSpectrumSnapshot>>,
 ) -> Result<(), String> {
     // SAFETY: COM is initialized on this thread via `ComApartmentGuard`.
@@ -235,8 +273,29 @@ fn run_capture_session(
     let mut analyzer = SpectrumAnalyzer::new(sample_rate);
     let mut scratch_lr: Vec<f32> = Vec::with_capacity(4096);
     let mut was_silent = true;
+    let mut stream_paused = false;
 
     while !stop.load(Ordering::Acquire) {
+        if paused.load(Ordering::Acquire) {
+            if !stream_paused {
+                stream_paused = true;
+                // SAFETY: Suspends loopback capture while wallpaper is paused (0% FFT CPU).
+                let _ = unsafe { audio_client.Stop() };
+                if let Ok(mut guard) = shared_snap.lock() {
+                    *guard = AudioSpectrumSnapshot::SILENT;
+                }
+                was_silent = true;
+            }
+            wait_for_wake(wake, Duration::from_millis(500));
+            continue;
+        }
+        if stream_paused {
+            stream_paused = false;
+            // SAFETY: Resumes loopback capture after wallpaper unpauses.
+            if let Err(e) = unsafe { audio_client.Start() } {
+                return Err(format!("IAudioClient::Start(resume): {e}"));
+            }
+        }
         let mut received_audio = false;
 
         loop {
@@ -413,6 +472,7 @@ unsafe fn decode_to_stereo_f32(
 /// application is actively outputting sound (for "Mute wallpaper when another app plays audio").
 pub struct OtherAudioMonitor {
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     other_playing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -423,18 +483,21 @@ impl OtherAudioMonitor {
     #[must_use]
     pub fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let other_playing = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let wake_bg = Arc::clone(&wake);
         let playing_bg = Arc::clone(&other_playing);
         let current_pid = std::process::id();
 
         let thread = thread::Builder::new()
             .name("frame-audio-session-watch".to_string())
-            .spawn(move || other_audio_thread_main(stop_bg, playing_bg, current_pid))
+            .spawn(move || other_audio_thread_main(stop_bg, wake_bg, playing_bg, current_pid))
             .ok();
 
         Self {
             stop,
+            wake,
             other_playing,
             thread,
         }
@@ -449,6 +512,10 @@ impl OtherAudioMonitor {
     /// Stops the background session monitor thread cleanly.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(_g) = lock.lock() {
+            cvar.notify_all();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -463,6 +530,7 @@ impl Drop for OtherAudioMonitor {
 
 fn other_audio_thread_main(
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     other_playing: Arc<AtomicBool>,
     current_pid: u32,
 ) {
@@ -473,14 +541,7 @@ fn other_audio_thread_main(
     while !stop.load(Ordering::Acquire) {
         let active = poll_other_audio_sessions(current_pid).unwrap_or(false);
         other_playing.store(active, Ordering::Release);
-
-        // Sleep ~600 ms in responsive 50 ms increments so teardown is instant.
-        for _ in 0..12 {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        wait_for_wake(&wake, Duration::from_millis(750));
     }
 }
 

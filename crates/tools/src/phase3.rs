@@ -439,13 +439,21 @@ fn run_web_event_loop(
             if ev.all_monitors_paused() {
                 if !was_all_paused {
                     was_all_paused = true;
+                    if let Some(ref audio) = audio_capture {
+                        audio.set_paused(true);
+                    }
                     frame_desktop_host::trim_process_tree_working_sets();
                 }
                 host.wait_for_events(500);
                 next_tick = Instant::now();
                 continue;
             }
-            was_all_paused = false;
+            if was_all_paused {
+                was_all_paused = false;
+                if let Some(ref audio) = audio_capture {
+                    audio.set_paused(false);
+                }
+            }
 
             if now >= next_tick {
                 break ev;

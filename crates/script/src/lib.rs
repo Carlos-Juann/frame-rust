@@ -172,6 +172,7 @@ impl SceneScriptEngine {
             Runtime::new().map_err(|e| ScriptError::RuntimeInit(format!("Runtime::new: {e}")))?;
         runtime.set_memory_limit(SCRIPT_MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(SCRIPT_STACK_LIMIT_BYTES);
+        runtime.set_gc_threshold(256 * 1024);
 
         let epoch = Instant::now();
         let deadline_ns = Arc::new(AtomicU64::new(0));
@@ -232,6 +233,12 @@ impl SceneScriptEngine {
     #[must_use]
     pub const fn uses_media(&self) -> bool {
         self.uses_media
+    }
+
+    /// Triggers an immediate QuickJS garbage collection cycle to reclaim temporary
+    /// heap allocations after scene load or when playback pauses.
+    pub fn run_gc(&self) {
+        self._runtime.run_gc();
     }
 
     /// Returns `true` if any compiled SceneScript exports cursor interaction callbacks

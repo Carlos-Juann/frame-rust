@@ -371,6 +371,8 @@ pub struct Live2DRenderer {
     bg_image_size: Option<(u32, u32)>,
     model_bounds: ModelBounds,
     last_mvp: [f32; 16],
+    last_mvp_uploaded: Option<[f32; 16]>,
+    last_bg_ub_uploaded: Option<[f32; 16]>,
     last_viewport: (u32, u32),
     report: Live2DLoadReport,
 
@@ -407,8 +409,14 @@ pub struct Live2DRenderer {
     vertex_scratch: Vec<u8>,
     mesh_vertex_tmp: Vec<u8>,
     index_scratch: Vec<u8>,
+    static_indices_uploaded: bool,
+    static_index_offsets: Vec<u64>,
+    static_index_counts: Vec<u32>,
     draw_slices: Vec<Option<DrawSlice>>,
     drawable_infos: Vec<DrawableInfo>,
+    drawable_to_ctx_scratch: Vec<Option<usize>>,
+    mask_ub_scratch: Vec<u8>,
+    clip_ub_scratch: Vec<u8>,
 }
 
 impl Live2DRenderer {
@@ -980,6 +988,8 @@ impl Live2DRenderer {
             bg_image_size,
             model_bounds,
             last_mvp: identity,
+            last_mvp_uploaded: None,
+            last_bg_ub_uploaded: None,
             last_viewport: (1920, 1080),
             report,
             pipeline_bg,
@@ -1006,8 +1016,14 @@ impl Live2DRenderer {
             vertex_scratch: Vec::with_capacity(vertex_capacity),
             mesh_vertex_tmp: Vec::with_capacity(16 * 1024),
             index_scratch: Vec::with_capacity(index_capacity),
+            static_indices_uploaded: false,
+            static_index_offsets: Vec::with_capacity(drawable_count),
+            static_index_counts: Vec::with_capacity(drawable_count),
             draw_slices: Vec::with_capacity(drawable_count),
             drawable_infos: Vec::with_capacity(drawable_count),
+            drawable_to_ctx_scratch: Vec::with_capacity(drawable_count),
+            mask_ub_scratch: Vec::with_capacity(MAX_CLIPPING_CONTEXTS * UNIFORM_ALIGN),
+            clip_ub_scratch: Vec::with_capacity(MAX_CLIPPING_CONTEXTS * UNIFORM_ALIGN),
         })
     }
 
@@ -1190,7 +1206,10 @@ impl Live2DRenderer {
 
         let device = gpu.device();
         let queue = gpu.queue();
-        queue.write_buffer(&self.transform_buffer, 0, &pack_f32_16(&mvp));
+        if self.last_mvp_uploaded != Some(mvp) {
+            queue.write_buffer(&self.transform_buffer, 0, &pack_f32_16(&mvp));
+            self.last_mvp_uploaded = Some(mvp);
+        }
 
         // Update background uniform (radial studio vignette or aspect-covered background image).
         let (uv_sx, uv_sy, uv_ox, uv_oy, has_img) = if let Some((bw, bh)) = self.bg_image_size {
@@ -1232,7 +1251,10 @@ impl Live2DRenderer {
             0.0,
             0.0,
         ];
-        queue.write_buffer(&self.bg_uniform_buffer, 0, &pack_f32_16(&bg_ub));
+        if self.last_bg_ub_uploaded != Some(bg_ub) {
+            queue.write_buffer(&self.bg_uniform_buffer, 0, &pack_f32_16(&bg_ub));
+            self.last_bg_ub_uploaded = Some(bg_ub);
+        }
 
         // 1. Gather drawable metadata, sort order, and pack vertex/index buffers.
         let meshes = self.runtime.meshes();
@@ -1241,13 +1263,29 @@ impl Live2DRenderer {
             .extend(meshes.iter().map(DrawableInfo::from_mesh));
         let sorted_indices = draw_order_indices(&self.drawable_infos);
 
+        // `.moc3` triangle indices are static unless mesh counts change; skip rebuilding &
+        // uploading the index buffer after frame 0 (saves ~200 allocations + GPU copy per frame).
+        let indices_dirty = !self.static_indices_uploaded
+            || self.static_index_counts.len() != meshes.len()
+            || meshes
+                .iter()
+                .zip(self.static_index_counts.iter())
+                .any(|(m, &c)| m.indices().len() as u32 != c);
+
         self.vertex_scratch.clear();
-        self.index_scratch.clear();
+        if indices_dirty {
+            self.index_scratch.clear();
+            self.static_index_offsets.clear();
+            self.static_index_counts.clear();
+            self.static_index_offsets.resize(meshes.len(), 0);
+            self.static_index_counts.resize(meshes.len(), 0);
+        }
         self.draw_slices.clear();
         self.draw_slices.resize_with(meshes.len(), || None);
 
         for (idx, mesh) in meshes.iter().enumerate() {
-            if mesh.vertices().is_empty() || mesh.indices().is_empty() {
+            let idx_len = mesh.indices().len();
+            if mesh.vertices().is_empty() || idx_len == 0 {
                 continue;
             }
             let vertex_offset = self.vertex_scratch.len() as u64;
@@ -1255,21 +1293,43 @@ impl Live2DRenderer {
             encode_vertices_from_drawable(mesh, &mut self.mesh_vertex_tmp);
             self.vertex_scratch.extend_from_slice(&self.mesh_vertex_tmp);
 
-            while !self.index_scratch.len().is_multiple_of(4) {
-                self.index_scratch.push(0);
-            }
-            let index_offset = self.index_scratch.len() as u64;
-            let idx_bytes = encode_indices(mesh.indices());
-            self.index_scratch.extend_from_slice(&idx_bytes);
+            let index_offset = if indices_dirty {
+                while !self.index_scratch.len().is_multiple_of(4) {
+                    self.index_scratch.push(0);
+                }
+                let off = self.index_scratch.len() as u64;
+                let idx_bytes = encode_indices(mesh.indices());
+                self.index_scratch.extend_from_slice(&idx_bytes);
+                self.static_index_offsets[idx] = off;
+                self.static_index_counts[idx] = idx_len as u32;
+                off
+            } else {
+                self.static_index_offsets[idx]
+            };
 
             self.draw_slices[idx] = Some(DrawSlice {
                 vertex_offset,
                 index_offset,
-                index_count: mesh.indices().len() as u32,
+                index_count: idx_len as u32,
             });
         }
-        while !self.index_scratch.len().is_multiple_of(4) {
-            self.index_scratch.push(0);
+        if indices_dirty {
+            while !self.index_scratch.len().is_multiple_of(4) {
+                self.index_scratch.push(0);
+            }
+            if self.index_scratch.len() > self.index_capacity {
+                self.index_capacity = self.index_scratch.len().next_power_of_two();
+                self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("live2d dynamic ib"),
+                    size: self.index_capacity as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if !self.index_scratch.is_empty() {
+                queue.write_buffer(&self.index_buffer, 0, &self.index_scratch);
+            }
+            self.static_indices_uploaded = true;
         }
 
         if self.vertex_scratch.len() > self.vertex_capacity {
@@ -1281,34 +1341,28 @@ impl Live2DRenderer {
                 mapped_at_creation: false,
             });
         }
-        if self.index_scratch.len() > self.index_capacity {
-            self.index_capacity = self.index_scratch.len().next_power_of_two();
-            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("live2d dynamic ib"),
-                size: self.index_capacity as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
         if !self.vertex_scratch.is_empty() {
             queue.write_buffer(&self.vertex_buffer, 0, &self.vertex_scratch);
         }
-        if !self.index_scratch.is_empty() {
-            queue.write_buffer(&self.index_buffer, 0, &self.index_scratch);
-        }
 
-        // 2. Prepare clipping plan & upload dynamic mask/clip uniforms.
+        // 2. Prepare clipping plan & upload dynamic mask/clip uniforms in one contiguous batch each.
         let mut plan = ClippingPlan::from_drawables(&self.drawable_infos);
         let clipping_ok = plan
             .prepare_single_texture_masks(&self.drawable_infos)
             .is_ok();
-        let mut drawable_to_ctx: Vec<Option<usize>> = vec![None; meshes.len()];
+        self.drawable_to_ctx_scratch.clear();
+        self.drawable_to_ctx_scratch.resize(meshes.len(), None);
 
         if clipping_ok && !plan.contexts().is_empty() {
-            for (ctx_idx, ctx) in plan.contexts().iter().enumerate() {
-                if ctx_idx >= MAX_CLIPPING_CONTEXTS {
-                    break;
-                }
+            let ctx_count = plan.contexts().len().min(MAX_CLIPPING_CONTEXTS);
+            let total_bytes = ctx_count * UNIFORM_ALIGN;
+            self.mask_ub_scratch.clear();
+            self.mask_ub_scratch.resize(total_bytes, 0);
+            self.clip_ub_scratch.clear();
+            self.clip_ub_scratch.resize(total_bytes, 0);
+            let mut any_ctx = false;
+
+            for (ctx_idx, ctx) in plan.contexts().iter().take(ctx_count).enumerate() {
                 let (Some(layout), Some(mat_mask), Some(mat_draw)) =
                     (ctx.layout(), ctx.matrix_for_mask(), ctx.matrix_for_draw())
                 else {
@@ -1326,27 +1380,27 @@ impl Live2DRenderer {
                 mask_ub[0..16].copy_from_slice(mat_mask.as_slice());
                 mask_ub[16..20].copy_from_slice(&layout.channel_flag());
                 mask_ub[20..24].copy_from_slice(&clip_bounds);
-                queue.write_buffer(
-                    &self.mask_uniform_buffer,
-                    (ctx_idx * UNIFORM_ALIGN) as u64,
-                    &pack_f32_24(&mask_ub),
-                );
+                let packed_mask = pack_f32_24(&mask_ub);
+                let base = ctx_idx * UNIFORM_ALIGN;
+                self.mask_ub_scratch[base..base + packed_mask.len()].copy_from_slice(&packed_mask);
 
                 let mut clip_ub = [0.0f32; 24];
                 clip_ub[0..16].copy_from_slice(mat_draw.as_slice());
                 clip_ub[16..20].copy_from_slice(&layout.channel_flag());
                 clip_ub[20] = if ctx.inverted() { 1.0 } else { 0.0 };
-                queue.write_buffer(
-                    &self.clip_uniform_buffer,
-                    (ctx_idx * UNIFORM_ALIGN) as u64,
-                    &pack_f32_24(&clip_ub),
-                );
+                let packed_clip = pack_f32_24(&clip_ub);
+                self.clip_ub_scratch[base..base + packed_clip.len()].copy_from_slice(&packed_clip);
+                any_ctx = true;
 
                 for &d_idx in ctx.drawable_indices() {
-                    if let Some(slot) = drawable_to_ctx.get_mut(d_idx) {
+                    if let Some(slot) = self.drawable_to_ctx_scratch.get_mut(d_idx) {
                         *slot = Some(ctx_idx);
                     }
                 }
+            }
+            if any_ctx {
+                queue.write_buffer(&self.mask_uniform_buffer, 0, &self.mask_ub_scratch);
+                queue.write_buffer(&self.clip_uniform_buffer, 0, &self.clip_ub_scratch);
             }
         }
 
@@ -1459,7 +1513,7 @@ impl Live2DRenderer {
                 };
 
                 let mode_idx = blend_mode_index(info.blend_mode());
-                if let Some(ctx_idx) = drawable_to_ctx.get(d_idx).copied().flatten() {
+                if let Some(ctx_idx) = self.drawable_to_ctx_scratch.get(d_idx).copied().flatten() {
                     let dyn_offset = (ctx_idx * UNIFORM_ALIGN) as u32;
                     pass.set_pipeline(&self.pipelines_masked[mode_idx]);
                     pass.set_bind_group(1, &tex.bind_group, &[]);

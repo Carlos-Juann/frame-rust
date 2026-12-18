@@ -335,6 +335,11 @@ impl Drop for OwnedProcessHandle {
 }
 
 fn query_hwnd_exe_basename(hwnd: HWND) -> Option<String> {
+    use std::cell::RefCell;
+    thread_local! {
+        static LAST_FG_EXE: RefCell<(u32, Option<String>)> = const { RefCell::new((0, None)) };
+    }
+
     let mut pid: u32 = 0;
     // SAFETY: `GetWindowThreadProcessId` writes the owning process ID into `pid`.
     unsafe {
@@ -342,6 +347,12 @@ fn query_hwnd_exe_basename(hwnd: HWND) -> Option<String> {
     }
     if pid == 0 {
         return None;
+    }
+    if let Some(cached) = LAST_FG_EXE.with(|cell| {
+        let guard = cell.borrow();
+        (guard.0 == pid).then(|| guard.1.clone())
+    }) {
+        return cached;
     }
     // SAFETY: Requesting read-only limited process info (`PROCESS_QUERY_LIMITED_INFORMATION`).
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
@@ -362,7 +373,11 @@ fn query_hwnd_exe_basename(hwnd: HWND) -> Option<String> {
     .ok()?;
     let full = String::from_utf16_lossy(&buf[..len as usize]);
     let base = full.rsplit(['\\', '/']).next()?.trim();
-    (!base.is_empty()).then(|| base.to_ascii_lowercase())
+    let resolved = (!base.is_empty()).then(|| base.to_ascii_lowercase());
+    LAST_FG_EXE.with(|cell| {
+        *cell.borrow_mut() = (pid, resolved.clone());
+    });
+    resolved
 }
 
 /// Collects live fullscreen + power signals from Win32/DWM, ignoring Explorer desktop

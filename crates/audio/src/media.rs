@@ -6,7 +6,7 @@
 //! detection (`AtomicU64` revision) for Wallpaper Engine SceneScript and Web API listeners.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -82,6 +82,7 @@ impl Drop for ComMtaGuard {
 /// Background Windows SMTC monitor with lock-free revision-gated snapshots.
 pub struct SmtcMediaMonitor {
     stop_flag: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     revision: Arc<AtomicU64>,
     shared: Arc<Mutex<MediaMetadataSnapshot>>,
     thread: Option<JoinHandle<()>>,
@@ -92,22 +93,25 @@ impl SmtcMediaMonitor {
     #[must_use]
     pub fn start() -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let revision = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Mutex::new(MediaMetadataSnapshot::default()));
 
         let stop_bg = Arc::clone(&stop_flag);
+        let wake_bg = Arc::clone(&wake);
         let rev_bg = Arc::clone(&revision);
         let shared_bg = Arc::clone(&shared);
 
         let thread = thread::Builder::new()
             .name("frame-smtc-media".to_string())
             .spawn(move || {
-                smtc_worker_loop(&stop_bg, &rev_bg, &shared_bg);
+                smtc_worker_loop(&stop_bg, &wake_bg, &rev_bg, &shared_bg);
             })
             .ok();
 
         Self {
             stop_flag,
+            wake,
             revision,
             shared,
             thread,
@@ -135,6 +139,10 @@ impl SmtcMediaMonitor {
     /// Stops the background SMTC monitor thread cleanly.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(_g) = lock.lock() {
+            cvar.notify_all();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -149,6 +157,7 @@ impl Drop for SmtcMediaMonitor {
 
 fn smtc_worker_loop(
     stop_flag: &AtomicBool,
+    wake: &(Mutex<()>, Condvar),
     revision: &AtomicU64,
     shared: &Mutex<MediaMetadataSnapshot>,
 ) {
@@ -175,12 +184,9 @@ fn smtc_worker_loop(
             revision.fetch_add(1, Ordering::Release);
         }
 
-        // Sleep in small increments so `stop()` returns promptly on Ctrl-C.
-        for _ in 0..15 {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+        let (lock, cvar) = wake;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout(guard, Duration::from_millis(750));
         }
     }
 }
