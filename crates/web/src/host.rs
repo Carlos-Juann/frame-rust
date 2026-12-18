@@ -104,6 +104,7 @@ impl WebWallpaperView {
         let initial_general_json = serde_json::to_string(&serde_json::json!({
             "fps": config.target_fps,
             "language": config.language,
+            "__frameMuted": config.muted,
         }))
         .map_err(|e| WebError::Serialization(e.to_string()))?;
 
@@ -127,70 +128,99 @@ impl WebWallpaperView {
 
         let data_dir = web_wallpaper_data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
-        let mut web_context = WebContext::new(Some(data_dir));
 
-        let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_bounds(bounds)
-            .with_background_color((0, 0, 0, 255))
-            .with_autoplay(true)
-            .with_devtools(config.devtools)
-            .with_default_context_menus(config.devtools)
-            .with_browser_accelerator_keys(config.devtools)
-            .with_https_scheme(true)
-            .with_initialization_script(&preload_js)
-            .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
-                serve_local_asset(&root_for_protocol, &req)
-            });
-        // Prevent Chromium from throttling or stalling animation frames when the WebView2
-        // child sits behind desktop icons (`Progman`/`SHELLDLL_DefView`), while stripping
-        // unused browser services and capping V8/GPU scratch pools to minimize RAM/GPU overhead.
-        let mut browser_args = String::from(
-            "--autoplay-policy=no-user-gesture-required \
-             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess \
-             --disable-background-networking \
-             --disable-component-update \
-             --disable-sync \
-             --disable-default-apps \
-             --disable-extensions \
-             --disable-speech-api \
-             --renderer-process-limit=1 \
-             --js-flags=--max-old-space-size=128,--optimize-for-size \
-             --force-gpu-mem-available-mb=128 \
-             --disk-cache-size=16777216 \
-             --disable-background-timer-throttling \
-             --disable-renderer-backgrounding \
-             --disable-backgrounding-occluded-windows",
-        );
-        if config.muted {
-            browser_args.push_str(" --mute-audio");
-        }
-        builder = builder.with_additional_browser_args(&browser_args);
-        let webview = builder
-            .with_ipc_handler(move |req| {
-                if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
-                    let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                    let parsed = match msg_type {
-                        "domReady" => Some(WebIpcMessage::DomReady),
-                        "requestRandomFile" => Some(WebIpcMessage::RequestRandomFile {
-                            id: val.get("id").and_then(Value::as_u64).unwrap_or(0),
-                            property_name: val
-                                .get("propertyName")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        }),
-                        _ => None,
-                    };
-                    if let Some(m) = parsed
-                        && let Ok(mut guard) = ipc_sink.lock()
-                    {
-                        guard.push(m);
+        // Keep `browser_args` 100% identical across all web wallpapers (never toggle `--mute-audio`
+        // here; muting is handled at runtime in the preload shim) so WebView2 never rejects a shared
+        // `webview-wallpaper` profile with `HRESULT(0x8007139F)` (`ERROR_INVALID_STATE`).
+        const BROWSER_ARGS: &str = "\
+            --autoplay-policy=no-user-gesture-required \
+            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
+            --no-first-run \
+            --no-default-browser-check \
+            --disable-domain-reliability \
+            --disable-client-side-phishing-detection \
+            --disable-breakpad \
+            --disable-background-networking \
+            --disable-component-update \
+            --disable-sync \
+            --disable-default-apps \
+            --disable-extensions \
+            --disable-speech-api \
+            --renderer-process-limit=1 \
+            --js-flags=--max-old-space-size=128,--optimize-for-size \
+            --force-gpu-mem-available-mb=128 \
+            --disk-cache-size=16777216 \
+            --disable-background-timer-throttling \
+            --disable-renderer-backgrounding \
+            --disable-backgrounding-occluded-windows";
+
+        // Retry briefly if a retiring overlap-hotswap worker is still releasing the WebView2
+        // environment lock (`0x8007139F` / `ERROR_INVALID_STATE`).
+        let mut last_err = String::new();
+        let mut created = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250 * u64::from(attempt)));
+            }
+            let mut web_context = WebContext::new(Some(data_dir.clone()));
+            let root_for_protocol = root_for_protocol.clone();
+            let ipc_sink = Arc::clone(&ipc_sink);
+            let res = WebViewBuilder::new_with_web_context(&mut web_context)
+                .with_bounds(bounds)
+                .with_background_color((0, 0, 0, 255))
+                .with_autoplay(true)
+                .with_devtools(config.devtools)
+                .with_default_context_menus(config.devtools)
+                .with_browser_accelerator_keys(config.devtools)
+                .with_https_scheme(true)
+                .with_initialization_script(&preload_js)
+                .with_additional_browser_args(BROWSER_ARGS)
+                .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
+                    serve_local_asset(&root_for_protocol, &req)
+                })
+                .with_ipc_handler(move |req| {
+                    if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
+                        let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                        let parsed = match msg_type {
+                            "domReady" => Some(WebIpcMessage::DomReady),
+                            "requestRandomFile" => Some(WebIpcMessage::RequestRandomFile {
+                                id: val.get("id").and_then(Value::as_u64).unwrap_or(0),
+                                property_name: val
+                                    .get("propertyName")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(m) = parsed
+                            && let Ok(mut guard) = ipc_sink.lock()
+                        {
+                            guard.push(m);
+                        }
                     }
+                })
+                .with_url(&entry_url)
+                .build_as_child(parent_window);
+            match res {
+                Ok(wv) => {
+                    created = Some((wv, web_context));
+                    break;
                 }
-            })
-            .with_url(&entry_url)
-            .build_as_child(parent_window)
-            .map_err(|e| WebError::WebView(e.to_string()))?;
+                Err(e) => {
+                    last_err = e.to_string();
+                    if !last_err.contains("0x8007139F") && !last_err.contains("8007139f") {
+                        break;
+                    }
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        error = %last_err,
+                        "transient WebView2 0x8007139F during startup; retrying"
+                    );
+                }
+            }
+        }
+        let (webview, web_context) = created.ok_or(WebError::WebView(last_err))?;
 
         tracing::info!(
             url = %entry_url,
@@ -246,16 +276,14 @@ impl WebWallpaperView {
         self.paused
     }
 
-    /// Mutes or unmutes `<audio>`/`<video>` elements inside the web wallpaper at runtime.
+    /// Mutes or unmutes `<audio>`/`<video>` and Web Audio contexts inside the web wallpaper at runtime.
     pub fn set_muted(&mut self, muted: bool) {
         if self.muted == muted {
             return;
         }
         self.muted = muted;
         let flag = if muted { "true" } else { "false" };
-        let js = format!(
-            "(function(m){{try{{document.querySelectorAll('audio,video').forEach(function(el){{el.muted=m;}});}}catch(e){{}}}})({flag});"
-        );
+        let js = format!("window.__frameBridge && window.__frameBridge.setMuted({flag});");
         let _ = self.webview.evaluate_script(&js);
     }
 

@@ -12,9 +12,11 @@ use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect, GetDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GA_PARENT, GW_HWNDPREV, GetAncestor,
-    GetClientRect, GetParent, GetWindow, GetWindowRect, RegisterClassW, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    GetClientRect, GetParent, GetWindow, GetWindowRect, HTTRANSPARENT, MA_NOACTIVATEANDEAT,
+    RegisterClassW, SWP_NOACTIVATE, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -83,7 +85,7 @@ impl WallpaperWindow {
         // SAFETY: `class_name_wide` was just registered against `hinstance`.
         let class_guard = unsafe { WindowClassGuard::new(class_name_wide, hinstance) };
 
-        let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         if target.mode == EmbeddingMode::RaisedDesktopProgmanChild {
             match composition_hint {
                 SurfaceCompositionHint::LayeredChild => ex_style |= WS_EX_LAYERED,
@@ -450,6 +452,23 @@ unsafe extern "system" fn wallpaper_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Forwarding unhandled messages to `DefWindowProcW` is standard Win32 contract.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATEANDEAT as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_WINDOWPOSCHANGING => {
+            let wp = lparam.0 as *mut WINDOWPOS;
+            if !wp.is_null() {
+                // SAFETY: `lparam` for `WM_WINDOWPOSCHANGING` is a valid mutable `WINDOWPOS` pointer
+                // supplied by Win32 for the duration of this window procedure call.
+                unsafe {
+                    (*wp).flags |= SWP_NOACTIVATE;
+                }
+            }
+            LRESULT(0)
+        }
+        _ => {
+            // SAFETY: Forwarding unhandled messages to `DefWindowProcW` is standard Win32 contract.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
 }

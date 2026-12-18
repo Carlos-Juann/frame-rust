@@ -160,9 +160,12 @@ impl VideoPlayer {
             ("interpolation", "no"),
             // Small demuxer cache keeps local looping wallpaper RAM footprint tiny.
             ("cache", "no"),
-            ("demuxer-max-bytes", "16MiB"),
-            ("demuxer-max-back-bytes", "4MiB"),
+            ("demuxer-max-bytes", "8MiB"),
+            ("demuxer-max-back-bytes", "2MiB"),
             ("hr-seek", "no"),
+            ("sub", "no"),
+            ("audio-display", "no"),
+            ("deband", "no"),
             // Fast bilinear/spline scaling keeps integrated GPU power near minimum.
             ("scale", "bilinear"),
             ("cscale", "bilinear"),

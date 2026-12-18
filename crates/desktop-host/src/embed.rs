@@ -9,9 +9,9 @@ use windows::Win32::Graphics::Gdi::{
     RedrawWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SMTO_NORMAL, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SMTO_NORMAL, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
     SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_CHILD,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     WS_THICKFRAME,
@@ -444,6 +444,38 @@ pub fn show_embedded_window(child_hwnd: HWND, target: &DesktopEmbedTarget) {
     // reveals it cleanly behind `SHELLDLL_DefView` without disturbing foreground focus.
     unsafe {
         let _ = SetWindowPos(child_hwnd, target.insert_after_hwnd, 0, 0, 0, 0, flags);
+    }
+}
+
+/// Re-pins an embedded wallpaper window strictly behind `SHELLDLL_DefView` if a child surface
+/// (such as `libmpv` D3D11 flip or WebView2) or Explorer desktop click floated it to the top of
+/// `Progman`'s Z-order.
+pub fn ensure_window_behind_icons(child_hwnd: HWND, target: &DesktopEmbedTarget) {
+    if child_hwnd.0.is_null() {
+        return;
+    }
+    let Some(defview) = target.insert_after_hwnd else {
+        return;
+    };
+    // SAFETY: `child_hwnd` is caller-owned and non-null; `GW_HWNDPREV` inspects the sibling
+    // immediately in front of it without mutating state.
+    let prev = unsafe { GetWindow(child_hwnd, GW_HWNDPREV) }
+        .ok()
+        .filter(|h| !h.0.is_null());
+    if prev.is_none() {
+        tracing::debug!("wallpaper window floated above SHELLDLL_DefView; restoring Z-order");
+        // SAFETY: Re-pins `child_hwnd` behind `defview` without moving, resizing, or activating.
+        unsafe {
+            let _ = SetWindowPos(
+                child_hwnd,
+                Some(defview),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 

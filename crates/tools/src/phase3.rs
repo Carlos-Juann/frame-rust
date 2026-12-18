@@ -173,6 +173,8 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         target_fps,
         devtools,
         muted,
+        render_scale_percent,
+        high_perf_gpu,
         watch_other_audio && !muted,
         max_seconds,
         &stop,
@@ -324,6 +326,8 @@ fn run_web_event_loop(
     target_fps: u32,
     devtools: bool,
     muted: bool,
+    render_scale_percent: u8,
+    high_perf_gpu: bool,
     watch_other_audio: bool,
     max_seconds: Option<u64>,
     stop: &Arc<AtomicBool>,
@@ -401,8 +405,8 @@ fn run_web_event_loop(
                             project: project.cloned(),
                             devtools,
                             muted,
-                            render_scale_percent: 100,
-                            high_perf_gpu: false,
+                            render_scale_percent,
+                            high_perf_gpu,
                         };
                         let view = WebWallpaperView::build_for_window(win, cfg)
                             .map_err(|e| e.to_string())?;

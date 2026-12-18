@@ -148,14 +148,23 @@ impl UiSession {
         let _ = std::fs::create_dir_all(&data_dir);
         let mut web_context = WebContext::new(Some(data_dir));
 
-        let ui_browser_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate \
-             --disable-background-networking \
-             --disable-component-update \
-             --disable-sync \
-             --disable-default-apps \
-             --disable-extensions \
-             --disable-speech-api \
-             --js-flags=--max-old-space-size=128";
+        let ui_browser_args = "\
+            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
+            --no-first-run \
+            --no-default-browser-check \
+            --disable-domain-reliability \
+            --disable-client-side-phishing-detection \
+            --disable-breakpad \
+            --disable-background-networking \
+            --disable-component-update \
+            --disable-sync \
+            --disable-default-apps \
+            --disable-extensions \
+            --disable-speech-api \
+            --renderer-process-limit=1 \
+            --js-flags=--max-old-space-size=128,--optimize-for-size \
+            --force-gpu-mem-available-mb=96 \
+            --disk-cache-size=16777216";
 
         let drag_active = Arc::new(AtomicBool::new(false));
         let drag_dirty = Arc::new(AtomicBool::new(false));
@@ -386,6 +395,8 @@ pub struct UiApp {
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
     single_instance: Option<SingleInstanceGuard>,
+    pending_auto_resume: Option<(u8, Instant)>,
+    auto_resume_retries_used: u8,
     running: bool,
     // Dropped last so STA COM remains initialized until WebView2 and Win32 windows are torn down.
     _com: ComApartmentGuard,
@@ -464,6 +475,8 @@ impl UiApp {
             watcher,
             accent,
             single_instance: None,
+            pending_auto_resume: None,
+            auto_resume_retries_used: 0,
             running: true,
             _com: com,
         };
@@ -479,33 +492,10 @@ impl UiApp {
         app.rescan_library();
 
         if app.config.auto_resume {
-            let assignments: Vec<(String, PathBuf)> = app
-                .settings
-                .monitors
-                .iter()
-                .filter(|(_, a)| a.wallpaper_path.exists())
-                .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
-                .collect();
-            if let Some((_, default_path)) = assignments.iter().find(|(k, _)| k == "default") {
-                let title = app.find_title_for_path(default_path);
-                if let Err(err) = app.supervisor.apply_on_monitor(
-                    "default",
-                    default_path.clone(),
-                    title,
-                    &app.settings,
-                ) {
-                    tracing::warn!("auto-resume skipped: {err}");
-                }
-            } else {
-                for (mon_key, wp_path) in assignments {
-                    let title = app.find_title_for_path(&wp_path);
-                    if let Err(err) =
-                        app.supervisor
-                            .apply_on_monitor(&mon_key, wp_path, title, &app.settings)
-                    {
-                        tracing::warn!("auto-resume on {mon_key} skipped: {err}");
-                    }
-                }
+            let had_assignments = !app.settings.monitors.is_empty();
+            let resumed_ok = app.try_auto_resume();
+            if had_assignments && !resumed_ok {
+                app.pending_auto_resume = Some((1, Instant::now() + Duration::from_millis(1500)));
             }
         }
 
@@ -777,15 +767,63 @@ impl UiApp {
             // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
-                let err_toast = self
-                    .supervisor
-                    .status(&self.settings)
-                    .last_error
-                    .map(|msg| UiToast {
+                let status = self.supervisor.status(&self.settings);
+                // If an auto-resumed worker fails right after Windows logon (e.g. Explorer
+                // `Progman` not ready yet or transient WebView2 lock), schedule a quiet retry.
+                if status.last_error.is_some()
+                    && self.config.auto_resume
+                    && !self.settings.monitors.is_empty()
+                    && started.elapsed() < Duration::from_secs(20)
+                    && self.pending_auto_resume.is_none()
+                    && self.auto_resume_retries_used < 4
+                    && status.worker_count == 0
+                {
+                    self.auto_resume_retries_used += 1;
+                    let attempt = self.auto_resume_retries_used;
+                    let delay_ms = match attempt {
+                        1 => 1500,
+                        2 => 3000,
+                        3 => 6000,
+                        _ => 10_000,
+                    };
+                    tracing::info!(
+                        attempt,
+                        delay_ms,
+                        "scheduling startup auto-resume retry after early worker exit"
+                    );
+                    self.pending_auto_resume =
+                        Some((attempt, Instant::now() + Duration::from_millis(delay_ms)));
+                } else {
+                    let err_toast = status.last_error.map(|msg| UiToast {
                         kind: "error".into(),
                         message: format!("Wallpaper failed: {msg}"),
                     });
-                self.push_state_to_ui(err_toast);
+                    self.push_state_to_ui(err_toast);
+                }
+            } else if let Some((attempt, due)) = self.pending_auto_resume
+                && Instant::now() >= due
+            {
+                if self.supervisor.status(&self.settings).worker_count > 0 {
+                    self.pending_auto_resume = None;
+                } else if self.try_auto_resume() {
+                    tracing::info!(attempt, "startup auto-resume succeeded on retry");
+                    self.pending_auto_resume = None;
+                    self.sync_tray_tooltip();
+                    self.push_state_to_ui(None);
+                } else if attempt < 4 {
+                    self.auto_resume_retries_used = attempt + 1;
+                    let delay_ms = match attempt {
+                        1 => 3000,
+                        2 => 6000,
+                        _ => 10_000,
+                    };
+                    self.pending_auto_resume = Some((
+                        attempt + 1,
+                        Instant::now() + Duration::from_millis(delay_ms),
+                    ));
+                } else {
+                    self.pending_auto_resume = None;
+                }
             } else if last_telemetry.elapsed() >= Duration::from_secs(2) {
                 last_telemetry = Instant::now();
                 if let Some(ref session) = self.session
@@ -840,6 +878,44 @@ impl UiApp {
             }
         }
         Ok(())
+    }
+
+    fn try_auto_resume(&mut self) -> bool {
+        let assignments: Vec<(String, PathBuf)> = self
+            .settings
+            .monitors
+            .iter()
+            .filter(|(_, a)| a.wallpaper_path.exists())
+            .map(|(k, a)| (k.clone(), a.wallpaper_path.clone()))
+            .collect();
+        if assignments.is_empty() {
+            return false;
+        }
+        let mut all_ok = true;
+        if let Some((_, default_path)) = assignments.iter().find(|(k, _)| k == "default") {
+            let title = self.find_title_for_path(default_path);
+            if let Err(err) = self.supervisor.apply_on_monitor(
+                "default",
+                default_path.clone(),
+                title,
+                &self.settings,
+            ) {
+                tracing::warn!("auto-resume skipped: {err}");
+                all_ok = false;
+            }
+        } else {
+            for (mon_key, wp_path) in assignments {
+                let title = self.find_title_for_path(&wp_path);
+                if let Err(err) =
+                    self.supervisor
+                        .apply_on_monitor(&mon_key, wp_path, title, &self.settings)
+                {
+                    tracing::warn!("auto-resume on {mon_key} skipped: {err}");
+                    all_ok = false;
+                }
+            }
+        }
+        all_ok
     }
 
     /// Attaches a [`SingleInstanceGuard`] so duplicate launches wake and restore this window.

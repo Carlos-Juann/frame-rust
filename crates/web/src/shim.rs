@@ -129,6 +129,60 @@ pub fn build_preload_shim_js_with_options(
     }} catch (_) {{}}
   }}
 
+  // Track Web Audio contexts so pausing or muting suspends them completely at runtime
+  // (avoiding per-wallpaper `--mute-audio` browser args that trigger WebView2 0x8007139F).
+  const __frameAudioContexts = [];
+  function __syncAudioContexts() {{
+    const shouldSuspend = state.paused || state.muted;
+    for (let i = 0; i < __frameAudioContexts.length; i++) {{
+      const ctx = __frameAudioContexts[i];
+      if (!ctx || ctx.state === "closed") continue;
+      try {{
+        if (shouldSuspend && ctx.state === "running") ctx.suspend().catch(function() {{}});
+        else if (!shouldSuspend && ctx.state === "suspended") ctx.resume().catch(function() {{}});
+      }} catch (_) {{}}
+    }}
+  }}
+  ["AudioContext", "webkitAudioContext"].forEach(function(ctorName) {{
+    const Orig = window[ctorName];
+    if (typeof Orig !== "function") return;
+    try {{
+      const Wrapped = function() {{
+        const ctx = new (Function.prototype.bind.apply(Orig, [null].concat(Array.prototype.slice.call(arguments))))();
+        __frameAudioContexts.push(ctx);
+        if (state.paused || state.muted) {{
+          try {{ ctx.suspend().catch(function() {{}}); }} catch (_) {{}}
+        }}
+        return ctx;
+      }};
+      Wrapped.prototype = Orig.prototype;
+      window[ctorName] = Wrapped;
+    }} catch (_) {{}}
+  }});
+
+  // Enforce runtime mute on newly played `<audio>`/`<video>` elements when `state.muted` is true.
+  if (typeof HTMLMediaElement !== "undefined") {{
+    try {{
+      const __origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function() {{
+        if (state.muted) this.muted = true;
+        return __origPlay.apply(this, arguments);
+      }};
+    }} catch (_) {{}}
+  }}
+
+  // Expose paused state through Page Visibility API so Three.js/PixiJS/GSAP loops sleep on pause.
+  try {{
+    Object.defineProperty(document, "hidden", {{
+      configurable: true,
+      get: function() {{ return Boolean(state.paused); }},
+    }});
+    Object.defineProperty(document, "visibilityState", {{
+      configurable: true,
+      get: function() {{ return state.paused ? "hidden" : "visible"; }},
+    }});
+  }} catch (_) {{}}
+
   const state = {{
     audioListeners: [],
     mediaStatusListeners: [],
@@ -143,10 +197,15 @@ pub fn build_preload_shim_js_with_options(
     initialDelivered: false,
     hasMouseMoveListener: false,
     paused: false,
+    muted: false,
     targetFps: 30,
   }};
   if (state.initialGeneralProps && Number(state.initialGeneralProps.fps) > 0) {{
     state.targetFps = Number(state.initialGeneralProps.fps);
+  }}
+  if (state.initialGeneralProps && state.initialGeneralProps.__frameMuted === true) {{
+    state.muted = true;
+    __syncAudioContexts();
   }}
 
   // Pace `requestAnimationFrame` to `targetFps` (using `setTimeout` between frames so Chromium's
@@ -463,10 +522,21 @@ pub fn build_preload_shim_js_with_options(
         if (state.resumeRaf) state.resumeRaf();
         if (state.resumeIntervals) state.resumeIntervals();
       }}
+      __syncAudioContexts();
+      try {{
+        document.dispatchEvent(new Event("visibilitychange"));
+      }} catch (_) {{}}
       const l = window.wallpaperPropertyListener;
       if (l && typeof l.setPaused === "function") {{
         l.setPaused(Boolean(isPaused));
       }}
+    }},
+    setMuted: function(isMuted) {{
+      state.muted = Boolean(isMuted);
+      try {{
+        document.querySelectorAll("audio,video").forEach(function(el) {{ el.muted = state.muted; }});
+      }} catch (_) {{}}
+      __syncAudioContexts();
     }},
     directoryFilesAddedOrChanged: function(propertyName, changedFiles) {{
       const l = window.wallpaperPropertyListener;
@@ -757,6 +827,8 @@ mod tests {
         assert!(scaled.contains("const __frameRenderScale = 0.7500;"));
         assert!(scaled.contains(r#"powerPreference: "low-power""#));
         assert!(scaled.contains("state.pauseIntervals"));
+        assert!(scaled.contains("visibilitychange"));
+        assert!(scaled.contains("__frameAudioContexts"));
     }
 
     #[test]

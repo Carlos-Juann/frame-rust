@@ -376,6 +376,11 @@ impl DesktopHost {
         let power_dirty = self.flags.power_changed.swap(false, Ordering::AcqRel);
         if check_pause_now || power_dirty {
             self.refresh_pause_states();
+            if !self.config.synthetic_host {
+                for win in &self.windows {
+                    crate::embed::ensure_window_behind_icons(win.hwnd(), &self.target);
+                }
+            }
         }
         out.pause_states = self.last_pause_states.clone();
         out.app_rule_mute = self.last_app_rule_mute;

@@ -344,26 +344,29 @@ impl MediaWallpaperView {
         let _ = fs::create_dir_all(&data_dir);
         let mut web_context = WebContext::new(Some(data_dir));
 
-        let mut args = String::from(
-            "--autoplay-policy=no-user-gesture-required \
-             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess \
-             --disable-background-networking \
-             --disable-component-update \
-             --disable-sync \
-             --disable-default-apps \
-             --disable-extensions \
-             --disable-speech-api \
-             --renderer-process-limit=1 \
-             --js-flags=--max-old-space-size=64,--optimize-for-size \
-             --force-gpu-mem-available-mb=128 \
-             --disk-cache-size=8388608 \
-             --disable-background-timer-throttling \
-             --disable-renderer-backgrounding \
-             --disable-backgrounding-occluded-windows",
-        );
-        if config.muted || config.volume <= 0.001 {
-            args.push_str(" --mute-audio");
-        }
+        // Keep `args` identical across all media wallpapers (mute is controlled via the `<video>`
+        // element in HTML/JS) to avoid WebView2 `0x8007139F` environment mismatch errors.
+        const MEDIA_ARGS: &str = "\
+            --autoplay-policy=no-user-gesture-required \
+            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
+            --no-first-run \
+            --no-default-browser-check \
+            --disable-domain-reliability \
+            --disable-client-side-phishing-detection \
+            --disable-breakpad \
+            --disable-background-networking \
+            --disable-component-update \
+            --disable-sync \
+            --disable-default-apps \
+            --disable-extensions \
+            --disable-speech-api \
+            --renderer-process-limit=1 \
+            --js-flags=--max-old-space-size=64,--optimize-for-size \
+            --force-gpu-mem-available-mb=128 \
+            --disk-cache-size=8388608 \
+            --disable-background-timer-throttling \
+            --disable-renderer-backgrounding \
+            --disable-backgrounding-occluded-windows";
 
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(bounds)
@@ -372,7 +375,7 @@ impl MediaWallpaperView {
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_https_scheme(true)
-            .with_additional_browser_args(&args)
+            .with_additional_browser_args(MEDIA_ARGS)
             .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_media_request(&media_path, &html, &req)
             })
