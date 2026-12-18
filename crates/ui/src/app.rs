@@ -113,6 +113,8 @@ struct UiSession {
     window: UiWindow,
     webview_visible: bool,
     last_bounds: (u32, u32),
+    opened_at: Instant,
+    did_initial_trim: bool,
     drag_active: Arc<AtomicBool>,
     drag_dirty: Arc<AtomicBool>,
 }
@@ -248,18 +250,24 @@ impl UiSession {
             window,
             webview_visible: true,
             last_bounds: (w, h),
+            opened_at: Instant::now(),
+            did_initial_trim: false,
             drag_active,
             drag_dirty,
         })
     }
 
     fn reconcile_window_state(&mut self) {
+        if !self.did_initial_trim && self.opened_at.elapsed() >= Duration::from_secs(3) {
+            self.did_initial_trim = true;
+            frame_desktop_host::trim_webview_children_working_sets();
+        }
         match self.window.current_sync_state() {
             WindowSyncEvent::Minimized => {
                 if self.webview_visible {
                     let _ = self.webview.set_visible(false);
                     let _ = self.webview.set_memory_usage_level(MemoryUsageLevel::Low);
-                    trim_process_working_set();
+                    frame_desktop_host::trim_webview_children_working_sets();
                     self.webview_visible = false;
                 }
             }

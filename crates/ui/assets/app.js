@@ -1835,11 +1835,24 @@
 
     const img = document.getElementById("insp-preview");
     const fb = document.getElementById("insp-preview-fallback");
-    if (wp.previewUrl) {
+    const staticSrc = wp.previewThumbUrl || wp.previewUrl || null;
+    if (staticSrc) {
       img.hidden = false;
       fb.hidden = true;
-      if (img.src !== wp.previewUrl) img.src = wp.previewUrl;
+      img.dataset.staticSrc = staticSrc;
+      img.dataset.animSrc = wp.previewIsAnimated && wp.previewUrl ? wp.previewUrl : "";
+      const wantSrc = img.matches(":hover") && img.dataset.animSrc ? img.dataset.animSrc : staticSrc;
+      if (img.src !== wantSrc) img.src = wantSrc;
       img.alt = wp.title;
+      if (!img.dataset.hoverBound) {
+        img.dataset.hoverBound = "1";
+        img.addEventListener("mouseenter", () => {
+          if (img.dataset.animSrc && img.src !== img.dataset.animSrc) img.src = img.dataset.animSrc;
+        });
+        img.addEventListener("mouseleave", () => {
+          if (img.dataset.staticSrc && img.src !== img.dataset.staticSrc) img.src = img.dataset.staticSrc;
+        });
+      }
     } else {
       img.hidden = true;
       fb.hidden = false;
@@ -2159,9 +2172,9 @@
       rect.style.width = `${Math.max(100, Math.round(m.width * scale))}px`;
       rect.style.height = `${Math.max(66, Math.round(m.height * scale))}px`;
 
-      if (wp && wp.previewUrl) {
+      if (wp && (wp.previewThumbUrl || wp.previewUrl)) {
         const img = document.createElement("img");
-        img.src = wp.previewUrl;
+        img.src = wp.previewThumbUrl || wp.previewUrl;
         img.alt = "";
         rect.appendChild(img);
       }

@@ -138,6 +138,87 @@ pub fn trim_process_tree_working_sets() {
     }
 }
 
+/// Trims unused working-set pages for the calling process and any direct `msedgewebview2.exe`
+/// child sub-tree (without touching sibling non-WebView2 children such as `frame-tools.exe`).
+pub fn trim_webview_children_working_sets() {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_SET_QUOTA, SetProcessWorkingSetSize,
+    };
+
+    trim_process_working_set();
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes a read-only process snapshot.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
+    if snap.is_invalid() {
+        return;
+    }
+
+    let mut rows: Vec<(u32, u32, String)> = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `snap` is valid and `entry.dwSize` matches `PROCESSENTRY32W`.
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+            rows.push((entry.th32ParentProcessID, entry.th32ProcessID, name));
+            // SAFETY: Continuing iteration over the same valid snapshot handle.
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    // SAFETY: Closing the snapshot handle acquired above.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+
+    // SAFETY: `GetCurrentProcessId()` is a pure read-only Win32 query.
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut frontier: Vec<u32> = rows
+        .iter()
+        .filter(|(ppid, pid, name)| {
+            *ppid == self_pid && *pid != self_pid && name == "msedgewebview2.exe"
+        })
+        .map(|(_, pid, _)| *pid)
+        .collect();
+    let mut targets = frontier.clone();
+    while let Some(parent) = frontier.pop() {
+        for (ppid, pid, _) in &rows {
+            if *ppid == parent && *pid != self_pid && !targets.contains(pid) {
+                targets.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+
+    for pid in targets {
+        // SAFETY: Requesting only `PROCESS_SET_QUOTA` for our own WebView2 sub-process.
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_SET_QUOTA, false, pid) }
+            && !handle.is_invalid()
+        {
+            // SAFETY: `usize::MAX` min/max requests Windows to trim idle working-set pages.
+            unsafe {
+                let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
 /// Drops the calling process and all descendant child processes (e.g. `msedgewebview2.exe`)
 /// to `BELOW_NORMAL_PRIORITY_CLASS` so background web wallpapers yield CPU to foreground apps.
 pub fn lower_process_tree_priority_below_normal() {
