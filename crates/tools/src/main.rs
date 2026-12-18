@@ -1099,7 +1099,7 @@ fn run_media_with_builtin_webview(
         if events.all_monitors_paused() {
             if !was_all_paused {
                 was_all_paused = true;
-                frame_desktop_host::trim_process_working_set();
+                frame_desktop_host::trim_process_tree_working_sets();
             }
             host.wait_for_events(500);
         } else {

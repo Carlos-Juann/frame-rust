@@ -361,8 +361,13 @@ impl MediaWallpaperView {
             --disable-extensions \
             --disable-speech-api \
             --renderer-process-limit=1 \
+            --num-raster-threads=1 \
+            --disable-checker-imaging \
+            --default-tile-width=256 \
+            --default-tile-height=256 \
+            --max-tiles-for-interest-area=16 \
             --js-flags=--max-old-space-size=64,--optimize-for-size \
-            --force-gpu-mem-available-mb=128 \
+            --force-gpu-mem-available-mb=64 \
             --disk-cache-size=8388608 \
             --disable-background-timer-throttling \
             --disable-renderer-backgrounding \

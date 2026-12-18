@@ -350,6 +350,8 @@ fn run_web_event_loop(
     let mut sent_media_status = false;
     let mut sent_silent_audio = true;
     let mut last_cursor_sent: Option<(String, i32, i32)> = None;
+    let mut was_all_paused = false;
+    let mut did_post_load_trim = false;
 
     'web_loop: while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -428,11 +430,22 @@ fn run_web_event_loop(
                 view.set_muted(eff_muted);
             }
 
+            if !did_post_load_trim && start.elapsed() >= Duration::from_secs(4) {
+                did_post_load_trim = true;
+                frame_desktop_host::lower_process_tree_priority_below_normal();
+                frame_desktop_host::trim_process_tree_working_sets();
+            }
+
             if ev.all_monitors_paused() {
-                host.wait_for_events(250);
+                if !was_all_paused {
+                    was_all_paused = true;
+                    frame_desktop_host::trim_process_tree_working_sets();
+                }
+                host.wait_for_events(500);
                 next_tick = Instant::now();
                 continue;
             }
+            was_all_paused = false;
 
             if now >= next_tick {
                 break ev;

@@ -162,8 +162,13 @@ impl UiSession {
             --disable-extensions \
             --disable-speech-api \
             --renderer-process-limit=1 \
+            --num-raster-threads=1 \
+            --disable-checker-imaging \
+            --default-tile-width=256 \
+            --default-tile-height=256 \
+            --max-tiles-for-interest-area=16 \
             --js-flags=--max-old-space-size=128,--optimize-for-size \
-            --force-gpu-mem-available-mb=96 \
+            --force-gpu-mem-available-mb=64 \
             --disk-cache-size=16777216";
 
         let drag_active = Arc::new(AtomicBool::new(false));
@@ -490,6 +495,7 @@ impl UiApp {
         }
 
         app.rescan_library();
+        trim_process_working_set();
 
         if app.config.auto_resume {
             let had_assignments = !app.settings.monitors.is_empty();

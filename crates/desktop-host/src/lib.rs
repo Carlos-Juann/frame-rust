@@ -64,6 +64,106 @@ pub fn lower_process_priority_below_normal() {
     }
 }
 
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes a read-only process snapshot.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    if snap.is_invalid() {
+        return Vec::new();
+    }
+
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `snap` is a valid snapshot handle and `entry.dwSize` matches `PROCESSENTRY32W`.
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            edges.push((entry.th32ParentProcessID, entry.th32ProcessID));
+            // SAFETY: Continuing iteration over the same valid snapshot handle.
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    // SAFETY: Closing the snapshot handle acquired above.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+
+    let mut descendants = Vec::new();
+    let mut frontier = vec![root_pid];
+    while let Some(parent) = frontier.pop() {
+        for &(ppid, pid) in &edges {
+            if ppid == parent && pid != root_pid && !descendants.contains(&pid) {
+                descendants.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    descendants
+}
+
+/// Trims unused working-set pages for the calling process **and** all descendant child processes
+/// (such as WebView2's `msedgewebview2.exe` browser, renderer, and GPU sub-processes).
+pub fn trim_process_tree_working_sets() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_SET_QUOTA, SetProcessWorkingSetSize,
+    };
+
+    trim_process_working_set();
+    // SAFETY: `GetCurrentProcessId()` is a pure read-only Win32 query.
+    let self_pid = unsafe { GetCurrentProcessId() };
+    for pid in collect_descendant_pids(self_pid) {
+        // SAFETY: Requesting only `PROCESS_SET_QUOTA` for our own descendant process.
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_SET_QUOTA, false, pid) }
+            && !handle.is_invalid()
+        {
+            // SAFETY: `usize::MAX` min/max requests Windows to trim idle working-set pages.
+            unsafe {
+                let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Drops the calling process and all descendant child processes (e.g. `msedgewebview2.exe`)
+/// to `BELOW_NORMAL_PRIORITY_CLASS` so background web wallpapers yield CPU to foreground apps.
+pub fn lower_process_tree_priority_below_normal() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcessId, OpenProcess, PROCESS_SET_INFORMATION,
+        SetPriorityClass,
+    };
+
+    lower_process_priority_below_normal();
+    // SAFETY: `GetCurrentProcessId()` is a pure read-only Win32 query.
+    let self_pid = unsafe { GetCurrentProcessId() };
+    for pid in collect_descendant_pids(self_pid) {
+        // SAFETY: Requesting only `PROCESS_SET_INFORMATION` for our own descendant process.
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+            && !handle.is_invalid()
+        {
+            // SAFETY: Lowering priority class of a descendant process owned by this session.
+            unsafe {
+                let _ = SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
 /// Signals an existing named Win32 event (used by background wallpaper workers to notify
 /// `WallpaperSupervisor` that frame 1 has presented so any retiring worker can exit with
 /// zero blank-desktop gap).
