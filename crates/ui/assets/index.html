@@ -347,10 +347,10 @@
           <div class="command-bar discover-command-bar">
             <div class="win-pivot" id="discover-source-pivot">
               <button class="win-seg is-active" data-discover-src="workshop" title="Browse Wallpaper Engine Steam Workshop (requires Wallpaper Engine on Steam)">Steam Workshop</button>
-              <button class="win-seg" data-discover-src="wallhaven" title="Free 4K/8K SFW static wallpapers via Wallhaven API (no API key required)">Wallhaven (4K)</button>
-              <button class="win-seg" data-discover-src="nasa" title="Free Public Domain HD space &amp; Earth video loops from NASA">NASA Live</button>
-              <button class="win-seg" data-discover-src="wikimedia" title="Free CC0 / Public Domain / CC-BY video loops &amp; timelapses from Wikimedia Commons">Wikimedia Loops</button>
-              <button class="win-seg" data-discover-src="free" title="Built-in MIT interactive Web wallpapers — instant 1-click install">Free Catalog</button>
+              <button class="win-seg" data-discover-src="wallhaven" title="Browse free static wallpapers on Wallhaven">Wallhaven</button>
+              <button class="win-seg" data-discover-src="nasa" title="Browse space and Earth video loops from NASA">NASA Live</button>
+              <button class="win-seg" data-discover-src="wikimedia" title="Browse public domain video loops from Wikimedia Commons">Wikimedia</button>
+              <button class="win-seg" data-discover-src="free" title="Built-in free wallpapers">Free Catalog</button>
             </div>
 
             <div class="we-search" id="ws-search-wrap">
@@ -374,7 +374,7 @@
 
             <div class="toolbar-spacer"></div>
 
-            <span class="discover-free-note" id="discover-free-note" hidden>MIT Open Catalog · Instant 1-Click Install</span>
+            <span class="discover-free-note" id="discover-free-note" hidden>Built-in free wallpapers</span>
 
             <select class="win-select" id="ext-sort" aria-label="Wallhaven Sort" hidden>
               <option value="toplist">Top List</option>
@@ -516,7 +516,7 @@
                 <div class="ws-dl-meta" id="ws-dl-bytes">Preparing download…</div>
               </div>
               <p class="ws-hint" id="ws-insp-hint">
-                Installs instantly into your local library with zero external account required.
+                Downloads directly to your library.
               </p>
             </div>
 
@@ -533,15 +533,15 @@
           <div class="page-head-row">
             <div>
               <h1 class="page-title">Displays</h1>
-              <p class="page-subtitle">Choose how wallpapers span your monitors or click a display to assign individually</p>
+              <p class="page-subtitle">Choose a layout mode or select a monitor to assign a wallpaper</p>
             </div>
             <div class="header-actions">
-              <div class="win-pivot" id="display-mode-pivot" title="Multi-monitor layout mode">
+              <div class="win-pivot" id="display-mode-pivot" title="Multi-monitor layout">
                 <button class="win-seg is-active" data-display-mode="per_monitor">Per Display</button>
                 <button class="win-seg" data-display-mode="clone">Clone</button>
                 <button class="win-seg" data-display-mode="span">Span All</button>
               </div>
-              <button class="win-btn" id="btn-refresh-displays">Refresh Topology</button>
+              <button class="win-btn" id="btn-refresh-displays">Refresh</button>
             </div>
           </div>
 
@@ -559,7 +559,7 @@
           <div class="page-head-row">
             <div>
               <h1 class="page-title">Settings</h1>
-              <p class="page-subtitle">Saved atomically to <code id="settings-config-path"></code></p>
+              <p class="page-subtitle">Config file: <code id="settings-config-path"></code></p>
             </div>
             <div class="header-actions">
               <button class="win-btn" id="btn-run-wizard">Run Setup Wizard</button>
@@ -576,7 +576,7 @@
           </nav>
 
           <section class="settings-pane" data-settings-pane="quality">
-          <div class="settings-group-label">Graphics Quality &amp; Performance</div>
+          <div class="settings-group-label">Graphics</div>
           <div class="settings-stack">
             <div class="win-setting-card">
               <div class="setting-lead">
@@ -586,7 +586,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Quality preset</div>
-                  <div class="setting-desc">Applies a balanced set of FPS, render scale, particles, and 3D lighting defaults</div>
                 </div>
               </div>
               <div class="win-pivot" id="quality-presets">
@@ -605,7 +604,7 @@
                 </svg>
                 <div>
                   <div class="setting-title">Target framerate</div>
-                  <div class="setting-desc">Lower FPS reduces idle iGPU load and laptop power consumption</div>
+                  <div class="setting-desc">Lower values reduce GPU usage</div>
                 </div>
               </div>
               <div class="fps-control">
@@ -627,7 +626,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Render resolution</div>
-                  <div class="setting-desc">Scales internal scene &amp; effect buffers before display compositing</div>
                 </div>
               </div>
               <div class="win-pivot" id="set-render-scale">
@@ -646,7 +644,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Particle density</div>
-                  <div class="setting-desc">Controls rain, snow, fire, and ambient particle emitter counts</div>
                 </div>
               </div>
               <div class="win-pivot" id="set-particle-density">
@@ -662,8 +659,7 @@
                   <circle cx="9" cy="9" r="3.2"/><path d="M9 2.5V4.2M9 13.8V15.5M2.5 9H4.2M13.8 9H15.5M4.4 4.4L5.6 5.6M12.4 12.4L13.6 13.6M13.6 4.4L12.4 5.6M5.6 12.4L4.4 13.6" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Post-processing bloom</div>
-                  <div class="setting-desc">Soft HDR glow around bright lights, text, and neon highlights</div>
+                  <div class="setting-title">Bloom</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-bloom" checked /><span class="win-toggle-track"></span></label>
@@ -676,13 +672,12 @@
                 </svg>
                 <div>
                   <div class="setting-title">3D shadow quality</div>
-                  <div class="setting-desc">Real-time shadow atlas resolution for 3D scene wallpapers</div>
                 </div>
               </div>
               <select id="set-shadow-quality" class="win-select">
-                <option value="off">Off (Fastest)</option>
-                <option value="medium">Medium (512 px)</option>
-                <option value="high">High (1024 px)</option>
+                <option value="off">Off</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
               </select>
             </div>
 
@@ -692,8 +687,7 @@
                   <path d="M3 9H15M5 6H13M6 12H12" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">3D planar reflections</div>
-                  <div class="setting-desc">Renders floor and water reflections in 3D scene wallpapers</div>
+                  <div class="setting-title">3D reflections</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-reflections" checked /><span class="win-toggle-track"></span></label>
@@ -706,7 +700,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Ambient occlusion (SSAO)</div>
-                  <div class="setting-desc">Contact shading in 3D crevices (only runs when a scene uses it)</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-ssao" checked /><span class="win-toggle-track"></span></label>
@@ -718,20 +711,20 @@
                   <rect x="2.5" y="4" width="13" height="10" rx="1.5"/><path d="M6 7.5H12M6 10.5H10" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Graphics adapter preference</div>
-                  <div class="setting-desc">LowPower keeps your discrete GPU asleep on laptops</div>
+                  <div class="setting-title">Graphics adapter</div>
+                  <div class="setting-desc">Prefer integrated GPU to save battery on laptops</div>
                 </div>
               </div>
               <select id="set-gpu" class="win-select">
-                <option value="low">LowPower · iGPU (Recommended)</option>
-                <option value="high">HighPerformance · dGPU</option>
+                <option value="low">Integrated GPU (Recommended)</option>
+                <option value="high">Dedicated GPU</option>
               </select>
             </div>
           </div>
           </section>
 
           <section class="settings-pane" data-settings-pane="playback" hidden>
-          <div class="settings-group-label">Smart Pause &amp; Power</div>
+          <div class="settings-group-label">Pause &amp; Power</div>
           <div class="settings-stack">
 
             <div class="win-setting-card">
@@ -741,7 +734,7 @@
                 </svg>
                 <div>
                   <div class="setting-title">Pause on fullscreen application</div>
-                  <div class="setting-desc">Drops GPU usage to 0% per display while games or fullscreen videos run</div>
+                  <div class="setting-desc">Per display</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-pause-fs" /><span class="win-toggle-track"></span></label>
@@ -754,7 +747,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Pause on maximized window</div>
-                  <div class="setting-desc">Suspends rendering when a normal application window is maximized</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-pause-max" /><span class="win-toggle-track"></span></label>
@@ -766,8 +758,7 @@
                   <rect x="2.5" y="5.5" width="11.5" height="7" rx="1.3"/><path d="M15.5 7.8V10.2" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Pause on Windows Battery Saver</div>
-                  <div class="setting-desc">Automatically pauses playback whenever Windows Energy Saver is active</div>
+                  <div class="setting-title">Pause on Battery Saver</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-pause-bat" /><span class="win-toggle-track"></span></label>
@@ -779,15 +770,14 @@
                   <rect x="2.5" y="5.5" width="11.5" height="7" rx="1.3"/><path d="M15.5 7.8V10.2M6.2 7.5V10.5M9.5 7.5V10.5" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Pause on laptop battery power</div>
-                  <div class="setting-desc">Suspends animations whenever unplugged from AC power, even if Battery Saver is off</div>
+                  <div class="setting-title">Pause on battery power</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-pause-battery" /><span class="win-toggle-track"></span></label>
             </div>
           </div>
 
-          <div class="settings-group-label">Audio Controls</div>
+          <div class="settings-group-label">Audio</div>
           <div class="settings-stack">
             <div class="win-setting-card">
               <div class="setting-lead">
@@ -796,7 +786,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Master volume</div>
-                  <div class="setting-desc">Controls scene audio layers and video wallpaper gain</div>
                 </div>
               </div>
               <div class="range-inline">
@@ -812,7 +801,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Mute all wallpaper audio</div>
-                  <div class="setting-desc">Silences scene sound effects and video audio globally</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-muted" /><span class="win-toggle-track"></span></label>
@@ -825,7 +813,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Mute when another app plays audio</div>
-                  <div class="setting-desc">Automatically silences wallpaper sound while music, videos, or calls are playing</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-mute-other-audio" /><span class="win-toggle-track"></span></label>
@@ -837,8 +824,8 @@
             <div class="win-setting-card is-column">
               <div class="setting-row-top">
                 <div>
-                  <div class="setting-title">Application-specific overrides</div>
-                  <div class="setting-desc">Override pause or audio behavior when a specific Windows executable is focused</div>
+                  <div class="setting-title">Application rules</div>
+                  <div class="setting-desc">Override pause or audio behavior when a specific app is focused</div>
                 </div>
               </div>
               <div class="rule-add-row">
@@ -868,8 +855,8 @@
             <div class="win-setting-card is-column">
               <div class="setting-row-top">
                 <div>
-                  <div class="setting-title">Named playlists</div>
-                  <div class="setting-desc">Create curated collections and add wallpapers from the Inspector or right-click menu</div>
+                  <div class="setting-title">Playlists</div>
+                  <div class="setting-desc">Add wallpapers from the inspector or right-click menu</div>
                 </div>
                 <button class="win-btn" id="btn-next-wallpaper-now">Next Wallpaper Now</button>
               </div>
@@ -894,7 +881,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Rotate wallpaper automatically</div>
-                  <div class="setting-desc">Cycles your active playlist or library automatically on a schedule</div>
                 </div>
               </div>
               <select id="set-playlist-interval" class="win-select">
@@ -912,8 +898,7 @@
                   <path d="M9 2.6L11 6.7L15.4 7.3L12.2 10.4L13 14.8L9 12.7L5 14.8L5.8 10.4L2.6 7.3L7 6.7L9 2.6Z" stroke-linejoin="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Fallback source: Favorites only</div>
-                  <div class="setting-desc">When no named playlist is active, limit rotation to starred favorite wallpapers</div>
+                  <div class="setting-title">Favorites only when no playlist is active</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-playlist-fav" /><span class="win-toggle-track"></span></label>
@@ -925,8 +910,7 @@
                   <path d="M3 5.5H6L12 12.5H15M15 5.5H12L10.2 7.6M3 12.5H6L7.8 10.4" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Shuffle playlist order</div>
-                  <div class="setting-desc">Pick the next wallpaper randomly instead of sequentially</div>
+                  <div class="setting-title">Shuffle order</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-playlist-shuffle" /><span class="win-toggle-track"></span></label>
@@ -941,8 +925,7 @@
                   <rect x="2" y="4.5" width="14" height="9" rx="1.6"/><path d="M5 7.5H6.5M8.2 7.5H9.8M11.5 7.5H13M6 10.5H12" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Enable system-wide global hotkeys</div>
-                  <div class="setting-desc">Control wallpapers from any app, even when frame-rust is closed to the system tray</div>
+                  <div class="setting-title">Enable global shortcuts</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-global-hotkeys" checked /><span class="win-toggle-track"></span></label>
@@ -966,7 +949,7 @@
                 </svg>
                 <div>
                   <div class="setting-title">Minimize to system tray on close</div>
-                  <div class="setting-desc">Releases 100% of UI memory (0 MB WebView2 RAM) while keeping your wallpaper alive</div>
+                  <div class="setting-desc">Keep your wallpaper running in the background</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-close-tray" /><span class="win-toggle-track"></span></label>
@@ -978,8 +961,8 @@
                   <path d="M9 2.5V8.5M5.3 4.6A6 6 0 1 0 12.7 4.6" stroke-linecap="round"/>
                 </svg>
                 <div>
-                  <div class="setting-title">Start with Windows (minimized to tray)</div>
-                  <div class="setting-desc">Launches your saved wallpaper automatically at sign-in with 2 MB tray overhead</div>
+                  <div class="setting-title">Start with Windows</div>
+                  <div class="setting-desc">Start minimized to tray at sign-in</div>
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-start-windows" /><span class="win-toggle-track"></span></label>
@@ -991,8 +974,8 @@
             <div class="win-setting-card is-column">
               <div class="setting-row-top">
                 <div>
-                  <div class="setting-title">Wallpaper Engine assets override</div>
-                  <div class="setting-desc">Leave blank for automatic Steam detection. Used at runtime for built-in shaders and effects.</div>
+                  <div class="setting-title">Wallpaper Engine assets folder</div>
+                  <div class="setting-desc">Leave blank to detect automatically from Steam</div>
                 </div>
                 <button class="win-btn" id="btn-browse-assets">Browse…</button>
               </div>
@@ -1003,7 +986,6 @@
               <div class="setting-row-top">
                 <div>
                   <div class="setting-title">Extra library folders</div>
-                  <div class="setting-desc">Additional local directories scanned alongside Steam Workshop</div>
                 </div>
                 <button class="win-btn" id="btn-browse-dir">Add Folder…</button>
               </div>
@@ -1020,7 +1002,7 @@
                 </svg>
                 <div>
                   <div class="setting-title">Check for updates automatically</div>
-                  <div class="setting-desc" id="update-status-desc">frame-rust · Queries GitHub Releases on startup</div>
+                  <div class="setting-desc" id="update-status-desc">frame-rust</div>
                 </div>
               </div>
               <div class="header-actions">
@@ -1036,7 +1018,6 @@
                 </svg>
                 <div>
                   <div class="setting-title">Diagnostic logs</div>
-                  <div class="setting-desc">Open rolling application logs for bug reports &amp; troubleshooting</div>
                 </div>
               </div>
               <button class="win-btn" id="btn-open-logs">Open Logs Folder</button>
@@ -1126,7 +1107,6 @@
           <div class="ob-fps-row">
             <div>
               <div class="setting-title">Frame rate limit</div>
-              <div class="setting-desc">Can be changed anytime in Settings</div>
             </div>
             <div class="win-pivot" id="ob-fps-pivot">
               <button type="button" class="win-seg" data-ob-fps="15">15</button>
@@ -1144,35 +1124,30 @@
             <div class="win-setting-card">
               <div>
                 <div class="setting-title">Pause on fullscreen apps</div>
-                <div class="setting-desc">Suspends rendering per monitor when a game or fullscreen video runs</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-pause-fs" checked /><span class="win-toggle-track"></span></label>
             </div>
             <div class="win-setting-card">
               <div>
                 <div class="setting-title">Pause when a window is maximized</div>
-                <div class="setting-desc">Pauses rendering while a normal window covers the desktop</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-pause-max" checked /><span class="win-toggle-track"></span></label>
             </div>
             <div class="win-setting-card">
               <div>
-                <div class="setting-title">Pause on Windows Battery Saver</div>
-                <div class="setting-desc">Pauses animations automatically when Energy Saver is active</div>
+                <div class="setting-title">Pause on Battery Saver</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-pause-bat" checked /><span class="win-toggle-track"></span></label>
             </div>
             <div class="win-setting-card">
               <div>
                 <div class="setting-title">Close to system tray</div>
-                <div class="setting-desc">Frees UI memory when closed while keeping the active wallpaper running</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-close-tray" checked /><span class="win-toggle-track"></span></label>
             </div>
             <div class="win-setting-card">
               <div>
                 <div class="setting-title">Start with Windows</div>
-                <div class="setting-desc">Restores the last wallpaper in the background at sign-in</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-start-windows" /><span class="win-toggle-track"></span></label>
             </div>
@@ -1247,7 +1222,7 @@
           </div>
           <div class="upd-progress-meta">
             <span id="upd-progress-bytes">Preparing download…</span>
-            <span id="upd-progress-hint">Verified MSI installer</span>
+            <span id="upd-progress-hint">MSI installer</span>
           </div>
         </div>
 

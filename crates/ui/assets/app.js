@@ -813,7 +813,7 @@
         "<strong>Wallpaper Engine detected on Steam.</strong> Click <strong>Subscribe in Steam</strong> on any item below and Steam will download it — frame-rust watches your Workshop folder and adds it to <strong>Installed</strong> automatically. You can also browse our 100% free built-in sources without Steam:";
     } else {
       text.innerHTML =
-        "<strong>Steam Workshop downloads require owning original Wallpaper Engine on Steam</strong> (not detected on this PC). You can still browse here, or switch to our 100% free built-in sources below for instant 1-click downloads with no Steam account or API key:";
+        "<strong>Steam Workshop downloads require Wallpaper Engine on Steam</strong> (not detected on this PC). You can still browse here, or use the free sources below:";
     }
   }
 
@@ -1069,7 +1069,7 @@
       hint.textContent = "Saved locally in your Installed library — works offline with zero re-downloading.";
     } else {
       subBtn.textContent = "Download & Apply";
-      hint.textContent = `Free 1-click download from ${meta.label} (${item.license || "Open License"}) — no Steam or API key needed.`;
+      hint.textContent = `Downloads from ${meta.label} (${item.license || "Open License"}).`;
     }
     renderExternalDownloadProgress(src);
   }
@@ -1739,7 +1739,7 @@
       hint.textContent = "Already downloaded in your local Steam Workshop library.";
     } else if (!state.weInstalled) {
       subBtn.textContent = "Open in Steam";
-      hint.textContent = "Steam requires owning Wallpaper Engine to subscribe to Workshop items. Try the Free Catalog tab for instant 1-click wallpapers.";
+      hint.textContent = "Requires Wallpaper Engine on Steam to subscribe. Use the other tabs for free downloads.";
     } else {
       subBtn.textContent = "Subscribe in Steam";
       hint.textContent = "Opens in your Steam client (or use Browser). Once subscribed, frame-rust detects the Steam download and adds it to Installed automatically.";
@@ -2241,7 +2241,7 @@
     } else if (state.updateInfo && state.updateInfo.error) {
       updDesc.textContent = `frame-rust v${state.appVersion} · Check failed (offline or rate-limited)`;
     } else {
-      updDesc.textContent = `frame-rust v${state.appVersion} · Queries GitHub Releases on startup`;
+      updDesc.textContent = `frame-rust v${state.appVersion}`;
     }
     renderExtraDirs();
     renderSettingsTab();
