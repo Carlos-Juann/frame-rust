@@ -55,17 +55,56 @@ pub fn register_raw_mouse_input(observer_hwnd: HWND) -> Result<()> {
         .map_err(|e| win32_err("RegisterRawInputDevices", e))
 }
 
-/// Reads the current virtual cursor coordinates and projects them onto `monitors`.
-#[must_use]
-pub fn sample_cursor_snapshot(monitors: &[MonitorInfo]) -> Option<CursorSnapshot> {
+/// Reads the current virtual cursor coordinates and projects them onto `monitors`,
+/// updating `slot` in place to avoid allocating a `String` when the cursor stays on the same monitor.
+pub fn sample_cursor_snapshot_into(slot: &mut Option<CursorSnapshot>, monitors: &[MonitorInfo]) {
     let mut pt = POINT::default();
     // SAFETY: `pt` is valid writable memory for `GetCursorPos`.
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return None;
+        *slot = None;
+        return;
     }
 
+    let Some(mon) = monitors
+        .iter()
+        .find(|m| m.bounds.contains_point(pt.x, pt.y))
+    else {
+        *slot = None;
+        return;
+    };
+
     let over_desktop = is_point_over_desktop(pt);
-    project_cursor_to_monitors(pt.x, pt.y, over_desktop, monitors)
+    let local_x = pt.x - mon.bounds.left;
+    let local_y = pt.y - mon.bounds.top;
+    let w = mon.bounds.width().max(1) as f32;
+    let h = mon.bounds.height().max(1) as f32;
+    let norm_x = (local_x as f32 / w).clamp(0.0, 1.0);
+    let norm_y = (local_y as f32 / h).clamp(0.0, 1.0);
+
+    if let Some(existing) = slot.as_mut()
+        && existing.monitor_device == mon.device_name
+    {
+        existing.screen_xy = (pt.x, pt.y);
+        existing.local_px = (local_x, local_y);
+        existing.normalized_xy = (norm_x, norm_y);
+        existing.over_desktop = over_desktop;
+    } else {
+        *slot = Some(CursorSnapshot {
+            monitor_device: mon.device_name.clone(),
+            screen_xy: (pt.x, pt.y),
+            local_px: (local_x, local_y),
+            normalized_xy: (norm_x, norm_y),
+            over_desktop,
+        });
+    }
+}
+
+/// Reads the current virtual cursor coordinates and projects them onto `monitors`.
+#[must_use]
+pub fn sample_cursor_snapshot(monitors: &[MonitorInfo]) -> Option<CursorSnapshot> {
+    let mut out = None;
+    sample_cursor_snapshot_into(&mut out, monitors);
+    out
 }
 
 /// Pure projection of virtual screen `(x, y)` onto the containing monitor in `monitors`.
@@ -139,13 +178,41 @@ pub fn decode_raw_mouse_buttons(lparam: LPARAM) -> (bool, bool) {
     (left_down, left_up)
 }
 
-fn read_hwnd_class(hwnd: HWND) -> String {
+#[inline]
+fn utf16_eq_ascii(units: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    units.len() == bytes.len()
+        && units
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&u, &b)| u == u16::from(b))
+}
+
+#[inline]
+fn utf16_starts_with_ascii(units: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    units.len() >= bytes.len()
+        && units
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&u, &b)| u == u16::from(b))
+}
+
+fn hwnd_is_desktop_class(hwnd: HWND) -> bool {
     let mut buf = [0u16; 128];
     // SAFETY: `buf` is valid writable UTF-16 memory for `GetClassNameW`.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..len])
+    let cls = &buf[..len];
+    utf16_eq_ascii(cls, "SysListView32")
+        || utf16_eq_ascii(cls, "SHELLDLL_DefView")
+        || utf16_eq_ascii(cls, "WorkerW")
+        || utf16_eq_ascii(cls, "Progman")
+        || utf16_eq_ascii(cls, "DirectUIHWND")
+        || utf16_eq_ascii(cls, "FolderView")
+        || utf16_starts_with_ascii(cls, "FrameRustWallpaperWindow")
 }
 
+#[cfg(test)]
 fn is_desktop_class(cls: &str) -> bool {
     matches!(
         cls,
@@ -164,7 +231,7 @@ fn is_point_over_desktop(pt: POINT) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
-    if is_desktop_class(&read_hwnd_class(hwnd)) {
+    if hwnd_is_desktop_class(hwnd) {
         return true;
     }
     // On Windows 11 24H2, desktop shell surfaces can introduce child windows nested inside
@@ -172,7 +239,7 @@ fn is_point_over_desktop(pt: POINT) -> bool {
     // SAFETY: `hwnd` is a non-null window handle returned by `WindowFromPoint`.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     if !root.0.is_null() && root != hwnd {
-        return is_desktop_class(&read_hwnd_class(root));
+        return hwnd_is_desktop_class(root);
     }
     false
 }

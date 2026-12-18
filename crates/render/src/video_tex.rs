@@ -298,22 +298,25 @@ fn decode_next_frame_into(
                 let row_bytes = (width as usize) * 4;
                 let abs_pitch = pitch.unsigned_abs().max(row_bytes as u32) as usize;
                 let h = height as usize;
-                let w = width as usize;
+                let copy_bytes = row_bytes.min(abs_pitch);
                 for y in 0..h {
                     // SAFETY: `scanline0` points to row 0; `pitch` (positive top-down or negative
                     // bottom-up) advances by `y * pitch` bytes within the locked 2D surface.
                     let row_ptr = unsafe { scanline0.offset((y as isize) * (pitch as isize)) };
-                    // SAFETY: Locked 2D video buffer row is valid for at least `row_bytes` bytes.
-                    let src_row =
-                        unsafe { std::slice::from_raw_parts(row_ptr, row_bytes.min(abs_pitch)) };
+                    // SAFETY: Locked 2D video buffer row is valid for at least `copy_bytes` bytes.
+                    let src_row = unsafe { std::slice::from_raw_parts(row_ptr, copy_bytes) };
                     let dst_off = y * row_bytes;
-                    for x in 0..w {
-                        let s = x * 4;
-                        let d = dst_off + s;
-                        out_rgba[d] = src_row[s + 2];
-                        out_rgba[d + 1] = src_row[s + 1];
-                        out_rgba[d + 2] = src_row[s];
-                        out_rgba[d + 3] = 255;
+                    let dst_row = &mut out_rgba[dst_off..dst_off + copy_bytes];
+                    for (sp, dp) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = 255;
                     }
                 }
                 // SAFETY: Paired with `Lock2D` above.

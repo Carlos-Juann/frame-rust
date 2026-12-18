@@ -157,6 +157,8 @@ class Vec3 {
 
 globalThis.Vec2 = Vec2;
 globalThis.Vec3 = Vec3;
+globalThis.__weMakeVec2 = (x, y) => new Vec2(x, y);
+globalThis.__weMakeVec3 = (x, y, z) => new Vec3(x, y, z);
 
 globalThis.__WE_MODULES = {
     WEMath: {

@@ -14,8 +14,7 @@ use std::sync::Arc;
 
 use frame_pkg::{TexFile, TexSpriteFrame};
 use frame_scene::{
-    MaterialDefinition, ParticleControlPoint, ParticleDefinition, ParticleEntry,
-    ParticleInstanceOverride, parse_vec3_str,
+    MaterialDefinition, ParticleDefinition, ParticleEntry, ParticleInstanceOverride, parse_vec3_str,
 };
 use serde_json::Value;
 
@@ -914,6 +913,7 @@ struct ParticleSimState {
     scratch_instances: Vec<ParticleInstance>,
     scratch_custom_verts: Vec<ParticleCustomVertex>,
     scratch_ubo: Vec<u8>,
+    last_ubo: Option<[u8; std::mem::size_of::<ParticleUniforms>()]>,
 }
 
 /// Prepared GPU + CPU particle system attached to a `SceneRenderer`.
@@ -956,7 +956,9 @@ pub struct ParticleLayer {
     emitters: Vec<EmitterKind>,
     initializers: Vec<ParticleEntry>,
     operators: Vec<ParticleEntry>,
-    control_points: Vec<ParticleControlPoint>,
+    /// Pre-parsed control points `(id, lock_to_pointer, offset)` so the per-particle inner loop
+    /// never re-parses `"x y z"` offset strings.
+    resolved_cps: Vec<(u32, bool, [f32; 3])>,
     renderer_kind: RendererKind,
     sprite_uv_frames: Vec<[f32; 4]>,
     default_uv_rect: [f32; 4],
@@ -1395,7 +1397,18 @@ impl ParticleLayer {
             emitters,
             initializers: def.initializer,
             operators: def.operator,
-            control_points: def.controlpoint,
+            resolved_cps: def
+                .controlpoint
+                .into_iter()
+                .map(|cp| {
+                    let off = cp
+                        .offset
+                        .as_deref()
+                        .and_then(parse_vec3_str)
+                        .unwrap_or([0.0; 3]);
+                    (cp.id, (cp.flags & 1) != 0, off)
+                })
+                .collect(),
             renderer_kind,
             sprite_uv_frames,
             default_uv_rect,
@@ -1418,6 +1431,7 @@ impl ParticleLayer {
                     0
                 }),
                 scratch_ubo: Vec::with_capacity(256),
+                last_ubo: None,
             }),
             bgl,
             pipeline,
@@ -1559,7 +1573,7 @@ impl ParticleLayer {
             emitters: self.emitters.clone(),
             initializers: self.initializers.clone(),
             operators: self.operators.clone(),
-            control_points: self.control_points.clone(),
+            resolved_cps: self.resolved_cps.clone(),
             renderer_kind: self.renderer_kind,
             sprite_uv_frames: self.sprite_uv_frames.clone(),
             default_uv_rect: self.default_uv_rect,
@@ -1578,6 +1592,7 @@ impl ParticleLayer {
                 scratch_instances: Vec::with_capacity(self.max_count.min(64)),
                 scratch_custom_verts: Vec::new(),
                 scratch_ubo: Vec::new(),
+                last_ubo: None,
             }),
             bgl: Arc::clone(&self.bgl),
             pipeline: Arc::clone(&self.pipeline),
@@ -1597,6 +1612,13 @@ impl ParticleLayer {
     }
 
     /// Advances the particle simulation to `time_sec` and uploads active instances to the GPU.
+    /// Returns `true` if this particle layer reacts to cursor coordinates (either via a
+    /// pointer-locked control point or a custom particle shader that may read `g_PointerPosition`).
+    #[must_use]
+    pub fn uses_cursor(&self) -> bool {
+        self.custom_shader.is_some() || self.resolved_cps.iter().any(|&(_, lock, _)| lock)
+    }
+
     /// Returns the number of live instances ready to draw.
     pub fn update_and_upload(
         &self,
@@ -1637,29 +1659,6 @@ impl ParticleLayer {
                 scratch_ubo,
                 ..
             } = &mut *st;
-            if let Some(ref vs_ubo) = custom.vs_ubo {
-                custom.pack_ubo(
-                    true,
-                    frame,
-                    time_sec,
-                    self.tex_aspect,
-                    self.renderer_kind,
-                    scratch_ubo,
-                );
-                gpu.queue().write_buffer(vs_ubo, 0, scratch_ubo);
-            }
-            if let Some(ref fs_ubo) = custom.fs_ubo {
-                custom.pack_ubo(
-                    false,
-                    frame,
-                    time_sec,
-                    self.tex_aspect,
-                    self.renderer_kind,
-                    scratch_ubo,
-                );
-                gpu.queue().write_buffer(fs_ubo, 0, scratch_ubo);
-            }
-
             scratch_custom_verts.clear();
             const CORNERS: [[f32; 2]; 6] = [
                 [0.0, 0.0],
@@ -1696,6 +1695,28 @@ impl ParticleLayer {
                 live += 1;
             }
             if live > 0 {
+                if let Some(ref vs_ubo) = custom.vs_ubo {
+                    custom.pack_ubo(
+                        true,
+                        frame,
+                        time_sec,
+                        self.tex_aspect,
+                        self.renderer_kind,
+                        scratch_ubo,
+                    );
+                    gpu.queue().write_buffer(vs_ubo, 0, scratch_ubo);
+                }
+                if let Some(ref fs_ubo) = custom.fs_ubo {
+                    custom.pack_ubo(
+                        false,
+                        frame,
+                        time_sec,
+                        self.tex_aspect,
+                        self.renderer_kind,
+                        scratch_ubo,
+                    );
+                    gpu.queue().write_buffer(fs_ubo, 0, scratch_ubo);
+                }
                 gpu.queue().write_buffer(
                     &custom.vertex_buffer,
                     0,
@@ -1720,10 +1741,15 @@ impl ParticleLayer {
                 self.overbright,
             ],
         };
-        gpu.queue()
-            .write_buffer(&self.uniform_buffer, 0, ubo.as_bytes());
 
         let mut st = self.state.borrow_mut();
+        let ubo_bytes = ubo.as_bytes();
+        if st.last_ubo.as_ref().map(|b| b.as_slice()) != Some(ubo_bytes) {
+            gpu.queue().write_buffer(&self.uniform_buffer, 0, ubo_bytes);
+            if let Ok(arr) = ubo_bytes.try_into() {
+                st.last_ubo = Some(arr);
+            }
+        }
         let ParticleSimState {
             particles,
             scratch_instances,
@@ -1885,14 +1911,10 @@ impl ParticleLayer {
     }
 
     fn resolve_control_point(&self, cp_id: u32, cursor_local: [f32; 3]) -> [f32; 3] {
-        if let Some(cp) = self.control_points.iter().find(|c| c.id == cp_id) {
-            let off = cp
-                .offset
-                .as_deref()
-                .and_then(parse_vec3_str)
-                .unwrap_or([0.0; 3]);
-            // WE control point flag bit 0 (`flags & 1`) locks the control point to the mouse cursor.
-            if (cp.flags & 1) != 0 {
+        if let Some(&(_, lock_to_pointer, off)) =
+            self.resolved_cps.iter().find(|&&(id, _, _)| id == cp_id)
+        {
+            if lock_to_pointer {
                 return [
                     cursor_local[0] + off[0],
                     cursor_local[1] + off[1],

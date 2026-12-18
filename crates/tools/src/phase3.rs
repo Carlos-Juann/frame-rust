@@ -474,14 +474,24 @@ fn run_web_event_loop(
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
-            let cur_key = (
-                cursor.monitor_device.clone(),
-                cursor.local_px.0,
-                cursor.local_px.1,
-            );
-            if last_cursor_sent.as_ref() != Some(&cur_key) {
+            let unchanged = last_cursor_sent.as_ref().is_some_and(|(m, x, y)| {
+                *x == cursor.local_px.0 && *y == cursor.local_px.1 && m == &cursor.monitor_device
+            });
+            if !unchanged {
                 let _ = view.forward_mouse_move(cursor.local_px.0, cursor.local_px.1);
-                last_cursor_sent = Some(cur_key);
+                if let Some((m, x, y)) = last_cursor_sent.as_mut() {
+                    if m != &cursor.monitor_device {
+                        m.clone_from(&cursor.monitor_device);
+                    }
+                    *x = cursor.local_px.0;
+                    *y = cursor.local_px.1;
+                } else {
+                    last_cursor_sent = Some((
+                        cursor.monitor_device.clone(),
+                        cursor.local_px.0,
+                        cursor.local_px.1,
+                    ));
+                }
             }
         }
 

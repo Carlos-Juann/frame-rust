@@ -296,28 +296,26 @@ pub fn evaluate_pause_states(
         .collect()
 }
 
-/// Queries live Windows Battery Saver status via `GetSystemPowerStatus`.
-#[must_use]
-pub fn query_battery_saver_active() -> bool {
+fn query_power_flags() -> (bool, bool) {
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: `status` is valid writable memory for `GetSystemPowerStatus`.
     if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
-        // `SystemStatusFlag == 1` indicates Battery Saver is ON.
-        return status.SystemStatusFlag == 1;
+        // `SystemStatusFlag == 1` = Battery Saver ON; `ACLineStatus == 0` = Offline (battery).
+        return (status.SystemStatusFlag == 1, status.ACLineStatus == 0);
     }
-    false
+    (false, false)
+}
+
+/// Queries live Windows Battery Saver status via `GetSystemPowerStatus`.
+#[must_use]
+pub fn query_battery_saver_active() -> bool {
+    query_power_flags().0
 }
 
 /// Queries whether the system is currently running on laptop battery power (`ACLineStatus == 0`).
 #[must_use]
 pub fn query_on_battery_power() -> bool {
-    let mut status = SYSTEM_POWER_STATUS::default();
-    // SAFETY: `status` is valid writable memory for `GetSystemPowerStatus`.
-    if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
-        // `ACLineStatus`: 0 = Offline (battery), 1 = Online (AC), 255 = Unknown.
-        return status.ACLineStatus == 0;
-    }
-    false
+    query_power_flags().1
 }
 
 /// RAII wrapper around a Win32 process `HANDLE` ensuring `CloseHandle` runs on drop.
@@ -388,8 +386,7 @@ pub fn sample_live_pause_signals(
     ignored_hwnds: &HashSet<isize>,
     query_foreground_exe: bool,
 ) -> PauseSignals {
-    let battery_saver_active = query_battery_saver_active();
-    let on_battery_power = query_on_battery_power();
+    let (battery_saver_active, on_battery_power) = query_power_flags();
 
     // SAFETY: `SHQueryUserNotificationState` is a pure read-only Shell query.
     // Intentionally excludes `QUNS_BUSY` (which produces false positives on Windows 11
@@ -414,30 +411,36 @@ pub fn sample_live_pause_signals(
     }
 }
 
-fn is_shell_or_desktop_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "Progman"
-            | "WorkerW"
-            | "SHELLDLL_DefView"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "DummyDWMListenerWindow"
-            | "EdgeUiInputTopWndClass"
-            | "MultitaskingViewFrame"
-            | "Windows.UI.Core.CoreWindow"
-            | "XamlExplorerHostIslandWindow"
-            | "Xaml_WindowedPopupClass"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "ForegroundStaging"
-            | "SysDragImage"
-            | "Shell_InputSwitchTopLevelWindow"
-            | "ApplicationManager_DesktopShellWindow"
-            | "Windows.UI.Input.InputSite.WindowClass"
-            | "TaskListThumbnailWnd"
-            | "NativeHWNDHost"
-            | "Ghost"
-    )
+fn is_shell_or_desktop_class_utf16(cls: &[u16]) -> bool {
+    const NAMES: &[&[u8]] = &[
+        b"Progman",
+        b"WorkerW",
+        b"SHELLDLL_DefView",
+        b"Shell_TrayWnd",
+        b"Shell_SecondaryTrayWnd",
+        b"DummyDWMListenerWindow",
+        b"EdgeUiInputTopWndClass",
+        b"MultitaskingViewFrame",
+        b"Windows.UI.Core.CoreWindow",
+        b"XamlExplorerHostIslandWindow",
+        b"Xaml_WindowedPopupClass",
+        b"TopLevelWindowForOverflowXamlIsland",
+        b"ForegroundStaging",
+        b"SysDragImage",
+        b"Shell_InputSwitchTopLevelWindow",
+        b"ApplicationManager_DesktopShellWindow",
+        b"Windows.UI.Input.InputSite.WindowClass",
+        b"TaskListThumbnailWnd",
+        b"NativeHWNDHost",
+        b"Ghost",
+    ];
+    NAMES.iter().any(|&name| {
+        cls.len() == name.len()
+            && cls
+                .iter()
+                .zip(name.iter())
+                .all(|(&u, &b)| u == u16::from(b))
+    })
 }
 
 fn query_window_dwm_bounds(hwnd: HWND) -> Option<PixelRect> {
@@ -489,19 +492,13 @@ fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
         // SAFETY: Read-only window visibility and minimized state checks.
         let visible_and_open =
             unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
-        if !visible_and_open || is_window_cloaked(hwnd) {
-            return BOOL(1);
-        }
-
-        let mut cls_buf = [0u16; 128];
-        // SAFETY: `cls_buf` is valid writable UTF-16 memory.
-        let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) } as usize;
-        let cls = String::from_utf16_lossy(&cls_buf[..len]);
-        if is_shell_or_desktop_class(&cls) {
+        if !visible_and_open {
             return BOOL(1);
         }
 
         // SAFETY: Read-only style & owner queries on valid top-level `hwnd`.
+        // Checked BEFORE `is_window_cloaked` (DWM LPC round-trip) and `GetClassNameW` so
+        // tool windows, overlays, and owned popups are rejected cheaply.
         let (style, ex_style, has_owner) = unsafe {
             let s = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -512,7 +509,14 @@ fn sample_maximized_monitors(ignored_hwnds: &HashSet<isize>) -> Vec<isize> {
         // (even if Windows reports `IsZoomed` on a full-monitor Snap/overlay host).
         let is_overlay_tool =
             (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0;
-        if (style & WS_DISABLED.0) != 0 || has_owner || is_overlay_tool {
+        if (style & WS_DISABLED.0) != 0 || has_owner || is_overlay_tool || is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+
+        let mut cls_buf = [0u16; 128];
+        // SAFETY: `cls_buf` is valid writable UTF-16 memory.
+        let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) } as usize;
+        if is_shell_or_desktop_class_utf16(&cls_buf[..len]) {
             return BOOL(1);
         }
         // Ignore invisible/nearly-transparent layered overlays (e.g., Windows 11 Snap Assist / drag host).

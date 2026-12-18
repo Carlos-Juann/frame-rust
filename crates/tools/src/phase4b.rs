@@ -770,41 +770,55 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         {
             bundle.renderer.dispatch_media(&snap);
         }
-        let cursor = host.sample_cursor_now().cloned();
-        let (raw_downs, raw_ups) = host.take_raw_left_button_events();
-        let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
-        if let Some(ref c) = cursor
+        let cursor = if bundle.renderer.needs_cursor_tracking() {
+            host.sample_cursor_now().cloned()
+        } else {
+            None
+        };
+        if bundle.renderer.needs_pointer_buttons() {
+            let (raw_downs, raw_ups) = host.take_raw_left_button_events();
+            let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+            if let Some(ref c) = cursor
+                && c.over_desktop
+            {
+                let triggered_down = raw_downs > 0
+                    || (lbutton_down && !prev_lbutton_down)
+                    || (!prev_lbutton_down && lbutton_pressed);
+                let triggered_up = raw_ups > 0 || (!lbutton_down && prev_lbutton_down);
+                bundle
+                    .renderer
+                    .set_pointer_buttons(lbutton_down, triggered_down);
+                if triggered_down {
+                    bundle
+                        .renderer
+                        .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
+                }
+                if prev_cursor_xy != Some(c.local_px) {
+                    bundle
+                        .renderer
+                        .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
+                    prev_cursor_xy = Some(c.local_px);
+                }
+                if triggered_up {
+                    bundle
+                        .renderer
+                        .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
+                }
+                prev_lbutton_down = lbutton_down;
+            } else {
+                bundle.renderer.set_pointer_buttons(false, false);
+                if !lbutton_down {
+                    prev_lbutton_down = false;
+                }
+            }
+        } else if let Some(ref c) = cursor
             && c.over_desktop
+            && prev_cursor_xy != Some(c.local_px)
         {
-            let triggered_down = raw_downs > 0
-                || (lbutton_down && !prev_lbutton_down)
-                || (!prev_lbutton_down && lbutton_pressed);
-            let triggered_up = raw_ups > 0 || (!lbutton_down && prev_lbutton_down);
             bundle
                 .renderer
-                .set_pointer_buttons(lbutton_down, triggered_down);
-            if triggered_down {
-                bundle
-                    .renderer
-                    .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
-            }
-            if prev_cursor_xy != Some(c.local_px) {
-                bundle
-                    .renderer
-                    .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
-                prev_cursor_xy = Some(c.local_px);
-            }
-            if triggered_up {
-                bundle
-                    .renderer
-                    .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
-            }
-            prev_lbutton_down = lbutton_down;
-        } else {
-            bundle.renderer.set_pointer_buttons(false, false);
-            if !lbutton_down {
-                prev_lbutton_down = false;
-            }
+                .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
+            prev_cursor_xy = Some(c.local_px);
         }
         let mut any_rendered = false;
         let mut all_rendered = !host.windows().is_empty();

@@ -477,7 +477,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                     trim_process_working_set();
                 }
                 last_step = Instant::now();
-                host.wait_for_events(250);
+                host.wait_for_events(500);
                 next_frame = Instant::now();
                 continue;
             }
@@ -502,11 +502,10 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         let now = Instant::now();
         next_frame = (next_frame + frame_period).max(now);
 
-        // Feed smooth cursor tracking & click hit-area triggers
-        let cursor = host.sample_cursor_now().cloned();
+        // Feed smooth cursor tracking & click hit-area triggers (borrow without cloning).
         let (raw_downs, _raw_ups) = host.take_raw_left_button_events();
         let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
-        if let Some(ref cur) = cursor {
+        if let Some(cur) = host.sample_cursor_now() {
             bundle
                 .renderer
                 .set_mouse_norm(cur.normalized_xy.0, cur.normalized_xy.1);

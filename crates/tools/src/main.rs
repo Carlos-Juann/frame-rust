@@ -1048,6 +1048,7 @@ fn run_media_with_builtin_webview(
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
     let mut was_all_paused = false;
+    let mut did_post_load_trim = false;
 
     while !stop.load(Ordering::Acquire) {
         if let Some(secs) = max_seconds
@@ -1096,6 +1097,11 @@ fn run_media_with_builtin_webview(
             view.set_paused(should_pause);
             view.set_muted(eff_muted);
         }
+        if !did_post_load_trim && start.elapsed() >= Duration::from_secs(4) {
+            did_post_load_trim = true;
+            frame_desktop_host::lower_process_tree_priority_below_normal();
+            frame_desktop_host::trim_process_tree_working_sets();
+        }
         if events.all_monitors_paused() {
             if !was_all_paused {
                 was_all_paused = true;
@@ -1104,7 +1110,7 @@ fn run_media_with_builtin_webview(
             host.wait_for_events(500);
         } else {
             was_all_paused = false;
-            host.wait_for_events(250);
+            host.wait_for_events(500);
         }
     }
 

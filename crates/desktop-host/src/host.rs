@@ -4,6 +4,7 @@
 //! windows, zero-busy-spin waiting, and clean exit restoration.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -26,9 +27,7 @@ use crate::embed::{
     DesktopEmbedTarget, SurfaceCompositionHint, probe_and_prepare_desktop, refresh_desktop_surface,
 };
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
-use crate::input::{
-    CursorSnapshot, decode_raw_mouse_buttons, register_raw_mouse_input, sample_cursor_snapshot,
-};
+use crate::input::{CursorSnapshot, decode_raw_mouse_buttons, register_raw_mouse_input};
 use crate::monitor::{
     MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,
     enumerate_monitors,
@@ -86,7 +85,7 @@ pub struct HostFrameEvents {
     /// Latest cursor snapshot if the cursor moved or changed monitor.
     pub cursor: Option<CursorSnapshot>,
     /// Current per-monitor pause reasons keyed by monitor device name.
-    pub pause_states: HashMap<String, PauseReason>,
+    pub pause_states: Arc<HashMap<String, PauseReason>>,
     /// `true` if a user-defined per-app rule requests muting audio while the current foreground
     /// application is active.
     pub app_rule_mute: bool,
@@ -143,6 +142,7 @@ pub struct DesktopHost {
     config: DesktopHostConfig,
     target: DesktopEmbedTarget,
     windows: Vec<WallpaperWindow>,
+    monitors_cache: Vec<MonitorInfo>,
     observer_hwnd: OwnedHwnd,
     _observer_class: WindowClassGuard,
     _wts_guard: Option<WtsSessionNotifyGuard>,
@@ -150,7 +150,7 @@ pub struct DesktopHost {
     _synthetic_host: Option<Synthetic24h2Host>,
     flags: Box<ObserverFlags>,
     last_cursor: Option<CursorSnapshot>,
-    last_pause_states: HashMap<String, PauseReason>,
+    last_pause_states: Arc<HashMap<String, PauseReason>>,
     last_app_rule_mute: bool,
 }
 
@@ -254,10 +254,13 @@ impl DesktopHost {
             windows.push(win);
         }
 
+        let monitors_cache: Vec<MonitorInfo> =
+            windows.iter().map(|w| w.monitor().clone()).collect();
         let mut host = Self {
             config,
             target,
             windows,
+            monitors_cache,
             observer_hwnd,
             _observer_class: observer_class,
             _wts_guard: wts_guard,
@@ -265,7 +268,7 @@ impl DesktopHost {
             _synthetic_host: synthetic_host,
             flags,
             last_cursor: None,
-            last_pause_states: HashMap::new(),
+            last_pause_states: Arc::new(HashMap::new()),
             last_app_rule_mute: false,
         };
         host.refresh_pause_states();
@@ -293,7 +296,7 @@ impl DesktopHost {
 
     /// Returns the last sampled per-monitor pause states.
     #[must_use]
-    pub const fn pause_states(&self) -> &HashMap<String, PauseReason> {
+    pub fn pause_states(&self) -> &HashMap<String, PauseReason> {
         &self.last_pause_states
     }
 
@@ -306,8 +309,7 @@ impl DesktopHost {
     /// Samples the live cursor position directly via `GetCursorPos` once per frame
     /// without waking the host thread on high-frequency `WM_INPUT` mouse interrupts.
     pub fn sample_cursor_now(&mut self) -> Option<&CursorSnapshot> {
-        let monitors: Vec<MonitorInfo> = self.windows.iter().map(|w| w.monitor().clone()).collect();
-        self.last_cursor = sample_cursor_snapshot(&monitors);
+        crate::input::sample_cursor_snapshot_into(&mut self.last_cursor, &self.monitors_cache);
         self.last_cursor.as_ref()
     }
 
@@ -359,6 +361,7 @@ impl DesktopHost {
                     }
                 }
                 out.explorer_reattached = true;
+                self.sync_monitors_cache();
             }
         }
 
@@ -367,9 +370,7 @@ impl DesktopHost {
         }
 
         if self.flags.cursor_dirty.swap(false, Ordering::AcqRel) {
-            let monitors: Vec<MonitorInfo> =
-                self.windows.iter().map(|w| w.monitor().clone()).collect();
-            self.last_cursor = sample_cursor_snapshot(&monitors);
+            crate::input::sample_cursor_snapshot_into(&mut self.last_cursor, &self.monitors_cache);
             out.cursor = self.last_cursor.clone();
         }
 
@@ -382,7 +383,7 @@ impl DesktopHost {
                 }
             }
         }
-        out.pause_states = self.last_pause_states.clone();
+        out.pause_states = Arc::clone(&self.last_pause_states);
         out.app_rule_mute = self.last_app_rule_mute;
 
         Ok(out)
@@ -445,11 +446,17 @@ impl DesktopHost {
             self.windows.push(win);
         }
 
+        self.sync_monitors_cache();
         Ok(diff)
     }
 
+    fn sync_monitors_cache(&mut self) {
+        self.monitors_cache.clear();
+        self.monitors_cache
+            .extend(self.windows.iter().map(|w| w.monitor().clone()));
+    }
+
     fn refresh_pause_states(&mut self) {
-        let monitors: Vec<MonitorInfo> = self.windows.iter().map(|w| w.monitor().clone()).collect();
         let mut ignored = HashSet::with_capacity(self.windows.len() + 2);
         ignored.insert(self.observer_hwnd.as_isize());
         for w in &self.windows {
@@ -463,12 +470,20 @@ impl DesktopHost {
         let locked = self.flags.session_locked.load(Ordering::Acquire);
         let query_fg_exe = !self.config.pause_policy.app_rules.is_empty();
         let signals = sample_live_pause_signals(locked, &ignored, query_fg_exe);
-        let evaluated = evaluate_pause_states(&monitors, &signals, &self.config.pause_policy);
+        let evaluated =
+            evaluate_pause_states(&self.monitors_cache, &signals, &self.config.pause_policy);
         self.last_app_rule_mute = evaluate_app_rule_mute(&signals, &self.config.pause_policy);
 
-        self.last_pause_states.clear();
-        for (name, reason) in evaluated {
-            self.last_pause_states.insert(name, reason);
+        let unchanged = evaluated.len() == self.last_pause_states.len()
+            && evaluated
+                .iter()
+                .all(|(name, reason)| self.last_pause_states.get(name) == Some(reason));
+        if !unchanged {
+            let map = Arc::make_mut(&mut self.last_pause_states);
+            map.clear();
+            for (name, reason) in evaluated {
+                map.insert(name, reason);
+            }
         }
     }
 }

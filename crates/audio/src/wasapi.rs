@@ -367,7 +367,10 @@ fn run_capture_session(
             }
         }
 
-        thread::sleep(Duration::from_millis(16));
+        // Back off from ~62 Hz to 20 Hz during sustained silence (safe inside the 100 ms
+        // WASAPI loopback buffer) and wake immediately via `Condvar` on pause/stop.
+        let sleep_ms = if was_silent { 50 } else { 16 };
+        wait_for_wake(wake, Duration::from_millis(sleep_ms));
     }
 
     // SAFETY: Cleanly stops the active audio stream before releasing COM interfaces.

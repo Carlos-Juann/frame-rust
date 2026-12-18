@@ -1568,6 +1568,7 @@ pub struct SceneRenderer {
     uses_audio: bool,
     uses_media: bool,
     uses_pointer_buttons: bool,
+    uses_pointer_position: bool,
     audio_spectrum: RefCell<AudioSpectrumSnapshot>,
     script_engine: Option<RefCell<SceneScriptEngine>>,
     last_time_sec: Cell<Option<f32>>,
@@ -4037,6 +4038,26 @@ impl SceneRenderer {
             SceneNode::Particle(_) | SceneNode::Text(_) | SceneNode::ScriptController(_) => false,
         });
 
+        let uses_pointer_position = nodes.iter().any(|n| match n {
+            SceneNode::Image(layer) => layer.passes.iter().any(|p| {
+                p.vs_uniforms
+                    .uniforms
+                    .iter()
+                    .chain(p.fs_uniforms.uniforms.iter())
+                    .any(|u| u.name == "g_PointerPosition" || u.name == "g_PointerPositionLast")
+            }),
+            SceneNode::Model3D(m3d) => m3d.submeshes.iter().any(|s| {
+                s.pass
+                    .vs_uniforms
+                    .uniforms
+                    .iter()
+                    .chain(s.pass.fs_uniforms.uniforms.iter())
+                    .any(|u| u.name == "g_PointerPosition" || u.name == "g_PointerPositionLast")
+            }),
+            SceneNode::Particle(pl) => pl.layer.uses_cursor(),
+            SceneNode::Text(_) | SceneNode::ScriptController(_) => false,
+        });
+
         Ok(Self {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
@@ -4077,6 +4098,7 @@ impl SceneRenderer {
             uses_audio,
             uses_media,
             uses_pointer_buttons,
+            uses_pointer_position,
             audio_spectrum: RefCell::new(AudioSpectrumSnapshot::SILENT),
             script_engine: script_engine.map(RefCell::new),
             last_time_sec: Cell::new(None),
@@ -4114,6 +4136,17 @@ impl SceneRenderer {
     #[must_use]
     pub fn needs_pointer_buttons(&self) -> bool {
         self.uses_pointer_buttons || self.has_cursor_scripts()
+    }
+
+    /// Returns `true` if this scene reads live cursor position (via scripts, pointer uniforms,
+    /// camera parallax, or cursor-locked particle control points). Non-interactive scenes skip
+    /// per-frame `GetCursorPos` / `WindowFromPoint` / `GetClassNameW` syscalls completely.
+    #[must_use]
+    pub fn needs_cursor_tracking(&self) -> bool {
+        self.script_engine.is_some()
+            || self.uses_pointer_position
+            || self.uses_pointer_buttons
+            || (self.parallax_enabled && self.parallax_mouse_influence.abs() > 1e-6)
     }
 
     /// Triggers an immediate QuickJS GC pass if this scene owns a SceneScript engine.

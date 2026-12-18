@@ -185,11 +185,13 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         frame_desktop_host::signal_named_event(ev);
     }
     frame_desktop_host::lower_process_priority_below_normal();
+    frame_desktop_host::trim_process_working_set();
 
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
     let mut manual_paused = false;
+    let mut was_paused = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         if let Some(limit) = max_seconds
@@ -258,9 +260,16 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
             .pause_states
             .get(&monitor_dev)
             .is_some_and(|r| r.is_paused());
-        embedded.set_paused(manual_paused || auto_paused);
+        let is_paused = manual_paused || auto_paused;
+        embedded.set_paused(is_paused);
+        if is_paused && !was_paused {
+            was_paused = true;
+            frame_desktop_host::trim_process_working_set();
+        } else if !is_paused {
+            was_paused = false;
+        }
 
-        host.wait_for_events(200);
+        host.wait_for_events(500);
     }
 
     // Strict drop order: terminate embedded app & remove tray icon BEFORE destroying host HWNDs.

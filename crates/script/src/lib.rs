@@ -159,6 +159,7 @@ pub struct SceneScriptEngine {
     uses_audio: bool,
     uses_media: bool,
     has_cursor_handlers: bool,
+    sent_silent_audio: bool,
 }
 
 impl SceneScriptEngine {
@@ -200,6 +201,7 @@ impl SceneScriptEngine {
             uses_audio: false,
             uses_media: false,
             has_cursor_handlers: false,
+            sent_silent_audio: true,
         };
 
         // Evaluate our own static trusted `PREAMBLE_JS` without the 50 ms untrusted-script
@@ -632,6 +634,11 @@ impl SceneScriptEngine {
         cursor_world: [f32; 3],
     ) {
         let uses_audio = self.uses_audio;
+        let is_silent = uses_audio && audio.is_silent();
+        let push_audio = uses_audio && (!is_silent || !self.sent_silent_audio);
+        if uses_audio {
+            self.sent_silent_audio = is_silent;
+        }
         let _ = self.with_timeout(|ctx| {
             let tick_fn: Function = ctx
                 .globals()
@@ -647,7 +654,7 @@ impl SceneScriptEngine {
                 ))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
 
-            if uses_audio {
+            if push_audio {
                 let update_audio: Function = ctx
                     .globals()
                     .get("__weUpdateAudioBuffers")
@@ -701,32 +708,22 @@ impl SceneScriptEngine {
         if meta.faulted {
             return fallback.clone();
         }
-        let label = meta.label.clone();
-
         let result = self.with_timeout(|ctx| {
-            let eval_fn: Function =
-                ctx.globals()
-                    .get("__weEvalUpdate")
-                    .map_err(|e| ScriptError::Compile {
-                        label: label.clone(),
-                        message: format_js_error(&ctx, e),
-                    })?;
+            let eval_fn: Function = ctx.globals().get("__weEvalUpdate").map_err(|_| {
+                ScriptError::RuntimeInit(format_js_error(&ctx, rquickjs::Error::Exception))
+            })?;
             let arg = script_value_to_js(&ctx, fallback)?;
-            let out: JsValue =
-                eval_fn
-                    .call((handle.0 as u32, arg))
-                    .map_err(|e| ScriptError::Compile {
-                        label: label.clone(),
-                        message: format_js_error(&ctx, e),
-                    })?;
+            let out: JsValue = eval_fn
+                .call((handle.0 as u32, arg))
+                .map_err(|e| ScriptError::RuntimeInit(format_js_error(&ctx, e)))?;
             Ok(js_to_script_value(&out, fallback))
         });
 
         match result {
             Ok(v) => v,
             Err(err) => {
-                tracing::warn!("Disabling faulted SceneScript `{label}`: {err}");
                 if let Some(m) = self.scripts.get_mut(handle.0) {
+                    tracing::warn!("Disabling faulted SceneScript `{}`: {err}", m.label);
                     m.faulted = true;
                 }
                 fallback.clone()
@@ -758,12 +755,22 @@ fn script_value_to_js<'js>(
         ScriptValue::String(s) => rquickjs::String::from_str(ctx.clone(), s)
             .map(rquickjs::String::into_value)
             .map_err(|e| ScriptError::RuntimeInit(e.to_string())),
-        ScriptValue::Vec2(v) => ctx
-            .eval(format!("new Vec2({}, {})", v[0], v[1]))
-            .map_err(|e| ScriptError::RuntimeInit(e.to_string())),
-        ScriptValue::Vec3(v) => ctx
-            .eval(format!("new Vec3({}, {}, {})", v[0], v[1], v[2]))
-            .map_err(|e| ScriptError::RuntimeInit(e.to_string())),
+        ScriptValue::Vec2(v) => {
+            let make: Function = ctx
+                .globals()
+                .get("__weMakeVec2")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            make.call((f64::from(v[0]), f64::from(v[1])))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        }
+        ScriptValue::Vec3(v) => {
+            let make: Function = ctx
+                .globals()
+                .get("__weMakeVec3")
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            make.call((f64::from(v[0]), f64::from(v[1]), f64::from(v[2])))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        }
     }
 }
 
