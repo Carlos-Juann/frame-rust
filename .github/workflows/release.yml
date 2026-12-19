@@ -85,6 +85,7 @@ jobs:
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: frame-rust ${{ github.ref_name }}
           files: |
             dist/frame-rust-*-win64-setup.msi
             dist/frame-rust-*-win64-portable.zip
