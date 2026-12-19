@@ -117,6 +117,7 @@
     library: [],
     scannedRoots: [],
     monitors: [],
+    inspectorMonitorOverridden: false,
     settings: null,
     status: {
       state: "stopped",
@@ -1124,7 +1125,6 @@
           cmd: "applyWallpaper",
           path: local.path,
           title: local.title,
-          monitor_key: "default",
           save_default: true,
         });
         return;
@@ -1756,7 +1756,6 @@
           cmd: "applyWallpaper",
           path: local.path,
           title: local.title,
-          monitor_key: "default",
           save_default: true,
         });
         return;
@@ -1819,6 +1818,26 @@
     }
   }
 
+  function populateMonitorScopeSelect(sel, desiredValue, globalDefault, markDefault) {
+    if (!sel) return;
+    sel.innerHTML = "";
+    const defKey = globalDefault || "default";
+    const allOpt = document.createElement("option");
+    allOpt.value = "default";
+    allOpt.textContent = markDefault && defKey === "default" ? "All Displays (Default)" : "All Displays";
+    sel.appendChild(allOpt);
+    for (const m of state.monitors) {
+      const opt = document.createElement("option");
+      opt.value = m.deviceName;
+      const isDef = markDefault && defKey === m.deviceName;
+      opt.textContent = `${m.label}${m.isPrimary ? " (Primary)" : ""}${isDef ? " (Default)" : ""} · ${m.width}×${m.height}`;
+      sel.appendChild(opt);
+    }
+    const hasDesired = [...sel.options].some((o) => o.value === desiredValue);
+    const hasDef = [...sel.options].some((o) => o.value === defKey);
+    sel.value = hasDesired ? desiredValue : (hasDef ? defKey : "default");
+  }
+
   function renderInspector() {
     const empty = document.getElementById("inspector-empty");
     const body = document.getElementById("inspector-body");
@@ -1871,19 +1890,9 @@
     document.getElementById("insp-media-badge").hidden = !wp.mediaIntegration;
 
     const monSel = document.getElementById("insp-monitor");
-    const prevMon = monSel.value || "default";
-    monSel.innerHTML = "";
-    const allOpt = document.createElement("option");
-    allOpt.value = "default";
-    allOpt.textContent = "All Displays (Default)";
-    monSel.appendChild(allOpt);
-    for (const m of state.monitors) {
-      const opt = document.createElement("option");
-      opt.value = m.deviceName;
-      opt.textContent = `${m.label}${m.isPrimary ? " (Primary)" : ""} · ${m.width}×${m.height}`;
-      monSel.appendChild(opt);
-    }
-    monSel.value = [...monSel.options].some((o) => o.value === prevMon) ? prevMon : "default";
+    const globalDef = (state.settings && state.settings.defaultMonitor) || "default";
+    const desiredMon = state.inspectorMonitorOverridden && monSel.value ? monSel.value : globalDef;
+    populateMonitorScopeSelect(monSel, desiredMon, globalDef, true);
 
     const activeNorm = normPath(state.status.activePath);
     const isRunningThis = activeNorm && activeNorm === wp.normKey && state.status.state !== "stopped";
@@ -2139,6 +2148,13 @@
     document.querySelectorAll("#display-mode-pivot .win-seg").forEach((b) => {
       b.classList.toggle("is-active", b.dataset.displayMode === curMode);
     });
+    const globalDef = (state.settings && state.settings.defaultMonitor) || "default";
+    populateMonitorScopeSelect(
+      document.getElementById("displays-default-monitor"),
+      globalDef,
+      globalDef,
+      false
+    );
     const canvas = document.getElementById("monitor-canvas");
     const list = document.getElementById("displays-list");
     canvas.innerHTML = "";
@@ -2162,8 +2178,8 @@
     const offsetY = pad + (ch - spanH * scale) * 0.5;
 
     for (const m of state.monitors) {
-      const assignedNorm = normPath(m.assignedPath || state.status.activePath);
-      const wp = state.library.find((w) => w.normKey === assignedNorm);
+      const assignedNorm = normPath(m.assignedPath);
+      const wp = assignedNorm ? state.library.find((w) => w.normKey === assignedNorm) : null;
 
       const rect = document.createElement("div");
       rect.className = "monitor-rect" + (m.isPrimary ? " is-primary" : "");
@@ -2186,6 +2202,7 @@
       rect.appendChild(info);
 
       rect.addEventListener("click", () => {
+        state.inspectorMonitorOverridden = true;
         switchView("installed");
         const sel = document.getElementById("insp-monitor");
         if (sel) sel.value = m.deviceName;
@@ -2223,6 +2240,13 @@
     document.getElementById("set-reflections").checked = state.settings.reflectionsEnabled !== false;
     document.getElementById("set-ssao").checked = state.settings.ssaoEnabled !== false;
     document.getElementById("set-gpu").value = state.settings.highPerfGpu ? "high" : "low";
+    const defMonVal = state.settings.defaultMonitor || "default";
+    populateMonitorScopeSelect(
+      document.getElementById("set-default-monitor"),
+      defMonVal,
+      defMonVal,
+      false
+    );
     document.getElementById("set-pause-fs").checked = Boolean(state.settings.pauseOnFullscreen);
     document.getElementById("set-pause-max").checked = Boolean(state.settings.pauseOnMaximized);
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
@@ -3020,6 +3044,21 @@
       });
     });
 
+    const displaysDefMonSel = document.getElementById("displays-default-monitor");
+    if (displaysDefMonSel) {
+      displaysDefMonSel.addEventListener("change", () => {
+        state.inspectorMonitorOverridden = false;
+        post({ cmd: "setDefaultMonitor", monitor_key: displaysDefMonSel.value || "default" });
+      });
+    }
+
+    const inspMonSel = document.getElementById("insp-monitor");
+    if (inspMonSel) {
+      inspMonSel.addEventListener("change", () => {
+        state.inspectorMonitorOverridden = true;
+      });
+    }
+
     document.querySelectorAll("#settings-subnav .settings-subtab").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.settingsTab = btn.dataset.settingsTab || "quality";
@@ -3283,6 +3322,7 @@
       const vol = Math.max(0, Math.min(100, Number(volInp.value) || 0));
       const weAssets = document.getElementById("set-we-assets").value.trim();
       const matchedPreset = detectMatchingQualityPreset();
+      state.inspectorMonitorOverridden = false;
       post({
         cmd: "saveSettings",
         quality_preset: matchedPreset,
@@ -3300,6 +3340,7 @@
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         pause_on_battery: document.getElementById("set-pause-battery").checked,
         mute_on_other_audio: document.getElementById("set-mute-other-audio").checked,
+        default_monitor: (document.getElementById("set-default-monitor") && document.getElementById("set-default-monitor").value) || "default",
         global_hotkeys_enabled: document.getElementById("set-global-hotkeys").checked,
         high_perf_gpu: document.getElementById("set-gpu").value === "high",
         close_to_tray: document.getElementById("set-close-tray").checked,

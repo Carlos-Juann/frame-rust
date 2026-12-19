@@ -136,6 +136,9 @@ pub struct AppSettings {
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
     pub display_mode: String,
+    /// Persistent default target monitor scope (`"default"` for All Displays, or a Windows
+    /// display device name such as `\\.\DISPLAY1`).
+    pub default_monitor: String,
     /// Enable system-wide global hotkeys (`Ctrl+Alt+P` pause, `Ctrl+Alt+M` mute, `Ctrl+Alt+N` next).
     pub global_hotkeys_enabled: bool,
     /// Per-application foreground rules (e.g., `Pause`, `KeepRunning`, `Mute` by `.exe` name).
@@ -212,6 +215,7 @@ impl Default for AppSettings {
             pause_on_battery: false,
             mute_on_other_audio: false,
             display_mode: "per_monitor".to_string(),
+            default_monitor: "default".to_string(),
             global_hotkeys_enabled: true,
             app_rules: Vec::new(),
             high_perf_gpu: false,
@@ -292,6 +296,18 @@ impl AppSettings {
         fs::rename(&tmp_path, path)
             .map_err(|e| format!("failed to commit settings `{}`: {e}", path.display()))?;
         Ok(())
+    }
+
+    /// Resolves the persistent global default monitor scope (`"default"` for All Displays,
+    /// or a specific Windows display device name like `\\.\DISPLAY1`).
+    #[must_use]
+    pub fn resolved_default_monitor(&self) -> &str {
+        let trimmed = self.default_monitor.trim();
+        if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        }
     }
 
     /// Assigns `wallpaper_path` to `monitor_key` (e.g. `\\.\DISPLAY1` or `"default"`), preserving
@@ -552,6 +568,12 @@ impl AppSettings {
         {
             self.active_playlist_id = None;
         }
+        let dm = self.default_monitor.trim().to_string();
+        self.default_monitor = if dm.is_empty() {
+            "default".to_string()
+        } else {
+            dm
+        };
         if self.version == 0 {
             self.version = SETTINGS_SCHEMA_VERSION;
         }
@@ -609,6 +631,7 @@ mod tests {
             target_fps: 60,
             master_volume: 45,
             muted: false,
+            default_monitor: r"\\.\DISPLAY1".to_string(),
             ..AppSettings::default()
         };
         cfg.set_monitor_wallpaper(r"\\.\DISPLAY1", PathBuf::from(r"C:\Wallpapers\cat"));

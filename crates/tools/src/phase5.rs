@@ -293,10 +293,14 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     let query = args.first().filter(|a| !a.starts_with("--")).cloned();
     let flag_args: &[String] = if query.is_some() { &args[1..] } else { args };
 
+    let default_mon = settings.resolved_default_monitor().to_string();
+    let explicit_mon = parse_str_flag(flag_args, "--monitor").map(str::to_string);
+    let effective_mon = explicit_mon.clone().unwrap_or_else(|| default_mon.clone());
+
     let resolved_path = match query {
         Some(q) => resolve_wallpaper_query(&q, &settings)?,
         None => settings
-            .assignment_for_monitor("default")
+            .assignment_for_monitor(&effective_mon)
             .or_else(|| settings.monitors.values().next())
             .map(|a| a.wallpaper_path.clone())
             .ok_or_else(|| {
@@ -332,7 +336,7 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
         settings.master_volume = volume;
         settings.muted = muted;
         settings.high_perf_gpu = high_perf;
-        settings.set_monitor_wallpaper("default", resolved_path.clone());
+        settings.set_monitor_wallpaper(effective_mon.clone(), resolved_path.clone());
         settings.save(&config_path)?;
         println!(
             "Saved wallpaper assignment `{}` to `{}`.",
@@ -344,6 +348,14 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     // Build forwarded argument list for the specialized runner.
     let display_ov = settings.display_override_for_path(&resolved_path);
     let mut fwd = vec![resolved_path.to_string_lossy().into_owned()];
+    if explicit_mon.is_none()
+        && !has_flag(flag_args, "--span")
+        && settings.display_mode != "span"
+        && default_mon != "default"
+    {
+        fwd.push("--monitor".into());
+        fwd.push(default_mon);
+    }
     match wp_type {
         WallpaperType::Scene => {
             fwd.push("--fps".into());

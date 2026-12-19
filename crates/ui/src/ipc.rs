@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
     AppRule, AppSettings, ComboOption, LibraryScanResult, NamedPlaylist, ProjectProperty,
-    WallpaperLibraryEntry, normalize_wallpaper_key,
+    WallpaperLibraryEntry, WallpaperType, normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,6 +89,11 @@ pub enum UiRequest {
         /// Target display layout mode.
         mode: String,
     },
+    /// Persist global default monitor scope (`"default"` for All Displays, or e.g. `\\.\DISPLAY1`).
+    SetDefaultMonitor {
+        /// Target monitor scope key.
+        monitor_key: String,
+    },
     /// Persist per-application foreground rules (`Pause`, `KeepRunning`, `Mute`).
     SaveAppRules {
         /// Complete list of per-app rules.
@@ -158,6 +163,9 @@ pub enum UiRequest {
         /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
         #[serde(default)]
         display_mode: Option<String>,
+        /// Persistent default target monitor scope (`"default"` or e.g. `\\.\DISPLAY1`).
+        #[serde(default)]
+        default_monitor: Option<String>,
         /// Enable system-wide global hotkeys (`Ctrl+Alt+P/M/N`).
         #[serde(default)]
         global_hotkeys_enabled: Option<bool>,
@@ -500,6 +508,8 @@ pub struct UiSettingsDto {
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, `"span"`).
     pub display_mode: String,
+    /// Persistent default target monitor scope (`"default"` or e.g. `\\.\DISPLAY1`).
+    pub default_monitor: String,
     /// Enable system-wide global hotkeys (`Ctrl+Alt+P/M/N`).
     pub global_hotkeys_enabled: bool,
     /// Per-application foreground rules.
@@ -551,6 +561,7 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_battery: s.pause_on_battery,
             mute_on_other_audio: s.mute_on_other_audio,
             display_mode: s.display_mode.clone(),
+            default_monitor: s.resolved_default_monitor().to_string(),
             global_hotkeys_enabled: s.global_hotkeys_enabled,
             app_rules: s.app_rules.clone(),
             playlists: s.playlists.clone(),
@@ -591,9 +602,14 @@ pub fn build_library_items(
     for entry in &scan.entries {
         let norm_key = normalize_wallpaper_key(&entry.dir);
         let key = stable_wallpaper_key(&norm_key);
+        let fallback_video = (entry.preview_path.is_none()
+            && entry.wallpaper_type == WallpaperType::Video
+            && entry.entry_file.is_file()
+            && crate::protocol::is_video_preview_path(&entry.entry_file))
+        .then_some(entry.entry_file.as_path());
         let (preview_url, preview_thumb_url, preview_is_animated) =
-            if let Some(p) = entry.preview_path.as_ref() {
-                previews.insert(key.clone(), p.clone());
+            if let Some(p) = entry.preview_path.as_deref().or(fallback_video) {
+                previews.insert(key.clone(), p.to_path_buf());
                 let (full, thumb, anim) = format_preview_urls(&key, p);
                 (Some(full), Some(thumb), anim)
             } else {
@@ -725,6 +741,22 @@ fn imported_path_to_ui(
                     .iter()
                     .map(|f| path.join(f))
                     .find(|p| p.is_file())
+            })
+            .or_else(|| {
+                if wallpaper_type != "Video" {
+                    return None;
+                }
+                project
+                    .as_ref()
+                    .and_then(|p| p.resolve_entry_path(path).ok())
+                    .filter(|p| p.is_file() && crate::protocol::is_video_preview_path(p))
+                    .or_else(|| {
+                        std::fs::read_dir(path)
+                            .ok()?
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.is_file() && crate::protocol::is_video_preview_path(p))
+                    })
             });
         let (preview_url, preview_thumb_url, preview_is_animated) = if let Some(p) = preview_path {
             previews.insert(key.to_string(), p.clone());
@@ -795,11 +827,11 @@ fn imported_path_to_ui(
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model3.json"));
-    let (wallpaper_type, is_previewable_image) = if is_live2d {
+    let (wallpaper_type, has_preview) = if is_live2d {
         ("Live2D", false)
     } else {
         match ext.as_str() {
-            "mp4" | "mkv" | "webm" | "mov" | "avi" => ("Video", false),
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" => ("Video", true),
             "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => ("Video", true),
             "html" | "htm" => ("Web", false),
             "exe" => ("Application", false),
@@ -820,7 +852,7 @@ fn imported_path_to_ui(
     } else {
         raw_stem.to_string()
     };
-    let (preview_url, preview_thumb_url, preview_is_animated) = if is_previewable_image {
+    let (preview_url, preview_thumb_url, preview_is_animated) = if has_preview {
         previews.insert(key.to_string(), path.to_path_buf());
         let (full, thumb, anim) = format_preview_urls(key, path);
         (Some(full), Some(thumb), anim)
@@ -1157,6 +1189,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req, UiRequest::ApplyWallpaper { .. }));
+
+        let req_mon: UiRequest =
+            serde_json::from_str(r#"{"cmd":"setDefaultMonitor","monitor_key":"\\\\.\\DISPLAY1"}"#)
+                .unwrap();
+        assert!(matches!(req_mon, UiRequest::SetDefaultMonitor { .. }));
 
         let req2: UiRequest = serde_json::from_str(r#"{"cmd":"togglePause"}"#).unwrap();
         assert!(matches!(req2, UiRequest::TogglePause));

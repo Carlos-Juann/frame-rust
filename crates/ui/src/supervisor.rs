@@ -320,6 +320,16 @@ impl WallpaperSupervisor {
         }
     }
 
+    /// Stops a single per-monitor worker if active (used when rescoping the default display).
+    pub fn stop_monitor(&mut self, monitor_key: &str) {
+        if let Some(mut slot) = self.workers.remove(monitor_key)
+            && let Some(mut child) = slot.child.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// Restarts all active wallpaper workers using zero-gap overlap hotswap so updated
     /// properties or settings take effect with zero desktop flash.
     pub fn reload(&mut self, settings: &AppSettings) -> Result<(), String> {

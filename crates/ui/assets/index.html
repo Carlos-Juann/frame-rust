@@ -536,6 +536,7 @@
               <p class="page-subtitle">Choose a layout mode or select a monitor to assign a wallpaper</p>
             </div>
             <div class="header-actions">
+              <select class="win-select" id="displays-default-monitor" aria-label="Default display" title="Default target display"></select>
               <div class="win-pivot" id="display-mode-pivot" title="Multi-monitor layout">
                 <button class="win-seg is-active" data-display-mode="per_monitor">Per Display</button>
                 <button class="win-seg" data-display-mode="clone">Clone</button>
@@ -724,6 +725,22 @@
           </section>
 
           <section class="settings-pane" data-settings-pane="playback" hidden>
+          <div class="settings-group-label">Display</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.2" y="3.2" width="13.6" height="9.2" rx="1.4"/><path d="M6.5 15H11.5M9 12.4V15" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Default display</div>
+                  <div class="setting-desc">Target monitor when applying wallpapers</div>
+                </div>
+              </div>
+              <select id="set-default-monitor" class="win-select"></select>
+            </div>
+          </div>
+
           <div class="settings-group-label">Pause &amp; Power</div>
           <div class="settings-stack">
 

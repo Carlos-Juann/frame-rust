@@ -620,9 +620,17 @@ impl UiApp {
                     Ok(dir) => {
                         self.rescan_library();
                         let toast = if outcome.apply {
-                            self.settings.set_monitor_wallpaper("default", dir.clone());
+                            let target_mon = self.settings.resolved_default_monitor().to_string();
+                            if target_mon == "default" {
+                                self.settings.monitors.clear();
+                            } else {
+                                self.settings.monitors.remove("default");
+                            }
+                            self.settings
+                                .set_monitor_wallpaper(target_mon.clone(), dir.clone());
                             let _ = self.settings.save(&self.config_path);
-                            match self.supervisor.apply(
+                            match self.supervisor.apply_on_monitor(
+                                &target_mon,
                                 dir,
                                 Some(outcome.title.clone()),
                                 &self.settings,
@@ -914,9 +922,10 @@ impl UiApp {
         }
         let mut all_ok = true;
         if let Some((_, default_path)) = assignments.iter().find(|(k, _)| k == "default") {
+            let target_mon = self.settings.resolved_default_monitor().to_string();
             let title = self.find_title_for_path(default_path);
             if let Err(err) = self.supervisor.apply_on_monitor(
-                "default",
+                &target_mon,
                 default_path.clone(),
                 title,
                 &self.settings,
@@ -1113,7 +1122,10 @@ impl UiApp {
                 save_default,
             } => {
                 let wp_path = PathBuf::from(&path);
-                let target_mon = monitor_key.unwrap_or_else(|| "default".to_string());
+                let target_mon = monitor_key
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.settings.resolved_default_monitor().to_string());
                 if save_default.unwrap_or(true) {
                     if target_mon == "default" {
                         self.settings.monitors.clear();
@@ -1328,6 +1340,61 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            UiRequest::SetDefaultMonitor { monitor_key } => {
+                let prev_default = self.settings.resolved_default_monitor().to_string();
+                self.settings.default_monitor = monitor_key;
+                self.settings.sanitize();
+                let new_default = self.settings.resolved_default_monitor().to_string();
+                let mut reload_err = None;
+                if prev_default != new_default
+                    && self.settings.display_mode == "per_monitor"
+                    && let Some(active) = self
+                        .settings
+                        .monitors
+                        .get(&prev_default)
+                        .map(|a| a.wallpaper_path.clone())
+                        .filter(|p| p.exists())
+                {
+                    let title = self.find_title_for_path(&active);
+                    if new_default == "default" {
+                        self.settings.monitors.clear();
+                    } else {
+                        self.settings.monitors.remove(&prev_default);
+                        self.settings.monitors.remove("default");
+                    }
+                    self.settings
+                        .set_monitor_wallpaper(new_default.clone(), active.clone());
+                    if prev_default != "default" && new_default != "default" {
+                        self.supervisor.stop_monitor(&prev_default);
+                    }
+                    if let Err(e) = self.supervisor.apply_on_monitor(
+                        &new_default,
+                        active,
+                        title,
+                        &self.settings,
+                    ) {
+                        reload_err = Some(e);
+                    }
+                }
+                let save_res = self.settings.save(&self.config_path);
+                self.sync_tray_tooltip();
+                let label = if new_default == "default" {
+                    "All Displays".to_string()
+                } else {
+                    new_default
+                };
+                let toast = match (save_res, reload_err) {
+                    (Err(e), _) | (_, Some(e)) => Some(UiToast {
+                        kind: "error".into(),
+                        message: e,
+                    }),
+                    (Ok(()), None) => Some(UiToast {
+                        kind: "ok".into(),
+                        message: format!("Default display: {label}"),
+                    }),
+                };
+                self.push_state_to_ui(toast);
+            }
             UiRequest::SaveAppRules { rules } => {
                 self.settings.app_rules = rules;
                 self.settings.sanitize();
@@ -1530,6 +1597,7 @@ impl UiApp {
                 pause_on_battery,
                 mute_on_other_audio,
                 display_mode,
+                default_monitor,
                 global_hotkeys_enabled,
                 high_perf_gpu,
                 close_to_tray,
@@ -1580,6 +1648,32 @@ impl UiApp {
                 if let Some(dm) = display_mode {
                     self.settings.display_mode = dm;
                 }
+                let mut rescoped_monitor: Option<(String, String, PathBuf)> = None;
+                if let Some(def_mon) = default_monitor {
+                    let prev_default = self.settings.resolved_default_monitor().to_string();
+                    self.settings.default_monitor = def_mon;
+                    self.settings.sanitize();
+                    let new_default = self.settings.resolved_default_monitor().to_string();
+                    if prev_default != new_default
+                        && self.settings.display_mode == "per_monitor"
+                        && let Some(active) = self
+                            .settings
+                            .monitors
+                            .get(&prev_default)
+                            .map(|a| a.wallpaper_path.clone())
+                            .filter(|p| p.exists())
+                    {
+                        if new_default == "default" {
+                            self.settings.monitors.clear();
+                        } else {
+                            self.settings.monitors.remove(&prev_default);
+                            self.settings.monitors.remove("default");
+                        }
+                        self.settings
+                            .set_monitor_wallpaper(new_default.clone(), active.clone());
+                        rescoped_monitor = Some((prev_default, new_default, active));
+                    }
+                }
                 if let Some(hk) = global_hotkeys_enabled {
                     self.settings.global_hotkeys_enabled = hk;
                 }
@@ -1627,7 +1721,16 @@ impl UiApp {
                 {
                     self.rescan_library();
                 }
-                let reload_res = self.supervisor.reload(&self.settings);
+                let reload_res = if let Some((prev_mon, new_mon, active)) = rescoped_monitor {
+                    let title = self.find_title_for_path(&active);
+                    if prev_mon != "default" && new_mon != "default" {
+                        self.supervisor.stop_monitor(&prev_mon);
+                    }
+                    self.supervisor
+                        .apply_on_monitor(&new_mon, active, title, &self.settings)
+                } else {
+                    self.supervisor.reload(&self.settings)
+                };
                 self.sync_tray_tooltip();
 
                 let toast = match (autostart_err, save_res, reload_res) {
@@ -2094,12 +2197,23 @@ impl UiApp {
         let next = pool[next_idx];
         let next_path = PathBuf::from(&next.path);
         let next_title = next.title.clone();
+        let target_mon = self.settings.resolved_default_monitor().to_string();
+        if target_mon == "default" {
+            self.settings.monitors.clear();
+        } else {
+            self.settings.monitors.remove("default");
+        }
         self.settings
-            .set_monitor_wallpaper("default", next_path.clone());
+            .set_monitor_wallpaper(target_mon.clone(), next_path.clone());
         let _ = self.settings.save(&self.config_path);
         if self
             .supervisor
-            .apply(next_path, Some(next_title.clone()), &self.settings)
+            .apply_on_monitor(
+                &target_mon,
+                next_path,
+                Some(next_title.clone()),
+                &self.settings,
+            )
             .is_ok()
         {
             self.sync_tray_tooltip();
