@@ -85,9 +85,16 @@ html, body {
 
 .header-right-bar {
   display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.header-controls {
+  display: flex;
   align-items: center;
   gap: 8px;
-  padding-bottom: 5px;
+  padding-bottom: 6px;
   min-width: 0;
 }
 
@@ -1857,7 +1864,8 @@ html, body {
 @media (max-width: 1240px) {
   .folder-tab { padding: 0 13px; font-size: 13.5px; gap: 6px; }
   .util-tab { padding: 0 9px; font-size: 13.5px; gap: 5px; }
-  .header-right-bar { gap: 6px; }
+  .header-right-bar { gap: 8px; }
+  .header-controls { gap: 6px; }
   .header-right-bar .live-meta { display: none; }
   .live-pill { flex-basis: 170px; max-width: 170px; }
 }
@@ -1870,6 +1878,8 @@ html, body {
 @media (max-width: 980px) {
   .inspector { width: 312px; }
   .folder-tab { padding: 0 11px; font-size: 13px; }
+  .folder-tabs-right .folder-tab span { display: none; }
+  .folder-tabs-right .folder-tab { padding: 0 10px; }
   .util-tab span { display: none; }
   .util-tab { padding: 0 8px; }
   .settings-subtab { flex: 1 1 calc(50% - 6px); }

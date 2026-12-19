@@ -40,49 +40,49 @@
         </nav>
 
         <div class="header-right-bar">
-          <button class="header-update-pill" id="btn-header-update" hidden title="A new frame-rust release is available — click to review and install">
-            <span class="update-pulse-dot" id="header-update-dot"></span>
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65">
-              <path d="M8 2.5V10.5M4.8 7.5L8 10.7L11.2 7.5M3 13.5H13" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span id="header-update-label">Update</span>
-          </button>
-
-          <div class="live-pill" id="live-pill">
-            <span class="status-dot is-stopped" id="status-dot"></span>
-            <span class="live-title" id="live-title">Stopped</span>
-            <span class="live-meta" id="live-meta">Idle</span>
-          </div>
-
-          <div class="transport-group">
-            <button class="win-icon-btn" id="btn-pause" title="Pause / Resume (Space)" disabled>
-              <svg width="13" height="13" viewBox="0 0 14 14" fill="currentColor" id="icon-pause">
-                <rect x="3" y="2.2" width="2.8" height="9.6" rx="0.8"/><rect x="8.2" y="2.2" width="2.8" height="9.6" rx="0.8"/>
+          <div class="header-controls">
+            <button class="header-update-pill" id="btn-header-update" hidden title="A new frame-rust release is available — click to review and install">
+              <span class="update-pulse-dot" id="header-update-dot"></span>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65">
+                <path d="M8 2.5V10.5M4.8 7.5L8 10.7L11.2 7.5M3 13.5H13" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
+              <span id="header-update-label">Update</span>
             </button>
-            <button class="win-icon-btn" id="btn-mute" title="Mute / Unmute Audio">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" id="icon-mute">
-                <path d="M2.5 6H5.3L9 3.2V12.8L5.3 10H2.5V6Z" fill="currentColor" stroke="none"/>
-                <path d="M11.3 5.3C12.2 6.1 12.7 7 12.7 8C12.7 9 12.2 9.9 11.3 10.7" stroke-linecap="round"/>
-              </svg>
-            </button>
-            <button class="win-icon-btn" id="btn-reload" title="Reload Active Wallpaper" disabled>
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-                <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
-                <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-            </button>
-            <button class="win-icon-btn" id="btn-next-wp" title="Next Wallpaper (Ctrl+Alt+N)">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
-                <polygon points="2.5,3 10,8 2.5,13"/>
-                <rect x="11.2" y="3" width="2.2" height="10" rx="0.6"/>
-              </svg>
-            </button>
-          </div>
 
-          <div class="header-sep"></div>
+            <div class="live-pill" id="live-pill">
+              <span class="status-dot is-stopped" id="status-dot"></span>
+              <span class="live-title" id="live-title">Stopped</span>
+              <span class="live-meta" id="live-meta">Idle</span>
+            </div>
 
-          <div class="utility-tabs">
+            <div class="transport-group">
+              <button class="win-icon-btn" id="btn-pause" title="Pause / Resume (Space)" disabled>
+                <svg width="13" height="13" viewBox="0 0 14 14" fill="currentColor" id="icon-pause">
+                  <rect x="3" y="2.2" width="2.8" height="9.6" rx="0.8"/><rect x="8.2" y="2.2" width="2.8" height="9.6" rx="0.8"/>
+                </svg>
+              </button>
+              <button class="win-icon-btn" id="btn-mute" title="Mute / Unmute Audio">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" id="icon-mute">
+                  <path d="M2.5 6H5.3L9 3.2V12.8L5.3 10H2.5V6Z" fill="currentColor" stroke="none"/>
+                  <path d="M11.3 5.3C12.2 6.1 12.7 7 12.7 8C12.7 9 12.2 9.9 11.3 10.7" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <button class="win-icon-btn" id="btn-reload" title="Reload Active Wallpaper" disabled>
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
+                  <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button class="win-icon-btn" id="btn-next-wp" title="Next Wallpaper (Ctrl+Alt+N)">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                  <polygon points="2.5,3 10,8 2.5,13"/>
+                  <rect x="11.2" y="3" width="2.2" height="10" rx="0.6"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="header-sep"></div>
+
             <div class="import-wrap">
               <button class="util-tab" id="btn-import" aria-haspopup="menu" aria-expanded="false" title="Add local video, image, web, app, scene, or Live2D (.model3.json) wallpapers">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55">
@@ -117,8 +117,10 @@
                 </button>
               </div>
             </div>
+          </div>
 
-            <button class="util-tab" data-view="displays" role="tab" aria-selected="false">
+          <nav class="folder-tabs folder-tabs-right" role="tablist" aria-label="Workspace Navigation">
+            <button class="folder-tab" data-view="displays" role="tab" aria-selected="false">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
                 <rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1.2"/>
                 <path d="M5.4 13.4H10.6M8 11V13.4" stroke-linecap="round"/>
@@ -126,14 +128,14 @@
               <span>Displays</span>
             </button>
 
-            <button class="util-tab" data-view="settings" role="tab" aria-selected="false">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
-                <circle cx="8" cy="8" r="2.2"/>
-                <path d="M8 1.8V3.3M8 12.7V14.2M1.8 8H3.3M12.7 8H14.2M3.6 3.6L4.7 4.7M11.3 11.3L12.4 12.4M12.4 3.6L11.3 4.7M4.7 11.3L3.6 12.4" stroke-linecap="round"/>
+            <button class="folder-tab" data-view="settings" role="tab" aria-selected="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+                <circle cx="12" cy="12" r="3"/>
               </svg>
               <span>Settings</span>
             </button>
-          </div>
+          </nav>
         </div>
       </div>
     </header>

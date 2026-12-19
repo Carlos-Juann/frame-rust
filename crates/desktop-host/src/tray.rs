@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
-    DEFAULT_CHARSET, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse,
-    FillRect, GetStockObject, HBRUSH, HFONT, HGDIOBJ, HPEN, MONITOR_DEFAULTTONEAREST,
-    MonitorFromPoint, NULL_PEN, OUT_TT_PRECIS, PS_SOLID, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DEFAULT_CHARSET, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect,
+    GetStockObject, HBRUSH, HFONT, HGDIOBJ, HPEN, LineTo, MONITOR_DEFAULTTONEAREST,
+    MonitorFromPoint, MoveToEx, NULL_PEN, OUT_TT_PRECIS, PS_SOLID, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -49,17 +49,12 @@ const CMD_RELOAD: usize = 1003;
 const CMD_EXIT: usize = 1004;
 const CMD_NEXT_WALLPAPER: usize = 1005;
 
-// Matte-dark palette (Win32 COLORREF is 0x00BBGGRR).
-const COLOR_MENU_BG: COLORREF = COLORREF(0x001D_1815); // #15181d
-const COLOR_MENU_HOVER: COLORREF = COLORREF(0x0034_2A25); // #252a34
-const COLOR_MENU_HOVER_BORDER: COLORREF = COLORREF(0x0047_3A33); // #333a47
-const COLOR_MENU_DANGER_HOVER: COLORREF = COLORREF(0x0024_1F3A); // #3a1f24
-const COLOR_MENU_DANGER_BORDER: COLORREF = COLORREF(0x0037_2D5C); // #5c2d37
-const COLOR_MENU_DANGER_TEXT: COLORREF = COLORREF(0x0096_8AFF); // #ff8a96
-const COLOR_MENU_SEP: COLORREF = COLORREF(0x003A_2F2A); // #2a2f3a
-const COLOR_MENU_TEXT: COLORREF = COLORREF(0x00F6_F2EE); // #eef2f6
-const COLOR_MENU_TEXT_BRIGHT: COLORREF = COLORREF(0x00FF_FFFF); // #ffffff
-const COLOR_MENU_ACCENT: COLORREF = COLORREF(0x0047_7AE0); // #e07a47 (copper F accent)
+// Native Windows 11 dark context menu palette (Win32 COLORREF is 0x00BBGGRR).
+const COLOR_MENU_BG: COLORREF = COLORREF(0x002B_2B2B); // #2b2b2b
+const COLOR_MENU_HOVER: COLORREF = COLORREF(0x0038_3838); // #383838
+const COLOR_MENU_SEP: COLORREF = COLORREF(0x003E_3E3E); // #3e3e3e
+const COLOR_MENU_TEXT: COLORREF = COLORREF(0x00F3_F3F3); // #f3f3f3
+const COLOR_MENU_CHECK: COLORREF = COLORREF(0x00E0_E0E0); // #e0e0e0
 
 static NEXT_TRAY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -86,7 +81,6 @@ struct TrayMenuItem {
     is_separator: bool,
     is_primary: bool,
     checked: bool,
-    danger: bool,
     label: Vec<u16>,
 }
 
@@ -97,11 +91,8 @@ struct ActiveMenuRenderState {
     font_bold: OwnedFont,
     brush_bg: OwnedBrush,
     brush_hover: OwnedBrush,
-    brush_danger: OwnedBrush,
     brush_sep: OwnedBrush,
-    brush_accent: OwnedBrush,
-    pen_hover: OwnedPen,
-    pen_danger: OwnedPen,
+    pen_check: OwnedPen,
 }
 
 struct TraySharedState {
@@ -436,14 +427,13 @@ fn dpi_at_point(pt: POINT) -> u32 {
 }
 
 fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem> {
-    let mut items = Vec::with_capacity(7);
+    let mut items = Vec::with_capacity(8);
     if has_ui {
         items.push(TrayMenuItem {
             id: CMD_OPEN_UI,
             is_separator: false,
             is_primary: true,
             checked: false,
-            danger: false,
             label: encode_wide("Open frame-rust"),
         });
         items.push(TrayMenuItem {
@@ -451,7 +441,6 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
             is_separator: true,
             is_primary: false,
             checked: false,
-            danger: false,
             label: Vec::new(),
         });
     }
@@ -460,20 +449,14 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         is_separator: false,
         is_primary: false,
         checked: paused,
-        danger: false,
-        label: encode_wide(if paused {
-            "Resume Wallpaper"
-        } else {
-            "Pause Wallpaper"
-        }),
+        label: encode_wide(if paused { "Resume" } else { "Pause" }),
     });
     items.push(TrayMenuItem {
         id: CMD_TOGGLE_MUTE,
         is_separator: false,
         is_primary: false,
         checked: muted,
-        danger: false,
-        label: encode_wide(if muted { "Unmute Audio" } else { "Mute Audio" }),
+        label: encode_wide(if muted { "Unmute" } else { "Mute" }),
     });
     if has_ui {
         items.push(TrayMenuItem {
@@ -481,7 +464,6 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
             is_separator: false,
             is_primary: false,
             checked: false,
-            danger: false,
             label: encode_wide("Next Wallpaper"),
         });
     }
@@ -490,15 +472,13 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         is_separator: false,
         is_primary: false,
         checked: false,
-        danger: false,
-        label: encode_wide("Reload Wallpaper"),
+        label: encode_wide("Reload"),
     });
     items.push(TrayMenuItem {
         id: 0,
         is_separator: true,
         is_primary: false,
         checked: false,
-        danger: false,
         label: Vec::new(),
     });
     items.push(TrayMenuItem {
@@ -506,8 +486,7 @@ fn build_menu_items(has_ui: bool, paused: bool, muted: bool) -> Vec<TrayMenuItem
         is_separator: false,
         is_primary: false,
         checked: false,
-        danger: true,
-        label: encode_wide("Exit frame-rust"),
+        label: encode_wide("Exit"),
     });
     items
 }
@@ -533,11 +512,11 @@ unsafe extern "system" fn tray_wnd_proc(
                 // SAFETY: `lparam` is a valid `MEASUREITEMSTRUCT` pointer supplied by Windows during `TrackPopupMenu`.
                 let mis = unsafe { &mut *mis_ptr };
                 if let Some(item) = active.items.get(mis.itemData) {
-                    mis.itemWidth = scale_px(214, active.dpi) as u32;
+                    mis.itemWidth = scale_px(184, active.dpi) as u32;
                     mis.itemHeight = if item.is_separator {
-                        scale_px(9, active.dpi) as u32
+                        scale_px(8, active.dpi) as u32
                     } else {
-                        scale_px(32, active.dpi) as u32
+                        scale_px(28, active.dpi) as u32
                     };
                     return LRESULT(1);
                 }
@@ -602,9 +581,9 @@ fn draw_dark_menu_item(dis: &DRAWITEMSTRUCT, active: &ActiveMenuRenderState) {
         if item.is_separator {
             let mid_y = (rc.top + rc.bottom) / 2;
             let sep_rc = RECT {
-                left: rc.left + scale_px(12, dpi),
+                left: rc.left + scale_px(8, dpi),
                 top: mid_y,
-                right: rc.right - scale_px(12, dpi),
+                right: rc.right - scale_px(8, dpi),
                 bottom: mid_y + 1,
             };
             FillRect(hdc, &sep_rc, active.brush_sep.0);
@@ -614,26 +593,16 @@ fn draw_dark_menu_item(dis: &DRAWITEMSTRUCT, active: &ActiveMenuRenderState) {
         let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
         if selected {
             let pad_x = scale_px(4, dpi);
-            let pad_y = scale_px(2, dpi);
-            let radius = scale_px(6, dpi);
-            let fill = if item.danger {
-                active.brush_danger.0
-            } else {
-                active.brush_hover.0
-            };
-            let pen = if item.danger {
-                active.pen_danger.0
-            } else {
-                active.pen_hover.0
-            };
-            let old_brush = SelectObject(hdc, HGDIOBJ(fill.0));
-            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let pad_y = scale_px(1, dpi);
+            let radius = scale_px(4, dpi);
+            let old_brush = SelectObject(hdc, HGDIOBJ(active.brush_hover.0.0));
+            let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
             let _ = RoundRect(
                 hdc,
                 rc.left + pad_x,
                 rc.top + pad_y,
-                rc.right - pad_x,
-                rc.bottom - pad_y,
+                rc.right - pad_x + 1,
+                rc.bottom - pad_y + 1,
                 radius,
                 radius,
             );
@@ -641,28 +610,15 @@ fn draw_dark_menu_item(dis: &DRAWITEMSTRUCT, active: &ActiveMenuRenderState) {
             let _ = SelectObject(hdc, old_brush);
         }
 
-        // Left status indicator: copper vertical bar for "Open frame-rust", copper dot for active toggles.
-        if item.is_primary {
-            let bar_x = rc.left + scale_px(11, dpi);
-            let bar_w = scale_px(3, dpi).max(2);
-            let bar_h = scale_px(14, dpi);
-            let bar_top = (rc.top + rc.bottom - bar_h) / 2;
-            let bar_rc = RECT {
-                left: bar_x,
-                top: bar_top,
-                right: bar_x + bar_w,
-                bottom: bar_top + bar_h,
-            };
-            FillRect(hdc, &bar_rc, active.brush_accent.0);
-        } else if item.checked {
-            let dot_d = scale_px(6, dpi).max(5);
-            let dot_x = rc.left + scale_px(11, dpi);
-            let dot_y = (rc.top + rc.bottom - dot_d) / 2;
-            let old_brush = SelectObject(hdc, HGDIOBJ(active.brush_accent.0.0));
-            let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-            let _ = Ellipse(hdc, dot_x, dot_y, dot_x + dot_d, dot_y + dot_d);
+        // Standard minimal monochrome checkmark for active toggle items.
+        if item.checked {
+            let cx = rc.left + scale_px(11, dpi);
+            let cy = (rc.top + rc.bottom) / 2;
+            let old_pen = SelectObject(hdc, HGDIOBJ(active.pen_check.0.0));
+            let _ = MoveToEx(hdc, cx, cy, None);
+            let _ = LineTo(hdc, cx + scale_px(3, dpi), cy + scale_px(3, dpi));
+            let _ = LineTo(hdc, cx + scale_px(8, dpi), cy - scale_px(3, dpi));
             let _ = SelectObject(hdc, old_pen);
-            let _ = SelectObject(hdc, old_brush);
         }
 
         let font = if item.is_primary {
@@ -672,19 +628,12 @@ fn draw_dark_menu_item(dis: &DRAWITEMSTRUCT, active: &ActiveMenuRenderState) {
         };
         let old_font = SelectObject(hdc, HGDIOBJ(font.0));
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let text_color = if item.danger && selected {
-            COLOR_MENU_DANGER_TEXT
-        } else if selected || item.is_primary {
-            COLOR_MENU_TEXT_BRIGHT
-        } else {
-            COLOR_MENU_TEXT
-        };
-        let _ = SetTextColor(hdc, text_color);
+        let _ = SetTextColor(hdc, COLOR_MENU_TEXT);
 
         let mut text_rc = RECT {
             left: rc.left + scale_px(26, dpi),
             top: rc.top,
-            right: rc.right - scale_px(12, dpi),
+            right: rc.right - scale_px(10, dpi),
             bottom: rc.bottom,
         };
         let mut text_buf = item.label.clone();
@@ -719,15 +668,12 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
     let render_state = ActiveMenuRenderState {
         items,
         dpi,
-        font_regular: OwnedFont::segoe_ui(scale_px(14, dpi), 400),
-        font_bold: OwnedFont::segoe_ui(scale_px(14, dpi), 600),
+        font_regular: OwnedFont::segoe_ui(scale_px(13, dpi), 400),
+        font_bold: OwnedFont::segoe_ui(scale_px(13, dpi), 600),
         brush_bg: OwnedBrush::solid(COLOR_MENU_BG),
         brush_hover: OwnedBrush::solid(COLOR_MENU_HOVER),
-        brush_danger: OwnedBrush::solid(COLOR_MENU_DANGER_HOVER),
         brush_sep: OwnedBrush::solid(COLOR_MENU_SEP),
-        brush_accent: OwnedBrush::solid(COLOR_MENU_ACCENT),
-        pen_hover: OwnedPen::solid(1, COLOR_MENU_HOVER_BORDER),
-        pen_danger: OwnedPen::solid(1, COLOR_MENU_DANGER_BORDER),
+        pen_check: OwnedPen::solid(scale_px(1, dpi).max(1), COLOR_MENU_CHECK),
     };
     let bg_brush_raw = render_state.brush_bg.0;
 
@@ -831,6 +777,5 @@ mod tests {
         assert!(items[3].checked);
         assert_eq!(items[4].id, CMD_NEXT_WALLPAPER);
         assert_eq!(items[7].id, CMD_EXIT);
-        assert!(items[7].danger);
     }
 }
