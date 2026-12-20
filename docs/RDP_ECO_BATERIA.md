@@ -48,10 +48,11 @@ Extender el eco a video/web queda como trabajo futuro (requeriría tocar mpv y e
 - `node --check` sobre `app.js`: OK.
 - La firma `unsafe fn GetSystemMetrics` y la constante `SM_REMOTESESSION` se leyeron en el código fuente de `windows 0.101.0` (la versión del `Cargo.lock`), módulo `Win32::UI::WindowsAndMessaging`, que ya estaba habilitado en el `Cargo.toml`.
 
-**NO verificada (solo se puede en Windows, vía Actions manual):**
-- Compilación de `frame-desktop-host`, `frame-tools` y `frame-ui` en Windows.
-- `cargo clippy -D warnings` y `cargo test --workspace`.
-- Comportamiento real en una sesión RDP y con la notebook desenchufada.
+**Verificada en Windows CI (workflow manual CI, run 50657533291, 2026-12-20, sobre la rama `feature/shader-wallpaper` que incluye estos cambios):**
+- Compilación del workspace, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo test --workspace`: OK.
+
+**Todavía NO probada a mano:**
+- Comportamiento real en una sesión RDP y con la notebook desenchufada (ver pruebas manuales).
 
 ## Pruebas manuales sugeridas
 - [ ] **RDP**: conectarse por Escritorio Remoto a la PC con *Pause during Remote Desktop* activado → el wallpaper se pausa; desactivar el ajuste → sigue animando; al cerrar la sesión remota → reanuda.

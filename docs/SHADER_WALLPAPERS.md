@@ -67,8 +67,10 @@ igual que la pestaña *Image* de Shadertoy. Se agrega **junto** a los tipos exis
 - Arnés GPU Linux con el `shadertoy.rs` **real** sobre `wgpu` 31.0.1 (backend GL, rasterizador por software llvmpipe): los tres ejemplos se renderizan a una textura y se leyeron los píxeles. Se comprobó visualmente que el origen de `fragCoord` y de `iMouse` está abajo-izquierda (los anillos de `mouse-ripples` quedan centrados en la posición pedida). Las vistas previas de los ejemplos salen de ese render.
 - `rustfmt --edition 2024 --check` sobre todo lo tocado; `node --check` sobre `app.js`.
 
-**NO verificado (solo se puede en Windows, vía Actions manual):**
-- Compilación de `frame-desktop-host`, `frame-tools` y `frame-ui` (en especial `crates/tools/src/shader.rs` y `clock.rs`), `cargo clippy -D warnings` y `cargo test --workspace`.
+**Verificado en Windows CI (workflow manual CI, run 50657533291, 2026-12-20):**
+- Compilación de todo el workspace (incluidos `shader.rs`, `clock.rs` y la UI), `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo test --workspace`: OK.
+
+**Todavía NO probado a mano:**
 - El bucle `run-shader` con ventanas reales: DirectComposition/DX12, varios monitores, pausa, bandeja y Reload.
 - Rendimiento real (GPU/CPU) de los ejemplos sobre DX12.
 
