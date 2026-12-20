@@ -38,7 +38,8 @@ El texto dentro del wallpaper (relojes, etc.) también sale espejado, como es es
 - Tests unitarios (`cargo test -p frame-scene`, `-p frame-video`): parseo de modos, persistencia
   por wallpaper sin pisar Alignment/Speed, compatibilidad con archivos viejos, filtro `vf` de mpv.
 - IPC: el comando `saveWallpaperDisplay` acepta `mirror` opcional (payloads viejos siguen válidos).
-- Solo el CI de Windows compila `render`/`tools`/`ui`/`web`; el comportamiento real en pantalla,
+- CI de Windows (run 50666963694): fmt + clippy `-D warnings` + `cargo test --workspace` OK, así que
+  `render`/`tools`/`ui`/`web` compilan y el test del CSS pasa. El comportamiento real en pantalla,
   `libmpv` y WebView2 **no están probados a mano**.
 
 ## Prueba manual
