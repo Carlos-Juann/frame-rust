@@ -3617,10 +3617,16 @@ impl SceneRenderer {
                     .cloned()
                     .unwrap_or_else(|| Arc::clone(&fallback_white));
 
-                let blend = blend_state_from_we(effective_we_blending(
-                    obj.color_blend_mode,
-                    mat_pass.blending.as_deref(),
-                ));
+                let eff_blending =
+                    effective_we_blending(obj.color_blend_mode, mat_pass.blending.as_deref());
+                let alpha_mode = alpha_output_mode_for_blending(eff_blending);
+                if alpha_mode != 0 {
+                    puppet_mat.combos.insert(
+                        "FRAME_ALPHA_OUTPUT_MODE".to_string(),
+                        Value::from(alpha_mode),
+                    );
+                }
+                let blend = blend_state_from_we(eff_blending);
                 let puppet_pass = match compile_material_pass(
                     gpu,
                     assets,
@@ -3787,10 +3793,21 @@ impl SceneRenderer {
                 stats.puppets_loaded += 1;
             } else if prepared_passes.is_empty() {
                 // Non-puppet layer with 0 compiled effect passes: draw base quad straight to SceneOutput.
-                let blend = blend_state_from_we(effective_we_blending(
-                    obj.color_blend_mode,
-                    mat_pass.blending.as_deref(),
-                ));
+                let eff_blending =
+                    effective_we_blending(obj.color_blend_mode, mat_pass.blending.as_deref());
+                let alpha_mode = alpha_output_mode_for_blending(eff_blending);
+                let mut base_mat_storage = None;
+                let base_mat_ref: &MaterialPass = if alpha_mode != 0 {
+                    let mut m = mat_pass.clone();
+                    m.combos.insert(
+                        "FRAME_ALPHA_OUTPUT_MODE".to_string(),
+                        Value::from(alpha_mode),
+                    );
+                    base_mat_storage.insert(m)
+                } else {
+                    &mat_pass
+                };
+                let blend = blend_state_from_we(eff_blending);
                 let layer_depth = if obj.fullscreen == Some(true)
                     || model_def.as_ref().and_then(|m| m.fullscreen) == Some(true)
                     || is_fullscreen_compose
@@ -3804,7 +3821,7 @@ impl SceneRenderer {
                     gpu,
                     assets,
                     &format!("base-{}", obj.name),
-                    &mat_pass,
+                    base_mat_ref,
                     base_textures,
                     &spritesheet_pages,
                     &user_props,
@@ -8138,6 +8155,19 @@ fn build_layer_effect_passes(
                 }
             }
 
+            let is_last_pass_of_effect = pass_idx + 1 == pass_count;
+            let composites_to_scene = pass_spec.target.is_none()
+                && is_last_effect
+                && is_last_pass_of_effect
+                && !final_to_offscreen
+                && !is_compose;
+            if composites_to_scene {
+                let alpha_mode = alpha_output_mode_for_blending(layer_blending);
+                if alpha_mode != 0 {
+                    combos.insert("FRAME_ALPHA_OUTPUT_MODE".to_string(), alpha_mode);
+                }
+            }
+
             // Translate the effect shader pair via `naga`.
             let (vs_meta, fs_meta) =
                 match translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
@@ -8162,7 +8192,6 @@ fn build_layer_effect_passes(
                 };
 
             // Decide output target, format, blend state, and geometry.
-            let is_last_pass_of_effect = pass_idx + 1 == pass_count;
             let (pass_target, pass_format, pass_blend) = if let Some(target_name) =
                 pass_spec.target.as_deref()
             {
@@ -8265,10 +8294,17 @@ fn build_layer_effect_passes(
         && matches!(last.target, PassTarget::Offscreen(_))
     {
         // Append a lightweight passthrough sprite draw from `prev_rt` -> `SceneOutput`.
+        let mut passthrough_combos = BTreeMap::new();
+        if !is_compose {
+            let alpha_mode = alpha_output_mode_for_blending(layer_blending);
+            if alpha_mode != 0 {
+                passthrough_combos.insert("FRAME_ALPHA_OUTPUT_MODE".to_string(), alpha_mode);
+            }
+        }
         if let Ok((vs_meta, fs_meta)) = translate_we_shader_pair(
             FALLBACK_SPRITE_VERT_WE,
             FALLBACK_SPRITE_FRAG_WE,
-            &BTreeMap::new(),
+            &passthrough_combos,
             |_| None,
         ) {
             let blend = if is_compose {
@@ -9843,7 +9879,15 @@ fn is_fullscreen_compose_object(obj: &SceneObject, ortho_w: u32, ortho_h: u32) -
         return true;
     }
     if let Some([w, h]) = obj.size.as_deref().and_then(parse_vec2_str) {
-        return w >= ortho_w as f32 * 0.9 && h >= ortho_h as f32 * 0.9;
+        let empty_props = BTreeMap::new();
+        let [sx, sy, _] = obj
+            .scale
+            .as_ref()
+            .and_then(|d| dynamic_to_vec3(d, &empty_props))
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let eff_w = w * sx.abs();
+        let eff_h = h * sy.abs();
+        return eff_w >= ortho_w as f32 * 0.9 && eff_h >= ortho_h as f32 * 0.9;
     }
     true
 }
@@ -10561,6 +10605,23 @@ fn effective_we_blending(
         Some(7) => Some("screen"),
         Some(8 | 9) => Some("additive"),
         _ => mat_blending,
+    }
+}
+
+/// Returns the fragment shader alpha-weighting mode needed so hardware blending matches
+/// Wallpaper Engine's `mix(dst, BlendFn(dst, src), src.a)` semantics on straight-alpha shaders:
+/// - `1` (`rgb *= a`) for `screen`, `multiply`, and `lighten`
+/// - `2` (`rgb = mix(1, rgb, a)`) for `darken`
+/// - `0` (unchanged) for `translucent`, `additive`, and `normal`
+fn alpha_output_mode_for_blending(blending: Option<&str>) -> i64 {
+    match blending
+        .unwrap_or("translucent")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "screen" | "multiply" | "lighten" => 1,
+        "darken" => 2,
+        _ => 0,
     }
 }
 
@@ -11859,5 +11920,46 @@ void main() {
             fs.samplers.iter().any(|s| s.name == "g_Texture0"),
             "g_Texture0 sampler should be reflected"
         );
+    }
+
+    #[test]
+    fn scaled_down_composelayer_is_not_treated_as_fullscreen() {
+        // Reproduces Workshop 3848788178 (Issue #4): a 1920x1080 composelayer scaled down
+        // to an audio bar must not be classified as a fullscreen compose layer.
+        let scaled: SceneObject = serde_json::from_str(
+            r#"{
+                "image": "models/util/composelayer.json",
+                "name": "Green",
+                "size": "1920 1080",
+                "scale": "0.10610 0.72040 0.62471"
+            }"#,
+        )
+        .expect("scaled composelayer parses");
+        assert!(
+            !is_fullscreen_compose_object(&scaled, 1672, 941),
+            "scaled-down composelayer must not be treated as fullscreen"
+        );
+
+        let unscaled: SceneObject = serde_json::from_str(
+            r#"{
+                "image": "models/util/composelayer.json",
+                "name": "FullScreenFx",
+                "size": "1920 1080",
+                "scale": "1.0 1.0 1.0"
+            }"#,
+        )
+        .expect("unscaled composelayer parses");
+        assert!(
+            is_fullscreen_compose_object(&unscaled, 1920, 1080),
+            "full-size composelayer should be treated as fullscreen"
+        );
+
+        assert_eq!(alpha_output_mode_for_blending(Some("screen")), 1);
+        assert_eq!(alpha_output_mode_for_blending(Some("multiply")), 1);
+        assert_eq!(alpha_output_mode_for_blending(Some("lighten")), 1);
+        assert_eq!(alpha_output_mode_for_blending(Some("darken")), 2);
+        assert_eq!(alpha_output_mode_for_blending(Some("translucent")), 0);
+        assert_eq!(alpha_output_mode_for_blending(Some("additive")), 0);
+        assert_eq!(alpha_output_mode_for_blending(None), 0);
     }
 }

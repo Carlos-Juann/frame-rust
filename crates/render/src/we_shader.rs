@@ -1412,6 +1412,15 @@ fn rewrite_to_glsl_450(
         rewritten_body =
             inject_scalar_array_unpack_in_main(&rewritten_body, &unpacked_scalar_arrays);
     }
+    if stage == WeShaderStage::Fragment {
+        let alpha_out_mode = final_combos
+            .get("FRAME_ALPHA_OUTPUT_MODE")
+            .copied()
+            .unwrap_or(0);
+        if alpha_out_mode == 1 || alpha_out_mode == 2 {
+            rewritten_body = wrap_frag_main_alpha_output(&rewritten_body, alpha_out_mode);
+        }
+    }
     glsl.push_str(&rewritten_body);
 
     RewrittenGlsl {
@@ -1422,6 +1431,54 @@ fn rewrite_to_glsl_450(
         varying_types: local_varying_types,
         attribute_locations,
     }
+}
+
+/// Wraps a fragment shader's `void main()` so hardware blend modes that do not natively
+/// weight `src.rgb` by `src.a` (`screen`, `multiply`, `lighten`, `darken`) match Wallpaper
+/// Engine's `mix(dst, BlendFn(dst, src), src.a)` semantics without transparent bounding-box
+/// artifacts (even when `main()` contains early `return;` statements).
+fn wrap_frag_main_alpha_output(body: &str, mode: i64) -> String {
+    let bytes = body.as_bytes();
+    let mut main_pos = None;
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"void"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 4 <= bytes.len() && &bytes[j..j + 4] == b"main" {
+                let mut k = j + 4;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'(' {
+                    main_pos = Some((j, j + 4));
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some((m_start, m_end)) = main_pos else {
+        return body.to_string();
+    };
+    let mut out = String::with_capacity(body.len() + 140);
+    out.push_str(&body[..m_start]);
+    out.push_str("_we_orig_main");
+    out.push_str(&body[m_end..]);
+    match mode {
+        1 => out.push_str(
+            "\nvoid main() {\n    _we_orig_main();\n    _we_FragColor.rgb *= _we_FragColor.a;\n}\n",
+        ),
+        2 => out.push_str(
+            "\nvoid main() {\n    _we_orig_main();\n    _we_FragColor.rgb = mix(vec3(1.0), _we_FragColor.rgb, _we_FragColor.a);\n}\n",
+        ),
+        _ => {}
+    }
+    out
 }
 
 /// Rewrites HLSL float array subscripts (e.g. `float i = floor(...); left[i]`) into integer
@@ -2956,6 +3013,52 @@ void main() {
             naga::front::wgsl::parse_str(&fs_ib.wgsl).is_ok(),
             "int=step() + int*=bool WGSL must parse cleanly:\n{}",
             fs_ib.wgsl
+        );
+    }
+
+    #[test]
+    fn frame_alpha_output_mode_wraps_main_with_early_return() {
+        let frag = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 col = texSample2D(g_Texture0, v_TexCoord);
+    if (col.a < 0.01) {
+        gl_FragColor = vec4(1.0, 0.8, 0.0, 0.0);
+        return;
+    }
+    gl_FragColor = col;
+}
+"#;
+        // Mode 1: premultiply RGB by alpha (screen / multiply / lighten).
+        let mut combos = BTreeMap::new();
+        combos.insert("FRAME_ALPHA_OUTPUT_MODE".to_string(), 1);
+        let fs_premul = translate_we_shader(frag, WeShaderStage::Fragment, &combos, None, |_| None)
+            .expect("FRAME_ALPHA_OUTPUT_MODE=1 translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_premul.wgsl).is_ok(),
+            "Mode 1 WGSL must parse cleanly:\n{}",
+            fs_premul.wgsl
+        );
+        assert!(
+            fs_premul.wgsl.contains("_we_orig_main"),
+            "Mode 1 should wrap original main so early returns still weight RGB by alpha:\n{}",
+            fs_premul.wgsl
+        );
+
+        // Mode 2: mix(1.0, rgb, alpha) (darken).
+        combos.insert("FRAME_ALPHA_OUTPUT_MODE".to_string(), 2);
+        let fs_darken = translate_we_shader(frag, WeShaderStage::Fragment, &combos, None, |_| None)
+            .expect("FRAME_ALPHA_OUTPUT_MODE=2 translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_darken.wgsl).is_ok(),
+            "Mode 2 WGSL must parse cleanly:\n{}",
+            fs_darken.wgsl
+        );
+        assert!(
+            fs_darken.wgsl.contains("_we_orig_main") && fs_darken.wgsl.contains("mix("),
+            "Mode 2 should wrap original main with mix(1.0, rgb, a):\n{}",
+            fs_darken.wgsl
         );
     }
 }
