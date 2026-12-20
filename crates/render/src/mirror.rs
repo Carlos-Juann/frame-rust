@@ -234,16 +234,11 @@ impl MirrorBlit {
         };
         draw(&target.view);
 
-        let flags = [
-            f32::from(u8::from(flip_x)),
-            f32::from(u8::from(flip_y)),
-            0.0,
-            0.0,
-        ];
+        let fx = f32::from(u8::from(flip_x));
+        let fy = f32::from(u8::from(flip_y));
         let mut bytes = [0u8; 16];
-        for (chunk, value) in bytes.chunks_exact_mut(4).zip(flags) {
-            chunk.copy_from_slice(&value.to_le_bytes());
-        }
+        bytes[..4].copy_from_slice(&fx.to_le_bytes());
+        bytes[4..8].copy_from_slice(&fy.to_le_bytes());
         gpu.queue().write_buffer(&self.flip_buffer, 0, &bytes);
 
         let mut encoder = gpu
