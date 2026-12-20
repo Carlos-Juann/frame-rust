@@ -147,6 +147,23 @@ pub struct NamedPlaylist {
     pub items: Vec<String>,
 }
 
+/// What [`AppSettings::purge_wallpaper`] cleared for one wallpaper.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// It was registered in `imported_wallpapers`.
+    pub imported: bool,
+    /// It was a favorite.
+    pub favorite: bool,
+    /// Number of playlists it was removed from.
+    pub playlists: usize,
+    /// Number of monitor assignments dropped.
+    pub monitors: usize,
+    /// Number of per-wallpaper override maps dropped (properties, audio, display).
+    pub overrides: usize,
+    /// It was added to the hidden list.
+    pub hidden: bool,
+}
+
 /// Wallpaper assignment and per-wallpaper user property overrides for one display.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MonitorWallpaperAssignment {
@@ -241,6 +258,11 @@ pub struct AppSettings {
     /// (`.mp4`, `.mkv`, `.webm`, `.gif`, `.png`, `.jpg`, `.html`, `.exe`, `scene.pkg`).
     #[serde(default)]
     pub imported_wallpapers: Vec<PathBuf>,
+    /// Normalized keys of wallpapers the user removed from the Installed tab with
+    /// "Remove from Installed" while their files live outside frame-rust's own folders
+    /// (Steam Workshop, custom library folders, imports). They are hidden, never deleted.
+    #[serde(default)]
+    pub hidden_wallpapers: Vec<String>,
     /// Per-monitor wallpaper assignments keyed by Windows display device name
     /// (e.g. `\\.\DISPLAY1`) or `"default"` fallback.
     pub monitors: BTreeMap<String, MonitorWallpaperAssignment>,
@@ -302,6 +324,7 @@ impl Default for AppSettings {
             we_assets_override: None,
             extra_library_dirs: Vec::new(),
             imported_wallpapers: Vec::new(),
+            hidden_wallpapers: Vec::new(),
             monitors: BTreeMap::new(),
             wallpaper_properties: BTreeMap::new(),
             wallpaper_audio: BTreeMap::new(),
@@ -567,6 +590,8 @@ impl AppSettings {
     /// Adds a standalone external wallpaper file or folder to `imported_wallpapers` (deduplicated).
     pub fn add_imported_wallpaper(&mut self, path: PathBuf) -> bool {
         let key = normalize_wallpaper_key(&path);
+        // Importing a wallpaper again brings it back even if it had been hidden.
+        self.hidden_wallpapers.retain(|k| k != &key);
         if self
             .imported_wallpapers
             .iter()
@@ -588,6 +613,61 @@ impl AppSettings {
     /// Records that the popup was shown on `today` (`YYYY-MM-DD`).
     pub fn mark_update_prompted(&mut self, today: &str) {
         self.update_prompt_last_day = today.to_string();
+    }
+
+    /// Returns `true` when `wallpaper_path` was hidden from Installed by the user.
+    #[must_use]
+    pub fn is_hidden(&self, wallpaper_path: &Path) -> bool {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        self.hidden_wallpapers.iter().any(|k| k == &key)
+    }
+
+    /// Un-hides every wallpaper previously hidden from Installed; returns how many were restored.
+    pub fn clear_hidden_wallpapers(&mut self) -> usize {
+        let n = self.hidden_wallpapers.len();
+        self.hidden_wallpapers.clear();
+        n
+    }
+
+    /// Forgets everything frame-rust stores about one wallpaper (import registration, favorite,
+    /// playlist memberships, monitor assignments, property/audio/display overrides).
+    ///
+    /// Only settings change; no file is touched. With `hide == true` the wallpaper is also added
+    /// to [`Self::hidden_wallpapers`] so a library rescan does not list it again (used for
+    /// wallpapers whose files live outside frame-rust's own folders and must stay on disk).
+    pub fn purge_wallpaper(&mut self, path: &Path, hide: bool) -> PurgeReport {
+        let key = normalize_wallpaper_key(path);
+        let mut report = PurgeReport::default();
+
+        let before = self.imported_wallpapers.len();
+        self.imported_wallpapers
+            .retain(|p| normalize_wallpaper_key(p) != key);
+        report.imported = before != self.imported_wallpapers.len();
+
+        let before = self.favorites.len();
+        self.favorites.retain(|k| k != &key);
+        report.favorite = before != self.favorites.len();
+
+        for pl in &mut self.playlists {
+            let before = pl.items.len();
+            pl.items.retain(|k| k != &key);
+            report.playlists += usize::from(before != pl.items.len());
+        }
+
+        let before = self.monitors.len();
+        self.monitors
+            .retain(|_, m| normalize_wallpaper_key(&m.wallpaper_path) != key);
+        report.monitors = before - self.monitors.len();
+
+        report.overrides = usize::from(self.wallpaper_properties.remove(&key).is_some())
+            + usize::from(self.wallpaper_audio.remove(&key).is_some())
+            + usize::from(self.wallpaper_display.remove(&key).is_some());
+
+        if hide && !self.hidden_wallpapers.iter().any(|k| k == &key) {
+            self.hidden_wallpapers.push(key);
+            report.hidden = true;
+        }
+        report
     }
 
     /// Removes an imported external wallpaper entry by path.
@@ -767,6 +847,94 @@ mod tests {
             "stays suppressed all day"
         );
         assert!(s.update_prompt_due("2026-12-21"), "due again the next day");
+    }
+
+    #[test]
+    fn purge_wallpaper_clears_every_trace_and_leaves_other_wallpapers_alone() {
+        let target = PathBuf::from(r"C:\Wall\Cat");
+        let other = PathBuf::from(r"C:\Wall\Dog");
+        let tkey = normalize_wallpaper_key(&target);
+        let okey = normalize_wallpaper_key(&other);
+
+        let mut s = AppSettings::default();
+        s.add_imported_wallpaper(target.clone());
+        s.add_imported_wallpaper(other.clone());
+        s.favorites = vec![tkey.clone(), okey.clone()];
+        s.playlists = vec![
+            NamedPlaylist {
+                id: "a".into(),
+                name: "A".into(),
+                items: vec![tkey.clone(), okey.clone()],
+            },
+            NamedPlaylist {
+                id: "b".into(),
+                name: "B".into(),
+                items: vec![okey.clone()],
+            },
+        ];
+        s.set_monitor_wallpaper(r"\\.\DISPLAY1", target.clone());
+        s.set_monitor_wallpaper(r"\\.\DISPLAY2", other.clone());
+        s.wallpaper_properties.insert(
+            tkey.clone(),
+            BTreeMap::from([("x".to_string(), Value::Bool(true))]),
+        );
+        s.wallpaper_properties.insert(okey.clone(), BTreeMap::new());
+        s.wallpaper_audio
+            .insert(tkey.clone(), WallpaperAudioOverride::default());
+        s.wallpaper_display
+            .insert(tkey.clone(), WallpaperDisplayOverride::default());
+
+        let rep = s.purge_wallpaper(&target, false);
+
+        assert!(rep.imported && rep.favorite && !rep.hidden);
+        assert_eq!(rep.playlists, 1);
+        assert_eq!(rep.monitors, 1);
+        assert_eq!(rep.overrides, 3);
+        assert_eq!(s.imported_wallpapers, vec![other.clone()]);
+        assert_eq!(s.favorites, vec![okey.clone()]);
+        assert_eq!(s.playlists[0].items, vec![okey.clone()]);
+        assert_eq!(s.playlists[1].items, vec![okey.clone()]);
+        assert!(s.monitors.contains_key(r"\\.\DISPLAY2"));
+        assert!(!s.monitors.contains_key(r"\\.\DISPLAY1"));
+        assert!(s.wallpaper_properties.contains_key(&okey));
+        assert!(!s.wallpaper_properties.contains_key(&tkey));
+        assert!(s.wallpaper_audio.is_empty() && s.wallpaper_display.is_empty());
+        assert!(s.hidden_wallpapers.is_empty());
+    }
+
+    #[test]
+    fn purge_with_hide_keeps_it_out_of_installed_until_restored_or_reimported() {
+        let path = PathBuf::from("/steam/workshop/123456");
+        let mut s = AppSettings::default();
+        assert!(!s.is_hidden(&path));
+
+        let rep = s.purge_wallpaper(&path, true);
+        assert!(rep.hidden);
+        assert!(s.is_hidden(&path));
+        // Hiding twice does not duplicate the entry.
+        assert!(!s.purge_wallpaper(&path, true).hidden);
+        assert_eq!(s.hidden_wallpapers.len(), 1);
+
+        // Importing the same path again un-hides it.
+        s.add_imported_wallpaper(path.clone());
+        assert!(!s.is_hidden(&path));
+
+        s.purge_wallpaper(&path, true);
+        let other = PathBuf::from("/steam/workshop/999");
+        s.purge_wallpaper(&other, true);
+        assert_eq!(s.clear_hidden_wallpapers(), 2);
+        assert!(!s.is_hidden(&path) && !s.is_hidden(&other));
+    }
+
+    #[test]
+    fn hidden_wallpapers_round_trip_and_old_files_load() {
+        let mut s = AppSettings::default();
+        s.purge_wallpaper(Path::new("/w/a"), true);
+        let json = s.to_pretty_json().unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(back.is_hidden(Path::new("/w/a")));
+        let legacy: AppSettings = serde_json::from_str(r#"{"target_fps":30}"#).unwrap();
+        assert!(legacy.hidden_wallpapers.is_empty());
     }
 
     #[test]

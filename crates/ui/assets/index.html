@@ -171,7 +171,9 @@
               <option value="title">Name</option>
               <option value="type">Type</option>
               <option value="source">Source</option>
+              <option value="date">Date</option>
             </select>
+            <button class="win-btn btn-sm" id="sort-dir-btn" type="button" title="Reverse the sort order" aria-label="Reverse the sort order">A → Z</button>
 
             <div class="density-group" id="density-group" title="Thumbnail size">
               <button class="win-seg" data-density="compact">S</button>
@@ -1054,6 +1056,16 @@
               </div>
               <ul class="dir-list" id="dir-list"></ul>
             </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <div>
+                  <div class="setting-title">Hidden wallpapers</div>
+                  <div class="setting-desc" id="hidden-wallpapers-desc">Wallpapers removed from Installed that stay on your disk</div>
+                </div>
+              </div>
+              <button class="win-btn" id="btn-restore-hidden" type="button">Restore all</button>
+            </div>
           </div>
 
           <div class="settings-group-label">Updates &amp; Diagnostics</div>
@@ -1295,7 +1307,7 @@
     <button class="ctx-item" data-action="copyId" role="menuitem">Copy ID</button>
     <div class="ctx-sep"></div>
     <button class="ctx-item" data-action="resetProps" role="menuitem">Reset Properties</button>
-    <button class="ctx-item is-danger" data-action="removeImported" id="ctx-remove-btn" role="menuitem" hidden>Remove from Library</button>
+    <button class="ctx-item is-danger" data-action="removeFromInstalled" role="menuitem">Remove from Installed</button>
     <button class="ctx-item is-danger" data-action="deleteFromDisk" id="ctx-delete-btn" role="menuitem" hidden>Delete from Disk</button>
   </div>
 

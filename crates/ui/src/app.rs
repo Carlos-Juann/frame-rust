@@ -31,7 +31,8 @@ use crate::ipc::{
     build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
 use crate::protocol::{
-    PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
+    PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, remove_cached_thumbnails,
+    serve_ui_request,
 };
 use crate::sources::{
     ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_with_progress,
@@ -1972,6 +1973,89 @@ impl UiApp {
                         message: "Removed imported wallpaper from library".into(),
                     }));
                 }
+            }
+            UiRequest::RemoveFromInstalled { path } => {
+                let wp_path = PathBuf::from(&path);
+                let norm = normalize_wallpaper_key(&wp_path);
+                // Only wallpapers that are actually listed in Installed can be removed.
+                let listed_key = self
+                    .library
+                    .iter()
+                    .find(|w| w.norm_key == norm)
+                    .map(|w| w.key.clone());
+                if let Some(thumb_key) = listed_key {
+                    // Decided before anything is deleted: only frame-rust's own copies
+                    // (`downloads` / `catalog`) may be removed from disk.
+                    let own_copy = is_managed_deletable_path(&wp_path);
+                    if self.supervisor.has_active_path(&norm) {
+                        self.supervisor.stop();
+                        self.sync_tray_tooltip();
+                    }
+                    let mut hide = !own_copy;
+                    let mut note = String::new();
+                    if own_copy {
+                        let del_res = if wp_path.is_dir() {
+                            std::fs::remove_dir_all(&wp_path)
+                        } else {
+                            std::fs::remove_file(&wp_path)
+                        };
+                        if let Err(e) = del_res {
+                            // Could not delete the copy (in use, permissions): hide it instead
+                            // so it still leaves Installed.
+                            hide = true;
+                            note = format!(" (its copy could not be deleted: {e}; hidden instead)");
+                        }
+                    }
+                    let report = self.settings.purge_wallpaper(&wp_path, hide);
+                    let _ = remove_cached_thumbnails(&thumb_key);
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                    let kind = if note.is_empty() { "ok" } else { "info" };
+                    let detail = if own_copy && !hide {
+                        "app copy deleted"
+                    } else {
+                        "your files were not touched"
+                    };
+                    tracing::info!(
+                        wallpaper = %norm,
+                        own_copy,
+                        hidden = report.hidden,
+                        imported = report.imported,
+                        favorite = report.favorite,
+                        playlists = report.playlists,
+                        monitors = report.monitors,
+                        overrides = report.overrides,
+                        "removed wallpaper from Installed"
+                    );
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: kind.into(),
+                        message: format!("Removed from Installed — {detail}{note}"),
+                    }));
+                } else {
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "error".into(),
+                        message: "That wallpaper is not in Installed".into(),
+                    }));
+                }
+            }
+            UiRequest::RestoreHiddenWallpapers => {
+                let n = self.settings.clear_hidden_wallpapers();
+                if n > 0 {
+                    let _ = self.settings.save(&self.config_path);
+                    self.rescan_library();
+                }
+                let (kind, message) = if n > 0 {
+                    (
+                        "ok",
+                        format!("Restored {n} hidden wallpaper(s) to Installed"),
+                    )
+                } else {
+                    ("info", "No hidden wallpapers to restore".to_string())
+                };
+                self.push_state_to_ui(Some(UiToast {
+                    kind: kind.into(),
+                    message,
+                }));
             }
             UiRequest::FetchWorkshop { query } => {
                 let tx = self.workshop_tx.clone();

@@ -134,6 +134,7 @@
     selectedKey: null,
     ctxTargetKey: null,
     sortBy: "title",
+    sortDir: "asc",
     density: "medium",
     search: "",
     draftProps: {},
@@ -1283,12 +1284,31 @@
       return true;
     });
 
+    // Every criterion sorts ascending first (A→Z, oldest first); "desc" flips the whole
+    // comparison, tie-breaks included, so the order is an exact mirror image.
+    const dir = state.sortDir === "desc" ? -1 : 1;
     list.sort((a, b) => {
-      if (state.sortBy === "type") return a.wallpaperType.localeCompare(b.wallpaperType) || a.title.localeCompare(b.title);
-      if (state.sortBy === "source") return a.source.localeCompare(b.source) || a.title.localeCompare(b.title);
-      return a.title.localeCompare(b.title);
+      let r;
+      if (state.sortBy === "type") r = a.wallpaperType.localeCompare(b.wallpaperType) || a.title.localeCompare(b.title);
+      else if (state.sortBy === "source") r = a.source.localeCompare(b.source) || a.title.localeCompare(b.title);
+      else if (state.sortBy === "date") r = (a.modifiedMs || 0) - (b.modifiedMs || 0) || a.title.localeCompare(b.title);
+      else r = a.title.localeCompare(b.title);
+      return r * dir;
     });
     return list;
+  }
+
+  function updateSortDirButton() {
+    const btn = document.getElementById("sort-dir-btn");
+    if (!btn) return;
+    const desc = state.sortDir === "desc";
+    if (state.sortBy === "date") {
+      btn.textContent = desc ? "New → Old" : "Old → New";
+    } else {
+      btn.textContent = desc ? "Z → A" : "A → Z";
+    }
+    btn.title = desc ? "Descending — click for ascending" : "Ascending — click for descending";
+    btn.classList.toggle("is-active", desc);
   }
 
   // Persistent DOM cache keyed by stable wallpaper key (`wp_<16-hex>`) so adding/updating
@@ -1730,7 +1750,6 @@
     document.getElementById("ctx-fav-label").textContent = wp.isFavorite
       ? "Remove from Favorites"
       : "Add to Favorites";
-    document.getElementById("ctx-remove-btn").hidden = !wp.isImported;
     const delBtn = document.getElementById("ctx-delete-btn");
     if (delBtn) delBtn.hidden = !wp.isDeletable;
 
@@ -2191,6 +2210,18 @@
     }
   }
 
+  function renderHiddenWallpapers() {
+    const n = Number(state.settings.hiddenWallpapersCount || 0);
+    const desc = document.getElementById("hidden-wallpapers-desc");
+    const btn = document.getElementById("btn-restore-hidden");
+    if (desc) {
+      desc.textContent = n > 0
+        ? `${n} wallpaper${n === 1 ? "" : "s"} removed from Installed — still on your disk`
+        : "No hidden wallpapers. Removed ones stay on your disk and can be restored here";
+    }
+    if (btn) btn.disabled = n === 0;
+  }
+
   function renderSettings() {
     if (!state.settings) return;
     document.getElementById("settings-config-path").textContent = state.configPath;
@@ -2257,6 +2288,7 @@
       updDesc.textContent = `frame-rust v${state.appVersion}`;
     }
     renderExtraDirs();
+    renderHiddenWallpapers();
     renderSettingsTab();
     renderAppRules();
     renderPlaylistsManager();
@@ -2813,8 +2845,13 @@
       } else if (action === "resetProps") {
         state.draftProps = {};
         post({ cmd: "resetWallpaperProperties", path: wp.path, apply_now: true });
-      } else if (action === "removeImported") {
-        post({ cmd: "removeImported", path: wp.path });
+      } else if (action === "removeFromInstalled") {
+        const msg = wp.isDeletable
+          ? `Remove "${wp.title}" from Installed?\n\nThe copy frame-rust keeps of it (and its saved settings, favorites and playlist entries) will be deleted.`
+          : `Remove "${wp.title}" from Installed?\n\nIts saved settings, favorites and playlist entries are cleared. Your original files are not deleted.`;
+        if (window.confirm(msg)) {
+          post({ cmd: "removeFromInstalled", path: wp.path });
+        }
       } else if (action === "deleteFromDisk") {
         if (window.confirm(`Permanently delete "${wp.title}" from disk?`)) {
           post({ cmd: "deleteDownloadedWallpaper", path: wp.path });
@@ -2987,8 +3024,16 @@
 
     document.getElementById("sort-select").addEventListener("change", (e) => {
       state.sortBy = e.target.value;
+      updateSortDirButton();
       renderGrid();
     });
+    document.getElementById("sort-dir-btn").addEventListener("click", () => {
+      state.sortDir = state.sortDir === "desc" ? "asc" : "desc";
+      updateSortDirButton();
+      renderGrid();
+    });
+    updateSortDirButton();
+    document.getElementById("btn-restore-hidden").addEventListener("click", () => post({ cmd: "restoreHiddenWallpapers" }));
 
     document.getElementById("btn-refresh").addEventListener("click", () => post({ cmd: "refreshLibrary" }));
     document.getElementById("btn-refresh-displays").addEventListener("click", () => post({ cmd: "refreshLibrary" }));

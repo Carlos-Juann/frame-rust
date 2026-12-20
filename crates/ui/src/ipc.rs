@@ -278,6 +278,15 @@ pub enum UiRequest {
         /// Imported wallpaper file or folder path.
         path: String,
     },
+    /// Remove a wallpaper from the Installed tab and forget everything frame-rust stores about
+    /// it. Only copies created by frame-rust itself (its `downloads`/`catalog` folders and the
+    /// cached thumbnails) are deleted; any other file stays on disk untouched.
+    RemoveFromInstalled {
+        /// Wallpaper file or folder path as listed in Installed.
+        path: String,
+    },
+    /// Show again every wallpaper previously hidden with "Remove from Installed".
+    RestoreHiddenWallpapers,
     /// Fetch a page of Wallpaper Engine items from the public Steam Workshop catalog.
     FetchWorkshop {
         /// Sort, search, tag, and page query.
@@ -444,6 +453,9 @@ pub struct UiWallpaperItem {
     pub playback_speed: f32,
     /// Per-wallpaper mirror effect (`"none"`, `"horizontal"`, `"vertical"`, `"both"`).
     pub mirror: String,
+    /// Last-modified time of the wallpaper file/folder in milliseconds since the Unix epoch
+    /// (`0` when unknown); used by the Installed "Date" sort.
+    pub modified_ms: u64,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -552,6 +564,8 @@ pub struct UiSettingsDto {
     pub we_assets_override: Option<String>,
     /// Custom library folder paths.
     pub extra_library_dirs: Vec<String>,
+    /// How many wallpapers are hidden from Installed (restorable from Settings).
+    pub hidden_wallpapers_count: usize,
 }
 
 impl From<&AppSettings> for UiSettingsDto {
@@ -598,6 +612,7 @@ impl From<&AppSettings> for UiSettingsDto {
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            hidden_wallpapers_count: s.hidden_wallpapers.len(),
         }
     }
 }
@@ -614,6 +629,9 @@ pub fn build_library_items(
     let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in &scan.entries {
+        if settings.is_hidden(&entry.dir) {
+            continue;
+        }
         let norm_key = normalize_wallpaper_key(&entry.dir);
         let key = stable_wallpaper_key(&norm_key);
         let fallback_video = (entry.preview_path.is_none()
@@ -642,7 +660,7 @@ pub fn build_library_items(
     }
 
     for imp in &settings.imported_wallpapers {
-        if !imp.exists() {
+        if !imp.exists() || settings.is_hidden(imp) {
             continue;
         }
         let norm_key = normalize_wallpaper_key(imp);
@@ -690,7 +708,7 @@ fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
 
 /// Deterministic 64-bit FNV-1a key derived from the normalized wallpaper path so adding or
 /// reordering wallpapers never shifts keys or causes WebView2 to mix up cached thumbnails.
-fn stable_wallpaper_key(norm_path: &str) -> String {
+pub(crate) fn stable_wallpaper_key(norm_path: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in norm_path.as_bytes() {
         hash ^= u64::from(*b);
@@ -839,6 +857,7 @@ fn imported_path_to_ui(
             alignment: disp.alignment,
             playback_speed: disp.playback_speed,
             mirror: disp.mirror,
+            modified_ms: path_modified_ms(path),
         });
     }
 
@@ -920,6 +939,7 @@ fn imported_path_to_ui(
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         mirror: disp.mirror,
+        modified_ms: path_modified_ms(path),
     })
 }
 
@@ -984,6 +1004,26 @@ fn wallpaper_entry_to_ui(
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         mirror: disp.mirror,
+        modified_ms: path_modified_ms(&entry.dir),
+    }
+}
+
+/// Last-modified time of a wallpaper file or folder in milliseconds since the Unix epoch
+/// (`0` if it cannot be read). For a folder, `project.json` counts too, so a freshly
+/// downloaded or extracted wallpaper sorts by when it arrived rather than by folder churn.
+fn path_modified_ms(path: &Path) -> u64 {
+    fn ms(p: &Path) -> u64 {
+        std::fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+    let base = ms(path);
+    if path.is_dir() {
+        base.max(ms(&path.join("project.json")))
+    } else {
+        base
     }
 }
 
@@ -1260,6 +1300,12 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req5, UiRequest::FetchExternalSource { .. }));
+
+        let req6: UiRequest =
+            serde_json::from_str(r#"{"cmd":"removeFromInstalled","path":"C:\\w\\a"}"#).unwrap();
+        assert!(matches!(req6, UiRequest::RemoveFromInstalled { .. }));
+        let req7: UiRequest = serde_json::from_str(r#"{"cmd":"restoreHiddenWallpapers"}"#).unwrap();
+        assert!(matches!(req7, UiRequest::RestoreHiddenWallpapers));
     }
 
     #[test]

@@ -114,6 +114,31 @@ fn thumbnail_cache_dir() -> PathBuf {
     base.join("frame-rust").join("thumbs")
 }
 
+/// `true` when `file_name` is a cached grid thumbnail written for wallpaper `key`
+/// (`<key>_<len>_<mtime>.jpg`, or its `.tmp` leftovers).
+fn is_thumbnail_of(file_name: &str, key: &str) -> bool {
+    file_name
+        .strip_prefix(key)
+        .is_some_and(|rest| rest.starts_with('_'))
+}
+
+/// Deletes the cached grid thumbnails frame-rust generated for wallpaper `key`
+/// (`wp_<16-hex>`); the wallpaper's own preview image is never touched. Returns how many
+/// cache files were removed.
+pub fn remove_cached_thumbnails(key: &str) -> usize {
+    let Ok(rd) = fs::read_dir(thumbnail_cache_dir()) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if is_thumbnail_of(&name.to_string_lossy(), key) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Computes a compact `<len>_<mtime_secs>` fingerprint for an on-disk preview image.
 fn file_stamp(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
@@ -690,6 +715,17 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_cache_files_are_matched_to_their_own_wallpaper_only() {
+        let a = "wp_0000000000000001";
+        let b = "wp_0000000000000002";
+        assert!(is_thumbnail_of("wp_0000000000000001_1234_99.jpg", a));
+        assert!(is_thumbnail_of("wp_0000000000000001_1234_99.4242.tmp", a));
+        assert!(!is_thumbnail_of("wp_0000000000000001_1234_99.jpg", b));
+        assert!(!is_thumbnail_of("wp_00000000000000011_1234_99.jpg", a));
+        assert!(!is_thumbnail_of("other.jpg", a));
+    }
 
     #[test]
     fn maps_image_mime_types_and_blocks_preview_traversal() {
