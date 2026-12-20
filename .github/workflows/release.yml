@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,21 +36,33 @@ jobs:
       - name: Build release binaries
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release -p frame-ui -p frame-tools
+        run: cargo build --release --locked -p frame-ui -p frame-tools
 
-      - name: Fetch LGPL-2.1 libmpv-2.dll (zhongfly/mpv-winbuild)
+      - name: Fetch pinned LGPL-2.1 libmpv-2.dll (zhongfly/mpv-winbuild)
         shell: pwsh
         run: |
-          $headers = @{ "User-Agent" = "frame-rust-ci" }
-          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers $headers
-          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d+.*\.7z$' } | Select-Object -First 1
-          if (-not $asset) { throw "Could not find LGPL x86_64 libmpv asset" }
+          $mpvTag = "2026-12-19-af46702b05"
+          $mpvAsset = "mpv-dev-lgpl-x86_64-20261219-git-af46702b05.7z"
+          $expectedArchiveSha256 = "af91fbd64da407caa519c5df7ac045e7306bba08fe71e839b154d835d08012c3"
+          $expectedDllSha256 = "cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069"
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/$mpvTag/$mpvAsset"
+
           New-Item -ItemType Directory -Force -Path third_party/mpv | Out-Null
-          $archive = "third_party/mpv/$($asset.name)"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          $archive = "third_party/mpv/$mpvAsset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+
+          $actualArchiveSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($actualArchiveSha256 -ne $expectedArchiveSha256) {
+            throw "libmpv archive SHA-256 mismatch: expected $expectedArchiveSha256, got $actualArchiveSha256"
+          }
+
           7z e $archive "libmpv-2.dll" -o"third_party/mpv" -y
           if (-not (Test-Path "third_party/mpv/libmpv-2.dll")) { throw "Failed to extract libmpv-2.dll" }
+
+          $actualDllSha256 = (Get-FileHash "third_party/mpv/libmpv-2.dll" -Algorithm SHA256).Hash.ToLower()
+          if ($actualDllSha256 -ne $expectedDllSha256) {
+            throw "libmpv-2.dll SHA-256 mismatch: expected $expectedDllSha256, got $actualDllSha256"
+          }
 
       - name: Stage release files, build MSI installer, and package portable ZIP
         shell: pwsh
@@ -81,6 +95,13 @@ jobs:
             "$((Get-FileHash $zipOut -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zipOut -Leaf)"
           )
           Set-Content -Path "dist/SHA256SUMS.txt" -Value $hashes -Encoding UTF8
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/frame-rust-*-win64-setup.msi
+            dist/frame-rust-*-win64-portable.zip
 
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v2

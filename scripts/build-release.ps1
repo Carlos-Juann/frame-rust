@@ -9,7 +9,7 @@ $ver = ($Tag.TrimStart("v") -split "-")[0]
 
 if (-not $SkipBuild) {
     $env:RUSTFLAGS = "-C target-feature=+crt-static"
-    cargo build --release --target-dir $TargetDir -p frame-ui -p frame-tools
+    cargo build --release --locked --target-dir $TargetDir -p frame-ui -p frame-tools
     if ($LASTEXITCODE -ne 0) { throw "cargo release build failed" }
 }
 
@@ -17,21 +17,42 @@ $stage = "dist\stage"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path "$stage\bin" | Out-Null
 
+$mpvTag = "2026-12-19-af46702b05"
+$mpvAsset = "mpv-dev-lgpl-x86_64-20261219-git-af46702b05.7z"
+$expectedArchiveSha256 = "af91fbd64da407caa519c5df7ac045e7306bba08fe71e839b154d835d08012c3"
+$expectedDllSha256 = "cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069"
+
 $mpvDll = "third_party\mpv\libmpv-2.dll"
-if (-not (Test-Path $mpvDll)) {
-    Write-Host "Fetching official LGPL-2.1 libmpv-2.dll from zhongfly/mpv-winbuild..."
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers @{ "User-Agent" = "frame-rust-build" }
-    $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d+.*\.7z$' } | Select-Object -First 1
-    if (-not $asset) { throw "Could not find LGPL x86_64 libmpv asset in zhongfly/mpv-winbuild latest release" }
+$needsFetch = -not (Test-Path $mpvDll)
+if (-not $needsFetch) {
+    $cachedSha256 = (Get-FileHash $mpvDll -Algorithm SHA256).Hash.ToLower()
+    if ($cachedSha256 -ne $expectedDllSha256) {
+        Write-Host "Cached libmpv-2.dll hash does not match pinned release ($mpvTag); re-fetching..."
+        $needsFetch = $true
+    }
+}
+if ($needsFetch) {
+    Write-Host "Fetching pinned LGPL-2.1 libmpv-2.dll ($mpvTag) from zhongfly/mpv-winbuild..."
+    $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/$mpvTag/$mpvAsset"
     New-Item -ItemType Directory -Force -Path "third_party\mpv" | Out-Null
-    $archive = "third_party\mpv\$($asset.name)"
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+    $archive = "third_party\mpv\$mpvAsset"
+    Invoke-WebRequest -Uri $url -OutFile $archive
+    $actualArchiveSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+    if ($actualArchiveSha256 -ne $expectedArchiveSha256) {
+        Remove-Item -Force $archive
+        throw "libmpv archive SHA-256 mismatch: expected $expectedArchiveSha256, got $actualArchiveSha256"
+    }
     tar -xf $archive -C "third_party\mpv" "libmpv-2.dll"
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mpvDll)) {
         7z e $archive "libmpv-2.dll" -o"third_party\mpv" -y | Out-Null
     }
-    if (-not (Test-Path $mpvDll)) { throw "Failed to extract libmpv-2.dll from $archive" }
     Remove-Item -Force $archive
+    if (-not (Test-Path $mpvDll)) { throw "Failed to extract libmpv-2.dll from $archive" }
+    $actualDllSha256 = (Get-FileHash $mpvDll -Algorithm SHA256).Hash.ToLower()
+    if ($actualDllSha256 -ne $expectedDllSha256) {
+        Remove-Item -Force $mpvDll
+        throw "libmpv-2.dll SHA-256 mismatch: expected $expectedDllSha256, got $actualDllSha256"
+    }
 }
 
 Copy-Item "$TargetDir\release\frame-ui.exe" "$stage\frame-rust.exe"
