@@ -116,6 +116,12 @@ struct UiSession {
     drag_dirty: Arc<AtomicBool>,
 }
 
+/// Today's local calendar day as `YYYY-MM-DD` (key for the once-a-day update popup).
+fn today_key() -> String {
+    let (year, month, day, _seconds) = frame_desktop_host::local_date_parts();
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 fn ui_webview_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -966,6 +972,7 @@ impl UiApp {
             we_installed: self.we_installed,
             catalog: list_free_catalog(&installed_ids),
             update_info: self.latest_update.clone(),
+            update_prompt_due: self.settings.update_prompt_due(&today_key()),
             toast,
         };
         session.push_state(&snapshot);
@@ -1773,6 +1780,10 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            UiRequest::UpdatePromptShown => {
+                self.settings.mark_update_prompted(&today_key());
+                let _ = self.settings.save(&self.config_path);
+            }
             UiRequest::DismissWorkshopNotice => {
                 self.settings.workshop_notice_dismissed = true;
                 let _ = self.settings.save(&self.config_path);
@@ -1847,7 +1858,34 @@ impl UiApp {
             }
             UiRequest::ImportWallpaperFile => {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
-                if let Some(chosen) = pick_wallpaper_file_dialog(owner) {
+                let mut picked = pick_wallpaper_file_dialog(owner);
+                if picked.len() > 1 {
+                    // Batch: only kinds that are safe to process together are imported; archives
+                    // and executables are skipped and listed so the user can import them alone.
+                    let plan = frame_scene::import_batch::plan_batch(&picked);
+                    let mut added = 0usize;
+                    for target in &plan.import {
+                        if self.settings.add_imported_wallpaper(target.clone()) {
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        let _ = self.settings.save(&self.config_path);
+                    }
+                    // One rescan for the whole batch, not one per file.
+                    self.rescan_library();
+                    let kind = if plan.import.is_empty() {
+                        "error"
+                    } else if plan.skipped.is_empty() {
+                        "ok"
+                    } else {
+                        "info"
+                    };
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: kind.into(),
+                        message: frame_scene::import_batch::summarize(&plan, added),
+                    }));
+                } else if let Some(chosen) = picked.pop() {
                     if crate::archive::is_supported_archive(&chosen) {
                         match crate::archive::extract_wallpaper_archive(&chosen) {
                             Ok(extracted) => {

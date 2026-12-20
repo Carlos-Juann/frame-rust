@@ -158,6 +158,9 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
     pub check_for_updates: bool,
+    /// Local calendar day (`YYYY-MM-DD`) on which the "new version" popup was last shown on its
+    /// own. Empty when it never was. See [`AppSettings::update_prompt_due`].
+    pub update_prompt_last_day: String,
     /// Whether the user has completed or skipped the first-run setup wizard.
     pub onboarding_completed: bool,
     /// Whether the user has dismissed the Steam Workshop first-visit info guide.
@@ -230,6 +233,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             start_with_windows: false,
             check_for_updates: true,
+            update_prompt_last_day: String::new(),
             onboarding_completed: false,
             workshop_notice_dismissed: false,
             playlist_interval_minutes: 0,
@@ -502,6 +506,18 @@ impl AppSettings {
         true
     }
 
+    /// Returns `true` when the "new version" popup may open by itself on `today`
+    /// (`YYYY-MM-DD`): at most once per calendar day, however many times the window is opened.
+    #[must_use]
+    pub fn update_prompt_due(&self, today: &str) -> bool {
+        self.update_prompt_last_day != today
+    }
+
+    /// Records that the popup was shown on `today` (`YYYY-MM-DD`).
+    pub fn mark_update_prompted(&mut self, today: &str) {
+        self.update_prompt_last_day = today.to_string();
+    }
+
     /// Removes an imported external wallpaper entry by path.
     pub fn remove_imported_wallpaper(&mut self, path: &Path) -> bool {
         let key = normalize_wallpaper_key(path);
@@ -632,6 +648,38 @@ pub fn normalize_wallpaper_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_popup_is_due_once_per_calendar_day() {
+        let mut s = AppSettings::default();
+        assert!(s.update_prompt_due("2026-12-20"), "never shown yet");
+        s.mark_update_prompted("2026-12-20");
+        assert!(!s.update_prompt_due("2026-12-20"), "already shown today");
+        assert!(
+            !s.update_prompt_due("2026-12-20"),
+            "stays suppressed all day"
+        );
+        assert!(s.update_prompt_due("2026-12-21"), "due again the next day");
+    }
+
+    #[test]
+    fn update_prompt_day_survives_a_save_and_old_files_load() {
+        let tmp = std::env::temp_dir().join(format!(
+            "frame_rust_update_prompt_day_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let mut s = AppSettings::default();
+        s.mark_update_prompted("2026-12-20");
+        s.save(&tmp).unwrap();
+        let back = AppSettings::load_or_default(&tmp).unwrap();
+        assert!(!back.update_prompt_due("2026-12-20"));
+        let _ = fs::remove_file(&tmp);
+
+        // A settings file written before this field existed still loads (field defaults to empty).
+        let legacy: AppSettings = serde_json::from_str(r#"{"target_fps":30}"#).unwrap();
+        assert!(legacy.update_prompt_due("2026-12-20"));
+    }
 
     #[test]
     fn round_trips_settings_atomically_and_clamps_invalid_values() {

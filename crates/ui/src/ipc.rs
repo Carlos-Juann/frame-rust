@@ -299,6 +299,9 @@ pub enum UiRequest {
     },
     /// Manually trigger a GitHub Releases update check.
     CheckForUpdates,
+    /// The "new version" popup opened on its own; remember today so it does not reopen until
+    /// tomorrow.
+    UpdatePromptShown,
     /// Open the project's fixed GitHub releases page in the default browser (notify-only
     /// updates: frame-rust never downloads or installs anything by itself).
     OpenUpdatePage,
@@ -342,6 +345,8 @@ pub struct UiStateSnapshot {
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.
     pub update_info: Option<UpdateCheckResult>,
+    /// `true` when the update popup has not yet opened on its own today (at most once a day).
+    pub update_prompt_due: bool,
     /// Optional transient feedback banner message.
     pub toast: Option<UiToast>,
 }
@@ -1216,6 +1221,9 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req3, UiRequest::CompleteOnboarding { .. }));
+
+        let req_upd: UiRequest = serde_json::from_str(r#"{"cmd":"updatePromptShown"}"#).unwrap();
+        assert!(matches!(req_upd, UiRequest::UpdatePromptShown));
 
         let req4: UiRequest = serde_json::from_str(r#"{"cmd":"dismissWorkshopNotice"}"#).unwrap();
         assert!(matches!(req4, UiRequest::DismissWorkshopNotice));

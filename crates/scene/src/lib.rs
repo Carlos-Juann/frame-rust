@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod flex;
+pub mod import_batch;
 pub mod jsonc;
 pub mod library;
 pub mod material;

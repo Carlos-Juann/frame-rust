@@ -26,8 +26,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTask
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-    IFileOpenDialog, SIGDN_FILESYSPATH,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -387,10 +387,12 @@ pub fn wait_for_ui_messages_or_event(
 }
 
 /// Opens a native Windows File Explorer dialog (`IFileOpenDialog`) filtered to wallpaper files
-/// (videos, GIFs, images, HTML web wallpapers, applications, and `.pkg` scenes).
+/// (videos, GIFs, images, HTML web wallpapers, applications, and `.pkg` scenes). Several files can
+/// be selected at once (Ctrl/Shift); the returned list keeps the order shown by the dialog and is
+/// empty when the user cancels.
 #[must_use]
-pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
-    let title_wide = encode_wide("Import Wallpaper File");
+pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Vec<PathBuf> {
+    let title_wide = encode_wide("Import Wallpaper Files (select one or several)");
     let f_all_n = encode_wide("All Supported Wallpapers");
     let f_all_s = encode_wide(
         "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json;*.glsl;*.frag;*.zip;*.7z",
@@ -445,22 +447,48 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
         },
     ];
 
-    // SAFETY: Caller runs on an STA COM-initialized UI thread; all UTF-16 buffers outlive `SetFileTypes`.
+    let mut chosen = Vec::new();
+    // SAFETY: Caller runs on an STA COM-initialized UI thread; all UTF-16 buffers outlive `SetFileTypes`;
+    // every `PWSTR` returned by `GetDisplayName` is copied and then freed exactly once with `CoTaskMemFree`.
     unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dialog.GetOptions().ok()?;
-        let _ =
-            dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let Ok(dialog) =
+            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        else {
+            return chosen;
+        };
+        let Ok(opts) = dialog.GetOptions() else {
+            return chosen;
+        };
+        let _ = dialog.SetOptions(
+            opts | FOS_ALLOWMULTISELECT
+                | FOS_FILEMUSTEXIST
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST,
+        );
         let _ = dialog.SetTitle(PCWSTR::from_raw(title_wide.as_ptr()));
         let _ = dialog.SetFileTypes(&filters);
-        dialog.Show(owner).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let raw_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = raw_pwstr.to_string().ok();
-        CoTaskMemFree(Some(raw_pwstr.0.cast()));
-        path_str.map(PathBuf::from)
+        if dialog.Show(owner).is_err() {
+            return chosen;
+        }
+        let Ok(items) = dialog.GetResults() else {
+            return chosen;
+        };
+        let count = items.GetCount().unwrap_or(0);
+        for index in 0..count {
+            let Ok(item) = items.GetItemAt(index) else {
+                continue;
+            };
+            let Ok(raw_pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
+                continue;
+            };
+            let path_str = raw_pwstr.to_string().ok();
+            CoTaskMemFree(Some(raw_pwstr.0.cast()));
+            if let Some(path) = path_str {
+                chosen.push(PathBuf::from(path));
+            }
+        }
     }
+    chosen
 }
 
 /// Opens a native Windows 11 File Explorer folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).

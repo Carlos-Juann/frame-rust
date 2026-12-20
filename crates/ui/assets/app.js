@@ -152,6 +152,10 @@
     updateInfo: null,
     updateModalOpen: false,
     updateAutoPromptedVersion: null,
+    // The backend allows the popup to open by itself at most once per calendar day.
+    updatePromptDue: false,
+    // Set by "Check Now": a user-requested check may always show the popup.
+    manualUpdateCheck: false,
 
     // Active quality draft in Settings (so segmented buttons stay crisp before Save)
     qualityDraft: {
@@ -298,7 +302,9 @@
     el.className = `toast is-${kind || "info"}`;
     el.textContent = message;
     if (state.toastTimer) clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => { el.hidden = true; }, 3600);
+    // Long messages (e.g. a batch import that lists skipped files) stay up longer.
+    const toastMs = Math.min(9000, 3600 + Math.max(0, String(message || "").length - 60) * 45);
+    state.toastTimer = setTimeout(() => { el.hidden = true; }, toastMs);
   }
 
   window.__frameReceiveState = function (snapshot) {
@@ -315,6 +321,9 @@
     if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
       state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
     }
+    if (snapshot.updatePromptDue !== undefined) {
+      state.updatePromptDue = Boolean(snapshot.updatePromptDue);
+    }
     if (snapshot.updateInfo !== undefined) {
       const prevVer = state.updateInfo && state.updateInfo.latestVersion;
       state.updateInfo = snapshot.updateInfo;
@@ -323,9 +332,16 @@
         && state.updateInfo.updateAvailable
         && state.updateInfo.latestVersion
         && state.updateAutoPromptedVersion !== state.updateInfo.latestVersion
+        && (state.updatePromptDue || state.manualUpdateCheck)
       ) {
+        const wasAutomatic = !state.manualUpdateCheck;
         state.updateAutoPromptedVersion = state.updateInfo.latestVersion;
+        state.manualUpdateCheck = false;
         state.updateModalOpen = true;
+        // Tell the backend so the popup stays quiet for the rest of today, however many times
+        // the window is reopened from the tray.
+        if (wasAutomatic) state.updatePromptDue = false;
+        if (wasAutomatic) post({ cmd: "updatePromptShown" });
       } else if (
         prevVer
         && state.updateInfo
@@ -2936,6 +2952,7 @@
     });
     document.getElementById("btn-check-updates").addEventListener("click", () => {
       state.updateAutoPromptedVersion = null;
+      state.manualUpdateCheck = true;
       post({ cmd: "checkForUpdates" });
     });
     document.getElementById("btn-open-logs").addEventListener("click", () => {
