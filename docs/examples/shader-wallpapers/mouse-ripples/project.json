@@ -1,0 +1,12 @@
+{
+  "title": "Mouse ripples (shader example)",
+  "type": "shader",
+  "file": "shader.glsl",
+  "preview": "preview.jpg",
+  "description": "Rings follow the cursor and brighten while the left button is held on the desktop.",
+  "tags": [
+    "Shader",
+    "Interactive"
+  ],
+  "contentrating": "Everyone"
+}

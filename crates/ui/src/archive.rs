@@ -305,6 +305,26 @@ fn detect_extracted_entry(root: &Path) -> Option<DetectedEntry> {
             rel_entry: rel.clone(),
         });
     }
+    // 3b. Shadertoy-style shader (`shader.glsl` preferred, otherwise the first `.glsl` / `.frag`).
+    if let Some(rel) = files
+        .iter()
+        .find(|p| {
+            let low = p.to_ascii_lowercase();
+            low == "shader.glsl" || low.ends_with("/shader.glsl")
+        })
+        .or_else(|| {
+            files.iter().find(|p| {
+                let low = p.to_ascii_lowercase();
+                low.ends_with(".glsl") || low.ends_with(".frag")
+            })
+        })
+    {
+        return Some(DetectedEntry {
+            we_type: "shader",
+            kind_label: "Shader",
+            rel_entry: rel.clone(),
+        });
+    }
     // 4. Video / Image
     if let Some(rel) = files.iter().find(|p| {
         let low = p.to_ascii_lowercase();
@@ -518,6 +538,26 @@ mod tests {
             sanitize_archive_rel_path("Hiyori/Hiyori.model3.json"),
             Some(PathBuf::from("Hiyori/Hiyori.model3.json"))
         );
+    }
+
+    #[test]
+    fn detects_shader_packs_before_preview_images() {
+        let tmp =
+            std::env::temp_dir().join(format!("frame-rust-shader-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Plasma")).unwrap();
+        fs::write(
+            tmp.join("Plasma/zzz.frag"),
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }",
+        )
+        .unwrap();
+        fs::write(tmp.join("Plasma/cover.png"), b"png").unwrap();
+
+        let found = detect_extracted_entry(&tmp).expect("shader pack should be detected");
+        assert_eq!(found.we_type, "shader");
+        assert_eq!(found.kind_label, "Shader");
+        assert_eq!(found.rel_entry, "Plasma/zzz.frag");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

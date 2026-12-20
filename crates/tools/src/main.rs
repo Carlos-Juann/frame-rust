@@ -6,6 +6,7 @@ mod phase3;
 mod phase4a;
 mod phase4b;
 mod phase5;
+mod shader;
 
 use std::collections::HashMap;
 use std::env;
@@ -68,6 +69,7 @@ fn main() -> ExitCode {
         "run-scene" => phase4b::cmd_run_scene(&args[1..]),
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
+        "run-shader" => shader::cmd_run_shader(&args[1..]),
         "run-web" => phase3::cmd_run_web(&args[1..]),
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
         "probe-audio" => cmd_probe_audio(&args[1..]),
@@ -1312,6 +1314,12 @@ fn print_help() {
              --fps N                   Target FPS (default: 30)\n    \
              --seconds N               Auto-exit after N seconds\n    \
              --we-assets <path>        Override Steam WE assets directory\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           run-shader <path> [options] Run a Shadertoy-style shader wallpaper (.glsl/.frag with mainImage)\n    \
+             --fps N                   Target FPS (default: 30)\n    \
+             --speed 0..4              Time multiplier for iTime (default: 1.0)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --high-perf               Use the high-performance GPU\n    \
              --synthetic               Use synthetic 24H2 host window\n  \
            run-web <path> [options]    Run Phase 3 WebView2 web wallpaper (WE folder or .html)\n    \
              --fps N                   Target FPS reported via applyGeneralProperties (default: 60)\n    \

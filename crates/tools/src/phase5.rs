@@ -20,7 +20,7 @@ use frame_scene::{AppSettings, WallpaperProject, WallpaperType, scan_wallpaper_l
 
 use crate::{
     cmd_run_video, has_flag, install_ctrlc_flag, live2d, parse_opt_u64_flag, parse_str_flag,
-    phase3, phase4b,
+    phase3, phase4b, shader,
 };
 
 /// `frame-tools list-library [--extra-dir <path>] [--type scene|video|web|application]`
@@ -430,6 +430,17 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             forward_common_flags(flag_args, &mut fwd);
             cmd_run_app(&fwd)
         }
+        WallpaperType::Shader => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            shader::cmd_run_shader(&fwd)
+        }
         WallpaperType::Live2D => {
             fwd.push("--fps".into());
             fwd.push(fps.to_string());
@@ -579,6 +590,7 @@ fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
         | "bmp" => Ok(WallpaperType::Video),
         "html" | "htm" => Ok(WallpaperType::Web),
         "exe" => Ok(WallpaperType::Application),
+        "glsl" | "frag" => Ok(WallpaperType::Shader),
         _ => Err(format!(
             "cannot infer wallpaper type from file extension `{}`",
             path.display()

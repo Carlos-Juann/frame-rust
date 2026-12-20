@@ -716,6 +716,7 @@ fn imported_path_to_ui(
                 frame_scene::WallpaperType::Web => "Web",
                 frame_scene::WallpaperType::Application => "Application",
                 frame_scene::WallpaperType::Live2D => "Live2D",
+                frame_scene::WallpaperType::Shader => "Shader",
                 _ => "Scene",
             })
             .unwrap_or_else(|| {
@@ -729,6 +730,14 @@ fn imported_path_to_ui(
                     })
                 }) {
                     "Live2D"
+                } else if std::fs::read_dir(path).ok().is_some_and(|mut rd| {
+                    rd.any(|e| {
+                        e.ok()
+                            .and_then(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
+                            .is_some_and(|n| n.ends_with(".glsl") || n.ends_with(".frag"))
+                    })
+                }) {
+                    "Shader"
                 } else {
                     "Scene"
                 }
@@ -838,6 +847,7 @@ fn imported_path_to_ui(
             "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" => ("Video", true),
             "html" | "htm" => ("Web", false),
             "exe" => ("Application", false),
+            "glsl" | "frag" => ("Shader", false),
             "pkg" | "json" => ("Scene", false),
             _ => return None,
         }

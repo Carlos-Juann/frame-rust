@@ -1,0 +1,12 @@
+{
+  "title": "Plasma (shader example)",
+  "type": "shader",
+  "file": "shader.glsl",
+  "preview": "preview.jpg",
+  "description": "Single-file Shadertoy-style wallpaper. Edit shader.glsl and choose Reload in the tray menu.",
+  "tags": [
+    "Shader",
+    "Abstract"
+  ],
+  "contentrating": "Everyone"
+}

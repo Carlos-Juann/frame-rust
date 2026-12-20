@@ -2,7 +2,7 @@
   "use strict";
 
   const WE_TYPES = ["Scene", "Video", "Web", "Application"];
-  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D"];
+  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D", "Shader"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   const WE_RESOLUTIONS = [
     "1920 x 1080",
@@ -1855,7 +1855,8 @@
     const supportsDisplay =
       wp.wallpaperType === "Scene" ||
       wp.wallpaperType === "Video" ||
-      wp.wallpaperType === "Live2D";
+      wp.wallpaperType === "Live2D" ||
+      wp.wallpaperType === "Shader";
     card.hidden = !supportsDisplay;
     if (!supportsDisplay) return;
 
@@ -1866,6 +1867,9 @@
     const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
     alignSel.value = align;
+    // A shader always fills the screen: alignment has no effect, only the time speed does.
+    const alignRow = alignSel.closest(".prop-row");
+    if (alignRow) alignRow.hidden = wp.wallpaperType === "Shader";
     speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
     speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
     updateSliderFill(speedInp);

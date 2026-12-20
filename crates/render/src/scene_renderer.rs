@@ -6775,6 +6775,68 @@ impl SceneMonitorSurface {
         Ok(())
     }
 
+    /// Swapchain size in pixels (`width`, `height`).
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Acquires the next swapchain image, lets `draw` render into it, then presents.
+    ///
+    /// `draw` receives the swapchain view and its size in pixels. Handles transient
+    /// `Outdated`/`Lost` swapchains by reconfiguring once; an occluded surface is skipped.
+    pub fn render_with(
+        &self,
+        gpu: &GpuContext,
+        draw: impl FnOnce(&wgpu::TextureView, u32, u32),
+    ) -> Result<()> {
+        let (frame, reconfigure_after_present) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.reconfigure(gpu);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+                    wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+                    wgpu::CurrentSurfaceTexture::Timeout => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+                    }
+                    wgpu::CurrentSurfaceTexture::Outdated => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Outdated));
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Lost));
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        return Err(RenderError::SurfaceAcquire(
+                            SurfaceAcquireFailure::Validation,
+                        ));
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                return Err(RenderError::SurfaceAcquire(SurfaceAcquireFailure::Timeout));
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(RenderError::SurfaceAcquire(
+                    SurfaceAcquireFailure::Validation,
+                ));
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        draw(&view, self.config.width, self.config.height);
+        gpu.queue().present(frame);
+        if reconfigure_after_present {
+            self.reconfigure(gpu);
+        }
+        Ok(())
+    }
+
     /// Presents one Live2D frame onto this monitor's swapchain.
     pub fn render_live2d_frame(
         &self,

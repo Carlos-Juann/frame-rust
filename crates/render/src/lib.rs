@@ -10,6 +10,8 @@ pub mod live2d;
 pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;
+pub mod shadertoy;
+pub mod shadertoy_glsl;
 pub mod text;
 pub mod texture;
 pub mod timeline;
@@ -28,6 +30,11 @@ pub use live2d::{Live2DLoadReport, Live2DRenderer, parse_live2d_bg_color};
 pub use particles::ParticleLayer;
 pub use scene_renderer::{
     SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
+};
+pub use shadertoy::ShadertoyRenderer;
+pub use shadertoy_glsl::{
+    MouseTracker, ShadertoyError, ShadertoyInputs, compile_to_wgsl as compile_shadertoy_to_wgsl,
+    date_vec4,
 };
 pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;

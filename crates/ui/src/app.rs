@@ -1480,6 +1480,8 @@ impl UiApp {
                                     | "html"
                                     | "htm"
                                     | "exe"
+                                    | "glsl"
+                                    | "frag"
                             )
                         {
                             chosen

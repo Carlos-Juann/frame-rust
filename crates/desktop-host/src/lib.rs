@@ -2,6 +2,7 @@
 //! multi-monitor lifecycle, DPI handling, fullscreen/battery pause, and input forwarding).
 
 pub mod app_embed;
+pub mod clock;
 pub mod embed;
 pub mod error;
 pub mod host;
@@ -13,6 +14,7 @@ pub mod tray;
 pub mod window;
 
 pub use app_embed::{AppWallpaperConfig, EmbeddedAppWallpaper, reparent_window_into_host};
+pub use clock::local_date_parts;
 pub use embed::{
     DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, SurfaceCompositionHint,
     attach_window_to_desktop, inspect_desktop_hierarchy, list_top_level_shell_windows,
