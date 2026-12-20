@@ -1214,11 +1214,15 @@ impl UiApp {
                 path,
                 alignment,
                 playback_speed,
+                mirror,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
                 self.settings
                     .set_display_override_for_path(&wp_path, &alignment, playback_speed);
+                if let Some(mirror) = mirror {
+                    self.settings.set_display_mirror_for_path(&wp_path, &mirror);
+                }
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_library_overrides();
 
@@ -1239,7 +1243,7 @@ impl UiApp {
                     }),
                     (Ok(()), None) => Some(UiToast {
                         kind: "ok".into(),
-                        message: "Display alignment & speed saved".into(),
+                        message: "Display settings saved".into(),
                     }),
                 };
                 self.push_state_to_ui(toast);
@@ -2112,6 +2116,7 @@ impl UiApp {
             let disp = self.settings.display_override_for_path(p);
             item.alignment = disp.alignment;
             item.playback_speed = disp.playback_speed;
+            item.mirror = disp.mirror;
         }
     }
 

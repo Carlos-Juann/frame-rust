@@ -261,6 +261,8 @@ struct SceneRenderBundle {
     // Field declaration order matters: drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
     renderer: SceneRenderer,
+    /// Mirror axes applied to every monitor surface (also to monitors plugged in later).
+    mirror: (bool, bool),
     gpu: GpuContext,
 }
 
@@ -314,6 +316,7 @@ impl SceneRenderBundle {
         let mut assets =
             SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
         let mut quality = SceneQualityConfig::default();
+        let mut mirror = (false, false);
         let mut merged_overrides = std::collections::BTreeMap::new();
         if let Some(pdir) = preset_dir
             && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
@@ -326,6 +329,7 @@ impl SceneRenderBundle {
             quality = SceneQualityConfig::from_settings(&settings);
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
+            mirror = crate::mirror_axes_for(&settings, preset_dir.unwrap_or(scene_path));
             merged_overrides.extend(settings.property_overrides_for_path(scene_path));
             if let Some(pdir) = preset_dir {
                 merged_overrides.extend(settings.property_overrides_for_path(pdir));
@@ -345,10 +349,14 @@ impl SceneRenderBundle {
         drop(assets);
         renderer.run_script_gc();
         trim_process_working_set();
+        for ms in surfaces.values_mut() {
+            ms.set_mirror(mirror.0, mirror.1);
+        }
 
         Ok(Self {
             surfaces,
             renderer,
+            mirror,
             gpu,
         })
     }
@@ -378,8 +386,9 @@ impl SceneRenderBundle {
                 let surf =
                     unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
                         .map_err(|e| e.to_string())?;
-                let ms =
+                let mut ms =
                     SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?;
+                ms.set_mirror(self.mirror.0, self.mirror.1);
                 self.surfaces.insert(name.to_string(), ms);
             }
         }

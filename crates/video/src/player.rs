@@ -88,6 +88,22 @@ pub struct VideoPlayerConfig {
     /// Optional explicit D3D11 adapter name (e.g. `"AMD Radeon 780M Graphics"`) to keep
     /// laptop discrete GPUs asleep during video playback.
     pub d3d11_adapter: Option<String>,
+    /// Mirror left and right. Needs a software video filter, so decoding switches from
+    /// zero-copy D3D11 surfaces to `d3d11va-copy` (a little more CPU/GPU per frame).
+    pub flip_x: bool,
+    /// Mirror top and bottom (same decoding trade-off as `flip_x`).
+    pub flip_y: bool,
+}
+
+/// Returns the `libmpv` `vf` value that mirrors the picture, or `None` when no flip is wanted.
+#[must_use]
+pub const fn mpv_flip_filter(flip_x: bool, flip_y: bool) -> Option<&'static str> {
+    match (flip_x, flip_y) {
+        (false, false) => None,
+        (true, false) => Some("lavfi=[hflip]"),
+        (false, true) => Some("lavfi=[vflip]"),
+        (true, true) => Some("lavfi=[hflip,vflip]"),
+    }
 }
 
 impl Default for VideoPlayerConfig {
@@ -100,6 +116,8 @@ impl Default for VideoPlayerConfig {
             speed: 1.0,
             loop_file: true,
             d3d11_adapter: None,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -181,6 +199,15 @@ impl VideoPlayer {
         // Apply selected D3D11 / hardware decoding backend options.
         for &(opt, val) in config.backend.mpv_backend_options() {
             handle.set_option_string(opt, val)?;
+        }
+
+        // Mirroring runs a software filter, which cannot read zero-copy D3D11 surfaces: decode
+        // with copy-back instead (software fallback already decodes in system memory).
+        if let Some(filter) = mpv_flip_filter(config.flip_x, config.flip_y) {
+            if config.backend != MpvRenderBackend::SoftwareFallback {
+                handle.set_option_string("hwdec", "d3d11va-copy")?;
+            }
+            handle.set_option_string("vf", filter)?;
         }
 
         if let Some(ref adapter) = config.d3d11_adapter
@@ -312,6 +339,14 @@ impl VideoPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpv_flip_filter_maps_each_mirror_mode() {
+        assert_eq!(mpv_flip_filter(false, false), None);
+        assert_eq!(mpv_flip_filter(true, false), Some("lavfi=[hflip]"));
+        assert_eq!(mpv_flip_filter(false, true), Some("lavfi=[vflip]"));
+        assert_eq!(mpv_flip_filter(true, true), Some("lavfi=[hflip,vflip]"));
+    }
 
     #[test]
     fn backend_options_enable_d3d11va_zero_copy_by_default() {

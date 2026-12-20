@@ -742,6 +742,12 @@ fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), Stri
     }
 }
 
+/// Mirror axes `(flip_x, flip_y)` saved for `path` in `settings` (`(false, false)` when off).
+pub(crate) fn mirror_axes_for(settings: &frame_scene::AppSettings, path: &Path) -> (bool, bool) {
+    let mode = frame_scene::MirrorMode::parse(&settings.display_override_for_path(path).mirror);
+    (mode.flip_x(), mode.flip_y())
+}
+
 fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let input = args
         .first()
@@ -775,6 +781,9 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(1.0);
     let muted = !has_flag(flag_args, "--unmute");
+    let mirror_str = parse_str_flag(flag_args, "--mirror").unwrap_or("none");
+    let mirror_mode = frame_scene::MirrorMode::parse(mirror_str);
+    let (flip_x, flip_y) = (mirror_mode.flip_x(), mirror_mode.flip_y());
     let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
     let d3d11_adapter = parse_str_flag(flag_args, "--adapter").map(str::to_string);
     let max_seconds = parse_opt_u64_flag(flag_args, "--seconds");
@@ -833,6 +842,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             span_all,
             ready_event.as_deref(),
             max_seconds,
+            (flip_x, flip_y),
         );
     };
     let stop = install_ctrlc_flag()?;
@@ -856,6 +866,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         speed,
         loop_file: true,
         d3d11_adapter,
+        flip_x,
+        flip_y,
     };
 
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
@@ -1002,6 +1014,7 @@ fn run_media_with_builtin_webview(
     span_all_monitors: bool,
     ready_event: Option<&str>,
     max_seconds: Option<u64>,
+    (flip_x, flip_y): (bool, bool),
 ) -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
     let stop = install_ctrlc_flag()?;
@@ -1033,6 +1046,8 @@ fn run_media_with_builtin_webview(
             muted: muted || synthetic,
             volume: vol_norm,
             speed,
+            flip_x,
+            flip_y,
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
@@ -1093,6 +1108,8 @@ fn run_media_with_builtin_webview(
                         muted: muted || synthetic,
                         volume: vol_norm,
                         speed,
+                        flip_x,
+                        flip_y,
                     };
                     if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
                         views.insert(dev.clone(), view);

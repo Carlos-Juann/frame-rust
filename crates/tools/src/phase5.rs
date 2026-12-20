@@ -405,6 +405,8 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             fwd.push(volume.to_string());
             fwd.push("--scale".into());
             fwd.push(display_ov.alignment.clone());
+            fwd.push("--mirror".into());
+            fwd.push(display_ov.mirror.clone());
             fwd.push("--speed".into());
             fwd.push(format!("{:.2}", display_ov.playback_speed));
             if !muted && volume > 0 {

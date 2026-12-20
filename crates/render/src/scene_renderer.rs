@@ -6676,6 +6676,10 @@ impl SceneRenderer {
 pub struct SceneMonitorSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// Mirror axes `(flip_x, flip_y)`; `(false, false)` draws straight into the swapchain.
+    mirror_flip: (bool, bool),
+    /// Offscreen target + flipped copy pass, created the first time a mirrored frame is drawn.
+    mirror_blit: std::sync::Mutex<Option<crate::mirror::MirrorBlit>>,
 }
 
 impl SceneMonitorSurface {
@@ -6688,7 +6692,52 @@ impl SceneMonitorSurface {
     ) -> Result<Self> {
         let config = gpu.build_unorm_surface_config(&surface, width, height)?;
         surface.configure(gpu.device(), &config);
-        Ok(Self { surface, config })
+        Ok(Self {
+            surface,
+            config,
+            mirror_flip: (false, false),
+            mirror_blit: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Mirrors every frame presented on this monitor along the given axes (`(false, false)` =
+    /// off). Costs one extra fullscreen copy per frame only while enabled.
+    pub fn set_mirror(&mut self, flip_x: bool, flip_y: bool) {
+        self.mirror_flip = (flip_x, flip_y);
+    }
+
+    /// Current mirror axes `(flip_x, flip_y)`.
+    #[must_use]
+    pub const fn mirror(&self) -> (bool, bool) {
+        self.mirror_flip
+    }
+
+    /// Runs `draw` against `view`, or against an offscreen texture that is then copied onto
+    /// `view` mirrored when a mirror mode is active.
+    fn draw_mirrored(
+        &self,
+        gpu: &GpuContext,
+        view: &wgpu::TextureView,
+        draw: impl FnOnce(&wgpu::TextureView),
+    ) {
+        let (flip_x, flip_y) = self.mirror_flip;
+        if !flip_x && !flip_y {
+            draw(view);
+            return;
+        }
+        let Ok(mut guard) = self.mirror_blit.lock() else {
+            draw(view);
+            return;
+        };
+        let blit =
+            guard.get_or_insert_with(|| crate::mirror::MirrorBlit::new(gpu, self.config.format));
+        blit.apply(
+            gpu,
+            view,
+            (self.config.width, self.config.height),
+            (flip_x, flip_y),
+            draw,
+        );
     }
 
     /// Returns the active swapchain texture format.
@@ -6760,14 +6809,25 @@ impl SceneMonitorSurface {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_to_view(
-            gpu,
-            &view,
-            self.config.width,
-            self.config.height,
-            time_sec,
-            cursor_norm,
-        );
+        // The picture on screen is the mirrored image, so the pointer must be mirrored too for
+        // effects that follow the cursor to stay under it.
+        let (flip_x, flip_y) = self.mirror_flip;
+        let cursor_norm = cursor_norm.map(|(x, y)| {
+            (
+                if flip_x { 1.0 - x } else { x },
+                if flip_y { 1.0 - y } else { y },
+            )
+        });
+        self.draw_mirrored(gpu, &view, |target| {
+            renderer.render_to_view(
+                gpu,
+                target,
+                self.config.width,
+                self.config.height,
+                time_sec,
+                cursor_norm,
+            );
+        });
         gpu.queue().present(frame);
         if reconfigure_after_present {
             self.reconfigure(gpu);
@@ -6829,7 +6889,9 @@ impl SceneMonitorSurface {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        draw(&view, self.config.width, self.config.height);
+        self.draw_mirrored(gpu, &view, |target| {
+            draw(target, self.config.width, self.config.height);
+        });
         gpu.queue().present(frame);
         if reconfigure_after_present {
             self.reconfigure(gpu);
@@ -6881,7 +6943,9 @@ impl SceneMonitorSurface {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_to_view(gpu, &view, self.config.width, self.config.height);
+        self.draw_mirrored(gpu, &view, |target| {
+            renderer.render_to_view(gpu, target, self.config.width, self.config.height);
+        });
         gpu.queue().present(frame);
         if reconfigure_after_present {
             self.reconfigure(gpu);

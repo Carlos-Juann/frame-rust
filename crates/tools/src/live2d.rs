@@ -184,6 +184,8 @@ struct Live2DRenderBundle {
     // Drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
     renderer: Live2DRenderer,
+    /// Mirror axes applied to every monitor surface (also to monitors plugged in later).
+    mirror: (bool, bool),
     gpu: GpuContext,
 }
 
@@ -195,6 +197,7 @@ impl Live2DRenderBundle {
         clear_color: [f32; 3],
         bg_image: Option<&Path>,
         alignment: SceneAlignment,
+        mirror: (bool, bool),
     ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
         let first_win = host
@@ -236,10 +239,14 @@ impl Live2DRenderBundle {
                 .map_err(|e| e.to_string())?;
         renderer.set_alignment(alignment);
         trim_process_working_set();
+        for ms in surfaces.values_mut() {
+            ms.set_mirror(mirror.0, mirror.1);
+        }
 
         Ok(Self {
             surfaces,
             renderer,
+            mirror,
             gpu,
         })
     }
@@ -272,8 +279,9 @@ impl Live2DRenderBundle {
                 let surf =
                     unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
                         .map_err(|e| e.to_string())?;
-                let ms =
+                let mut ms =
                     SceneMonitorSurface::new(&self.gpu, surf, mw, mh).map_err(|e| e.to_string())?;
+                ms.set_mirror(self.mirror.0, self.mirror.1);
                 self.surfaces.insert(dev.clone(), ms);
             }
         }
@@ -314,6 +322,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         .explicit_display_override_for_path(&input)
         .map(|disp| SceneAlignment::parse(&disp.alignment))
         .unwrap_or(SceneAlignment::Contain);
+    let mirror = crate::mirror_axes_for(&saved_settings, &input);
 
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
@@ -353,6 +362,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         clear_color,
         bg_image.as_deref(),
         alignment,
+        mirror,
     )?;
     let title = project
         .as_ref()
@@ -445,6 +455,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                                 clear_color,
                                 bg_image.as_deref(),
                                 alignment,
+                                mirror,
                             )?;
                         }
                         TrayCommand::Exit => {
@@ -559,6 +570,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 clear_color,
                 bg_image.as_deref(),
                 alignment,
+                mirror,
             )?;
         }
     }

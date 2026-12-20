@@ -13,7 +13,7 @@ pub mod scene;
 pub mod steam;
 
 pub use config::{
-    AppRule, AppRuleAction, AppSettings, MonitorWallpaperAssignment, NamedPlaylist,
+    AppRule, AppRuleAction, AppSettings, MirrorMode, MonitorWallpaperAssignment, NamedPlaylist,
     SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
     normalize_wallpaper_key,
 };

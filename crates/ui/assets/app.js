@@ -1883,6 +1883,8 @@
     const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
     alignSel.value = align;
+    const mirrorSel = document.getElementById("wp-mirror");
+    if (mirrorSel) mirrorSel.value = wp.mirror || "none";
     // A shader always fills the screen: alignment has no effect, only the time speed does.
     const alignRow = alignSel.closest(".prop-row");
     if (alignRow) alignRow.hidden = wp.wallpaperType === "Shader";
@@ -3026,6 +3028,7 @@
     });
 
     const wpAlignSel = document.getElementById("wp-alignment");
+    const wpMirrorSel = document.getElementById("wp-mirror");
     const wpSpeedInp = document.getElementById("wp-speed");
     const wpSpeedVal = document.getElementById("wp-speed-val");
     function pushWallpaperDisplay() {
@@ -3036,10 +3039,12 @@
         path: wp.path,
         alignment: wpAlignSel.value || "cover",
         playback_speed: Number(wpSpeedInp.value) || 1.0,
+        mirror: wpMirrorSel.value || "none",
         apply_now: true,
       });
     }
     wpAlignSel.addEventListener("change", pushWallpaperDisplay);
+    wpMirrorSel.addEventListener("change", pushWallpaperDisplay);
     wpSpeedInp.addEventListener("input", () => {
       wpSpeedVal.textContent = `${Number(wpSpeedInp.value).toFixed(2)}×`;
       updateSliderFill(wpSpeedInp);

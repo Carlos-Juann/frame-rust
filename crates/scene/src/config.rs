@@ -52,6 +52,60 @@ fn default_alignment() -> String {
     "cover".to_string()
 }
 
+fn default_mirror() -> String {
+    "none".to_string()
+}
+
+/// Mirror (flip) applied to the final picture of a wallpaper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MirrorMode {
+    /// No flip (default).
+    #[default]
+    None,
+    /// Left and right swapped.
+    Horizontal,
+    /// Top and bottom swapped.
+    Vertical,
+    /// Both axes flipped (a 180° rotation of the picture).
+    Both,
+}
+
+impl MirrorMode {
+    /// Parses a stored / IPC string; unknown values mean [`MirrorMode::None`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "horizontal" | "h" | "x" | "mirror" => Self::Horizontal,
+            "vertical" | "v" | "y" => Self::Vertical,
+            "both" | "hv" | "xy" => Self::Both,
+            _ => Self::None,
+        }
+    }
+
+    /// Canonical string stored in settings and sent to the UI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+            Self::Both => "both",
+        }
+    }
+
+    /// `true` when left and right are swapped.
+    #[must_use]
+    pub const fn flip_x(self) -> bool {
+        matches!(self, Self::Horizontal | Self::Both)
+    }
+
+    /// `true` when top and bottom are swapped.
+    #[must_use]
+    pub const fn flip_y(self) -> bool {
+        matches!(self, Self::Vertical | Self::Both)
+    }
+}
+
 const fn default_playback_speed() -> f32 {
     1.0
 }
@@ -65,6 +119,10 @@ pub struct WallpaperDisplayOverride {
     /// Playback / animation speed multiplier (`0.25..=2.0`, default `1.0`).
     #[serde(default = "default_playback_speed")]
     pub playback_speed: f32,
+    /// Mirror effect (`"none"`, `"horizontal"`, `"vertical"`, `"both"`; default `"none"`).
+    /// Use [`MirrorMode::parse`] to read it.
+    #[serde(default = "default_mirror")]
+    pub mirror: String,
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -72,6 +130,7 @@ impl Default for WallpaperDisplayOverride {
         Self {
             alignment: default_alignment(),
             playback_speed: default_playback_speed(),
+            mirror: default_mirror(),
         }
     }
 }
@@ -458,6 +517,10 @@ impl AppSettings {
         playback_speed: f32,
     ) {
         let key = normalize_wallpaper_key(wallpaper_path);
+        let previous_mirror = self
+            .wallpaper_display
+            .get(&key)
+            .map_or_else(default_mirror, |ov| ov.mirror.clone());
         let norm_align = normalize_alignment(alignment);
         let clamped_speed = if playback_speed.is_finite() {
             playback_speed.clamp(0.25, 2.0)
@@ -469,8 +532,17 @@ impl AppSettings {
             WallpaperDisplayOverride {
                 alignment: norm_align,
                 playback_speed: clamped_speed,
+                mirror: previous_mirror,
             },
         );
+    }
+
+    /// Saves the per-wallpaper mirror effect (`"none"|"horizontal"|"vertical"|"both"`), keeping
+    /// the saved alignment and speed (defaults when none were saved yet).
+    pub fn set_display_mirror_for_path(&mut self, wallpaper_path: &Path, mirror: &str) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let mode = MirrorMode::parse(mirror).as_str().to_string();
+        self.wallpaper_display.entry(key).or_default().mirror = mode;
     }
 
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
@@ -558,6 +630,7 @@ impl AppSettings {
         };
         for ov in self.wallpaper_display.values_mut() {
             ov.alignment = normalize_alignment(&ov.alignment);
+            ov.mirror = MirrorMode::parse(&ov.mirror).as_str().to_string();
             ov.playback_speed = if ov.playback_speed.is_finite() {
                 ov.playback_speed.clamp(0.25, 2.0)
             } else {
@@ -648,6 +721,40 @@ pub fn normalize_wallpaper_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_mode_parses_flags_and_is_saved_per_wallpaper() {
+        assert_eq!(MirrorMode::parse("Horizontal"), MirrorMode::Horizontal);
+        assert_eq!(MirrorMode::parse(" vertical "), MirrorMode::Vertical);
+        assert_eq!(MirrorMode::parse("both"), MirrorMode::Both);
+        assert_eq!(MirrorMode::parse("garbage"), MirrorMode::None);
+        assert_eq!(MirrorMode::parse(""), MirrorMode::None);
+        assert!(MirrorMode::Horizontal.flip_x() && !MirrorMode::Horizontal.flip_y());
+        assert!(!MirrorMode::Vertical.flip_x() && MirrorMode::Vertical.flip_y());
+        assert!(MirrorMode::Both.flip_x() && MirrorMode::Both.flip_y());
+        assert!(!MirrorMode::None.flip_x() && !MirrorMode::None.flip_y());
+
+        let mut cfg = AppSettings::default();
+        let wp = Path::new(r"C:\WP\Mirror");
+        assert_eq!(cfg.display_override_for_path(wp).mirror, "none");
+        cfg.set_display_mirror_for_path(wp, "HORIZONTAL");
+        assert_eq!(cfg.display_override_for_path(wp).mirror, "horizontal");
+        // Saving alignment / speed afterwards keeps the mirror choice.
+        cfg.set_display_override_for_path(wp, "contain", 1.5);
+        let ov = cfg.display_override_for_path(wp);
+        assert_eq!(ov.mirror, "horizontal");
+        assert_eq!(ov.alignment, "contain");
+        // Garbage in the settings file is normalized on sanitize.
+        cfg.set_display_mirror_for_path(wp, "sideways");
+        assert_eq!(cfg.display_override_for_path(wp).mirror, "none");
+    }
+
+    #[test]
+    fn display_override_without_mirror_field_loads_from_older_files() {
+        let ov: WallpaperDisplayOverride =
+            serde_json::from_str(r#"{"alignment":"contain","playback_speed":1.0}"#).unwrap();
+        assert_eq!(ov.mirror, "none");
+    }
 
     #[test]
     fn update_popup_is_due_once_per_calendar_day() {

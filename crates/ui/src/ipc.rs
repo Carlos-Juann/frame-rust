@@ -73,7 +73,7 @@ pub enum UiRequest {
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
-    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`) and playback speed (`0.25..=2.0`).
+    /// Save per-wallpaper display alignment (`cover|contain|stretch|center`), playback speed (`0.25..=2.0`) and mirror effect.
     SaveWallpaperDisplay {
         /// Wallpaper directory or file path.
         path: String,
@@ -81,6 +81,10 @@ pub enum UiRequest {
         alignment: String,
         /// Playback / animation speed multiplier (`0.25..=2.0`).
         playback_speed: f32,
+        /// Mirror effect (`"none"`, `"horizontal"`, `"vertical"`, `"both"`); omitted keeps the
+        /// saved value.
+        #[serde(default)]
+        mirror: Option<String>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -438,6 +442,8 @@ pub struct UiWallpaperItem {
     pub alignment: String,
     /// Per-wallpaper playback/animation speed multiplier (`0.25..=2.0`).
     pub playback_speed: f32,
+    /// Per-wallpaper mirror effect (`"none"`, `"horizontal"`, `"vertical"`, `"both"`).
+    pub mirror: String,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -832,6 +838,7 @@ fn imported_path_to_ui(
             audio_volume: settings.audio_override_for_path(path).volume,
             alignment: disp.alignment,
             playback_speed: disp.playback_speed,
+            mirror: disp.mirror,
         });
     }
 
@@ -912,6 +919,7 @@ fn imported_path_to_ui(
         audio_volume: settings.audio_override_for_path(path).volume,
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
+        mirror: disp.mirror,
     })
 }
 
@@ -975,6 +983,7 @@ fn wallpaper_entry_to_ui(
         audio_volume: audio_ov.volume,
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
+        mirror: disp.mirror,
     }
 }
 
@@ -1221,6 +1230,24 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req3, UiRequest::CompleteOnboarding { .. }));
+
+        let save_with_mirror: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveWallpaperDisplay","path":"C:/w/a","alignment":"cover","playback_speed":1.0,"mirror":"horizontal","apply_now":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            save_with_mirror,
+            UiRequest::SaveWallpaperDisplay { mirror: Some(ref m), .. } if m == "horizontal"
+        ));
+        // Older UI payloads without `mirror` still parse and leave the saved value alone.
+        let save_without: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveWallpaperDisplay","path":"C:/w/a","alignment":"cover","playback_speed":1.0}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            save_without,
+            UiRequest::SaveWallpaperDisplay { mirror: None, .. }
+        ));
 
         let req_upd: UiRequest = serde_json::from_str(r#"{"cmd":"updatePromptShown"}"#).unwrap();
         assert!(matches!(req_upd, UiRequest::UpdatePromptShown));

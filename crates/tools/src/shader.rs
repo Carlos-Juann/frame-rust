@@ -57,11 +57,18 @@ struct ShaderRenderBundle {
     // Drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
     renderer: ShadertoyRenderer,
+    /// Mirror axes applied to every monitor surface (also to monitors plugged in later).
+    mirror: (bool, bool),
     gpu: GpuContext,
 }
 
 impl ShaderRenderBundle {
-    fn build(host: &DesktopHost, gpu_cfg: GpuContextConfig, source: &str) -> Result<Self, String> {
+    fn build(
+        host: &DesktopHost,
+        gpu_cfg: GpuContextConfig,
+        source: &str,
+        mirror: (bool, bool),
+    ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
         let first_win = host
             .windows()
@@ -100,10 +107,14 @@ impl ShaderRenderBundle {
         let renderer =
             ShadertoyRenderer::new(&gpu, source, target_format).map_err(|e| e.to_string())?;
         trim_process_working_set();
+        for ms in surfaces.values_mut() {
+            ms.set_mirror(mirror.0, mirror.1);
+        }
 
         Ok(Self {
             surfaces,
             renderer,
+            mirror,
             gpu,
         })
     }
@@ -136,8 +147,9 @@ impl ShaderRenderBundle {
                 let surf =
                     unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
                         .map_err(|e| e.to_string())?;
-                let ms =
+                let mut ms =
                     SceneMonitorSurface::new(&self.gpu, surf, mw, mh).map_err(|e| e.to_string())?;
+                ms.set_mirror(self.mirror.0, self.mirror.1);
                 self.surfaces.insert(dev.clone(), ms);
             }
         }
@@ -173,6 +185,7 @@ pub(crate) fn cmd_run_shader(args: &[String]) -> Result<(), String> {
 
     let saved_settings =
         AppSettings::load_or_default(&AppSettings::default_path()).unwrap_or_default();
+    let mirror = crate::mirror_axes_for(&saved_settings, &input);
 
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
@@ -205,7 +218,7 @@ pub(crate) fn cmd_run_shader(args: &[String]) -> Result<(), String> {
         allow_software_fallback: false,
     };
 
-    let mut bundle = ShaderRenderBundle::build(&host, gpu_cfg, &source)?;
+    let mut bundle = ShaderRenderBundle::build(&host, gpu_cfg, &source, mirror)?;
     let title = project
         .as_ref()
         .map(|p| p.title.trim())
@@ -388,7 +401,16 @@ pub(crate) fn cmd_run_shader(args: &[String]) -> Result<(), String> {
             let resolution = [w as f32, h as f32];
 
             let on_this_monitor = cursor.as_ref().filter(|c| c.monitor_device == *dev);
-            let cursor_norm = on_this_monitor.map(|c| c.normalized_xy);
+            // The picture is shown mirrored, so the pointer is mirrored too and effects that
+            // follow the cursor stay under it.
+            let (flip_x, flip_y) = ms.mirror();
+            let cursor_norm = on_this_monitor.map(|c| {
+                let (x, y) = c.normalized_xy;
+                (
+                    if flip_x { 1.0 - x } else { x },
+                    if flip_y { 1.0 - y } else { y },
+                )
+            });
             // Only clicks that land on the desktop count, not clicks in other applications.
             let left_down = left_down_raw && on_this_monitor.is_some_and(|c| c.over_desktop);
             let mouse =
@@ -425,7 +447,7 @@ pub(crate) fn cmd_run_shader(args: &[String]) -> Result<(), String> {
             windows_revealed = true;
         }
         if need_rebuild {
-            bundle = ShaderRenderBundle::build(&host, gpu_cfg, &source)?;
+            bundle = ShaderRenderBundle::build(&host, gpu_cfg, &source, mirror)?;
         }
     }
 

@@ -8,7 +8,9 @@ pub mod scaling;
 
 pub use error::{Result, VideoError};
 pub use mpv_ffi::{MpvHandle, MpvLibrary, candidate_mpv_dll_paths};
-pub use player::{MpvRenderBackend, VideoPlaybackStats, VideoPlayer, VideoPlayerConfig};
+pub use player::{
+    MpvRenderBackend, VideoPlaybackStats, VideoPlayer, VideoPlayerConfig, mpv_flip_filter,
+};
 pub use scaling::{MpvScalingOptions, VideoScaleMode};
 
 /// Returns the crate identifier for smoke testing the workspace layout.

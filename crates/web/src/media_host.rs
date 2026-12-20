@@ -42,6 +42,22 @@ pub struct MediaWallpaperConfig {
     pub volume: f64,
     /// Video playback rate multiplier (`0.1..=4.0`).
     pub speed: f64,
+    /// Mirror left and right (CSS `scaleX(-1)`).
+    pub flip_x: bool,
+    /// Mirror top and bottom (CSS `scaleY(-1)`).
+    pub flip_y: bool,
+}
+
+/// CSS declaration that mirrors the media element, or an empty string when no flip is wanted.
+fn flip_transform_css(flip_x: bool, flip_y: bool) -> String {
+    if !flip_x && !flip_y {
+        return String::new();
+    }
+    format!(
+        " transform: scale({}, {});",
+        if flip_x { -1 } else { 1 },
+        if flip_y { -1 } else { 1 }
+    )
 }
 
 /// Hosted WebView2 view playing a local video or image wallpaper with zero external DLLs.
@@ -104,6 +120,7 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
         "contain" | "fill" | "none" => cfg.object_fit.as_str(),
         _ => "cover",
     };
+    let flip = flip_transform_css(cfg.flip_x, cfg.flip_y);
     let vol = cfg.volume.clamp(0.0, 1.0);
     let speed = cfg.speed.clamp(0.1, 4.0);
     let muted_attr = if cfg.muted || vol <= 0.001 {
@@ -125,7 +142,7 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none; }}
+  #m {{ width: 100%; height: 100%; object-fit: {fit}; display: block; user-select: none; -webkit-user-drag: none;{flip} }}
 </style>
 </head>
 <body>
@@ -141,7 +158,7 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
-  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000; }}
+  #v {{ width: 100%; height: 100%; object-fit: {fit}; display: block; background: #000;{flip} }}
 </style>
 </head>
 <body>
@@ -457,6 +474,32 @@ impl MediaWallpaperView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_css_mirrors_only_the_requested_axes() {
+        assert_eq!(flip_transform_css(false, false), "");
+        assert_eq!(flip_transform_css(true, false), " transform: scale(-1, 1);");
+        assert_eq!(flip_transform_css(false, true), " transform: scale(1, -1);");
+        assert_eq!(flip_transform_css(true, true), " transform: scale(-1, -1);");
+        let cfg = MediaWallpaperConfig {
+            media_path: PathBuf::from("x.mp4"),
+            width: 10,
+            height: 10,
+            object_fit: "cover".into(),
+            muted: true,
+            volume: 0.0,
+            speed: 1.0,
+            flip_x: true,
+            flip_y: false,
+        };
+        assert!(build_media_player_html(false, &cfg).contains("transform: scale(-1, 1);"));
+        assert!(build_media_player_html(true, &cfg).contains("transform: scale(-1, 1);"));
+        let plain = MediaWallpaperConfig {
+            flip_x: false,
+            ..cfg
+        };
+        assert!(!build_media_player_html(false, &plain).contains("transform"));
+    }
 
     #[test]
     fn streams_partial_content_byte_ranges_accurately() {
