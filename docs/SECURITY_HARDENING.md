@@ -60,14 +60,15 @@ No se encontró código malicioso ni acciones ilegales. Es un motor de wallpaper
 
 Los ejecutables (`frame-rust.exe`, `bin\frame-tools.exe`, el instalador MSI y el ZIP portable) se generan **solo en GitHub Actions**, en runners de GitHub, con `.github/workflows/release.yml`.
 
+**Ningún push ni pull request dispara una compilación.** Los builds se hacen solo cuando el mantenedor lo decide:
+
 | Disparador | Qué hace |
 |---|---|
-| Tag `v*` (p. ej. `v2.3.2`) | Compila, calcula SHA-256, atesta la procedencia y **publica una GitHub Release** |
-| Push al branch `security-hardening` | Compila y sube los archivos como **artefactos del workflow** (30 días). No publica Release. Versión: `v<versión de Cargo.toml>-dev.<n.º de ejecución>` |
-| Ejecución manual (pestaña *Actions* → *Release* → *Run workflow*) | Igual que el push al branch |
+| Ejecución manual (pestaña *Actions* → *Release* → *Run workflow*, elegir branch) | Compila y sube los archivos como **artefactos del workflow** (30 días). No publica Release. Versión: `v<versión de Cargo.toml>-dev.<n.º de ejecución>` |
+| Tag `v*` (p. ej. `v2.3.2`), creado a propósito | Compila, calcula SHA-256, atesta la procedencia y **publica una GitHub Release** |
 
 Además:
-- `ci.yml` (fmt + clippy `-D warnings` + tests en Windows) corre también al hacer push a `security-hardening`.
+- `ci.yml` (fmt + clippy `-D warnings` + tests en Windows) es **solo manual** (*Actions* → *CI* → *Run workflow*). Conviene correrlo antes de mergear o de crear un tag.
 - `scripts/build-release.ps1` se niega a correr fuera de GitHub Actions salvo que se pase `-AllowLocal` (solo para depurar el empaquetado; no distribuir su resultado).
 - `cargo build` local sigue siendo válido para desarrollar y probar; esos binarios no son una distribución oficial.
 - Cada build de Actions atesta la procedencia (`actions/attest-build-provenance`). Se puede comprobar un archivo descargado con `gh attestation verify <archivo> --repo Carlos-Juann/frame-rust`.

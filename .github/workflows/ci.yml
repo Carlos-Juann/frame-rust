@@ -1,10 +1,9 @@
 name: CI
 
+# Manual only: pushes and pull requests do not start a build. Run it from
+# Actions -> CI -> Run workflow (choose the branch) when a check is wanted.
 on:
-  push:
-    branches: [main, security-hardening]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

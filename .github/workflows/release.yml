@@ -2,14 +2,14 @@ name: Release
 
 # All official executables (frame-rust.exe, frame-tools.exe, MSI installer, portable ZIP) are built
 # here, on GitHub-hosted runners, and nowhere else.
-#   * Tag `v*`            -> build + attest + publish a GitHub Release.
-#   * Branch / manual run -> build + attest + upload workflow artifacts only (no Release).
+# Nothing here runs on an ordinary push: a build starts only when the maintainer asks for it.
+#   * Manual run (Actions -> Release -> Run workflow) -> build + attest + upload workflow
+#     artifacts only (no Release).
+#   * Pushing a tag `v*` (a deliberate act)           -> build + attest + publish a GitHub Release.
 on:
   push:
     tags:
       - "v*"
-    branches:
-      - security-hardening
   workflow_dispatch:
 
 # `contents: write` is only exercised by the tag-only Release step below.
