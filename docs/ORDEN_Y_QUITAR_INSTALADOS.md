@@ -57,8 +57,9 @@ Los ajustes viejos siguen cargando (`hidden_wallpapers` ausente = lista vacía).
   restaurar/re-importar, ida y vuelta de ajustes y carga de ajustes viejos), clippy `-D warnings`
   y rustfmt limpios; `node --check` del JS; simulación del comparador (para los 4 criterios el
   descendente es el espejo exacto del ascendente).
-- Solo en CI de Windows (el crate `frame-ui` no compila en Linux): compilación, clippy y tests de
-  `frame-ui` (parseo de los nuevos comandos IPC, emparejado de miniaturas en caché).
+- CI de Windows (run 50677266882, verde): fmt, clippy `-D warnings` y tests de todo el workspace,
+  incluido `frame-ui` (parseo de los nuevos comandos IPC, emparejado de miniaturas en caché);
+  `frame-ui` no compila en Linux.
 - **No probado a mano en Windows.**
 
 ## Checklist manual
