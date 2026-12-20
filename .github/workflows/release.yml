@@ -1,10 +1,18 @@
 name: Release
 
+# All official executables (frame-rust.exe, frame-tools.exe, MSI installer, portable ZIP) are built
+# here, on GitHub-hosted runners, and nowhere else.
+#   * Tag `v*`            -> build + attest + publish a GitHub Release.
+#   * Branch / manual run -> build + attest + upload workflow artifacts only (no Release).
 on:
   push:
     tags:
       - "v*"
+    branches:
+      - security-hardening
+  workflow_dispatch:
 
+# `contents: write` is only exercised by the tag-only Release step below.
 permissions:
   contents: write
   id-token: write
@@ -67,7 +75,16 @@ jobs:
       - name: Stage release files, build MSI installer, and package portable ZIP
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            # Branch / manual builds: take the version from the workspace and mark it as a dev build.
+            $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+              Select-Object -First 1).Matches.Groups[1].Value
+            if (-not $cargoVer) { throw "Could not read the workspace version from Cargo.toml" }
+            $tag = "v$cargoVer-dev.${{ github.run_number }}"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $ver = ($tag.TrimStart("v") -split "-")[0]
           New-Item -ItemType Directory -Force -Path dist/stage/bin | Out-Null
           Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
@@ -103,7 +120,22 @@ jobs:
             dist/frame-rust-*-win64-setup.msi
             dist/frame-rust-*-win64-portable.zip
 
+      - name: Upload build artifacts (installer, portable ZIP, individual executables)
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-rust-${{ env.RELEASE_TAG }}-win64
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/frame-rust-*-win64-setup.msi
+            dist/frame-rust-*-win64-portable.zip
+            dist/SHA256SUMS.txt
+            dist/stage/frame-rust.exe
+            dist/stage/bin/frame-tools.exe
+            dist/stage/bin/libmpv-2.dll
+
       - name: Upload release assets to GitHub Release
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           name: frame-rust ${{ github.ref_name }}

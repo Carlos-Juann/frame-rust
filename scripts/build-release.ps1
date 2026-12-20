@@ -1,10 +1,17 @@
 param(
     [string]$Tag = "v1.0.0",
     [string]$TargetDir = "target",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    # Local packaging is for debugging the packaging itself. Official executables are produced
+    # only by GitHub Actions (.github/workflows/release.yml).
+    [switch]$AllowLocal
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($env:GITHUB_ACTIONS -ne "true" -and -not $AllowLocal) {
+    throw "Official executables are built by GitHub Actions (.github/workflows/release.yml). Re-run with -AllowLocal only to debug packaging; do not distribute the output."
+}
 $ver = ($Tag.TrimStart("v") -split "-")[0]
 
 if (-not $SkipBuild) {

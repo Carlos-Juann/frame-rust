@@ -97,12 +97,12 @@ cargo build --release -p frame-ui -p frame-tools
 | **Video & Image** | Hardware-decoded `MP4`, `MKV`, `WebM`, `MOV`, `AVI`, `GIF`, `PNG`, `JPG`, `WebP` via bundled `libmpv-2.dll`, with alignment modes and `0.25×–2.0×` playback speed. |
 | **Web (HTML/JS)** | Sandboxed WebView2 host with Wallpaper Engine JS API compatibility (properties, audio spectrum, media metadata) and FPS capping. |
 | **Live2D** | Native Rust Cubism 3/4/5 (`.model3.json`, or drag-and-drop `.zip`/`.7z`) with clipping masks, physics, breathing, eye blink, idle animations, cursor tracking, and click hit-areas. |
-| **Application (`.exe`)** | Embeds Windows apps behind desktop icons and terminates them cleanly on exit via a Win32 Job Object. |
+| **Application (`.exe`)** | Embeds Windows apps behind desktop icons and terminates them cleanly on exit via a Win32 Job Object. Because these are ordinary programs, frame-rust asks for explicit confirmation (default answer: No) every time it is about to launch one. |
 
 **Desktop App Highlights:**
 - Native Windows 11 look (Mica titlebar, system accent color, mixed-DPI support, dark tray menu).
 - **Per-Monitor**, **Clone**, and **Span** layouts, custom playlists, and global hotkeys (`Ctrl+Alt+P` Pause, `Ctrl+Alt+M` Mute, `Ctrl+Alt+N` Next).
-- **Quality presets** (`Low / Medium / High / Ultra`), **per-app rules** (`Pause / KeepRunning / Mute`), and built-in auto-updates.
+- **Quality presets** (`Low / Medium / High / Ultra`), **per-app rules** (`Pause / KeepRunning / Mute`), and a notify-only update check (frame-rust never downloads or installs updates by itself — it just tells you when a newer release exists and lets you open the releases page).
 
 ---
 
@@ -127,6 +127,8 @@ cargo build --release -p frame-ui -p frame-tools
 # Launch the desktop app
 .\target\release\frame-ui.exe
 ```
+
+> **Official builds:** the MSI installer, portable ZIP and executables are produced only by GitHub Actions (`.github/workflows/release.yml`). Local `cargo build` is for development; `scripts/build-release.ps1` refuses to run outside Actions unless `-AllowLocal` is passed. Security-related changes in this fork are described in [`docs/SECURITY_HARDENING.md`](docs/SECURITY_HARDENING.md).
 
 <details>
 <summary>CLI commands (<code>frame-tools</code>) &amp; Workspace Layout</summary>
