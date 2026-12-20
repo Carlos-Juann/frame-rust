@@ -33,7 +33,7 @@ use crate::monitor::{
     enumerate_monitors,
 };
 use crate::pause::{
-    PausePolicy, PauseReason, evaluate_app_rule_mute, evaluate_pause_states,
+    PausePolicy, PauseReason, evaluate_app_rule_mute, evaluate_fps_cap, evaluate_pause_states,
     sample_live_pause_signals,
 };
 use crate::raii::{
@@ -89,6 +89,9 @@ pub struct HostFrameEvents {
     /// `true` if a user-defined per-app rule requests muting audio while the current foreground
     /// application is active.
     pub app_rule_mute: bool,
+    /// Frame-rate cap (FPS) that render loops should apply right now (battery "eco mode"), or
+    /// `None` when rendering at the configured target rate.
+    pub fps_cap: Option<u32>,
     /// `true` if `WM_QUIT` was received.
     pub quit_requested: bool,
 }
@@ -152,6 +155,7 @@ pub struct DesktopHost {
     last_cursor: Option<CursorSnapshot>,
     last_pause_states: Arc<HashMap<String, PauseReason>>,
     last_app_rule_mute: bool,
+    last_fps_cap: Option<u32>,
 }
 
 impl DesktopHost {
@@ -270,6 +274,7 @@ impl DesktopHost {
             last_cursor: None,
             last_pause_states: Arc::new(HashMap::new()),
             last_app_rule_mute: false,
+            last_fps_cap: None,
         };
         host.refresh_pause_states();
         Ok(host)
@@ -385,6 +390,7 @@ impl DesktopHost {
         }
         out.pause_states = Arc::clone(&self.last_pause_states);
         out.app_rule_mute = self.last_app_rule_mute;
+        out.fps_cap = self.last_fps_cap;
 
         Ok(out)
     }
@@ -473,6 +479,7 @@ impl DesktopHost {
         let evaluated =
             evaluate_pause_states(&self.monitors_cache, &signals, &self.config.pause_policy);
         self.last_app_rule_mute = evaluate_app_rule_mute(&signals, &self.config.pause_policy);
+        self.last_fps_cap = evaluate_fps_cap(&signals, &self.config.pause_policy);
 
         let unchanged = evaluated.len() == self.last_pause_states.len()
             && evaluated

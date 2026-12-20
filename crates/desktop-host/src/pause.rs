@@ -1,5 +1,6 @@
 //! Power-efficiency pause/throttle detection: per-monitor fullscreen apps,
-//! Windows Battery Saver, and locked desktop sessions.
+//! Windows Battery Saver, locked desktop sessions, Remote Desktop (RDP) sessions, and an
+//! optional frame-rate cap ("eco mode") while running on battery power.
 
 use std::collections::HashSet;
 use std::mem::size_of;
@@ -20,9 +21,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetLayeredWindowAttributes, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    LWA_ALPHA, SM_REMOTESESSION, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -73,6 +75,13 @@ pub struct PausePolicy {
     pub pause_on_battery: bool,
     /// Pause rendering when the user session is locked (`Win+L`).
     pub pause_on_session_lock: bool,
+    /// Pause rendering while this session is displayed through Remote Desktop (RDP), where a
+    /// live wallpaper only wastes CPU/GPU and remote bandwidth.
+    pub pause_on_remote_session: bool,
+    /// Frame-rate cap (FPS) applied while running on battery power ("eco mode").
+    /// `0` disables the cap. It has no effect when `pause_on_battery` is enabled, because that
+    /// already pauses rendering on battery.
+    pub battery_eco_fps: u32,
     /// Pixel tolerance when checking if a borderless window covers a monitor.
     pub fullscreen_tolerance_px: i32,
     /// Optional per-application foreground overrides (`Pause` / `KeepRunning` / `Mute`).
@@ -88,6 +97,8 @@ impl Default for PausePolicy {
             pause_on_battery_saver: true,
             pause_on_battery: false,
             pause_on_session_lock: true,
+            pause_on_remote_session: true,
+            battery_eco_fps: 0,
             fullscreen_tolerance_px: 2,
             app_rules: Vec::new(),
         }
@@ -105,6 +116,8 @@ impl PausePolicy {
             pause_on_battery_saver: false,
             pause_on_battery: false,
             pause_on_session_lock: false,
+            pause_on_remote_session: false,
+            battery_eco_fps: 0,
             fullscreen_tolerance_px: 2,
             app_rules: Vec::new(),
         }
@@ -118,6 +131,8 @@ pub enum PauseReason {
     Active,
     /// Windows session is locked.
     SessionLocked,
+    /// The session is being displayed through Remote Desktop (RDP).
+    RemoteSession,
     /// Windows Battery Saver is enabled.
     BatterySaver,
     /// Laptop is running on battery power (`ACLineStatus == 0`).
@@ -145,6 +160,8 @@ impl PauseReason {
 pub struct PauseSignals {
     /// Whether the Windows session is locked.
     pub session_locked: bool,
+    /// Whether this session is currently displayed through Remote Desktop (`SM_REMOTESESSION`).
+    pub remote_session: bool,
     /// Whether Windows Battery Saver is active.
     pub battery_saver_active: bool,
     /// Whether the system is running on laptop battery power (`ACLineStatus == 0`).
@@ -178,6 +195,17 @@ pub fn evaluate_app_rule_mute(signals: &PauseSignals, policy: &PausePolicy) -> b
     )
 }
 
+/// Returns the frame-rate cap (FPS) that render loops should apply right now, if any.
+///
+/// The cap ("eco mode") is active only while running on battery power, when
+/// `PausePolicy::battery_eco_fps` is non-zero, and when `pause_on_battery` is disabled (if it is
+/// enabled, rendering is already paused on battery and a cap would be meaningless).
+#[must_use]
+pub fn evaluate_fps_cap(signals: &PauseSignals, policy: &PausePolicy) -> Option<u32> {
+    (policy.battery_eco_fps > 0 && signals.on_battery_power && !policy.pause_on_battery)
+        .then_some(policy.battery_eco_fps)
+}
+
 /// Evaluates per-monitor `PauseReason` from collected `PauseSignals` and `PausePolicy`.
 #[must_use]
 pub fn evaluate_pause_states(
@@ -189,6 +217,13 @@ pub fn evaluate_pause_states(
         return monitors
             .iter()
             .map(|m| (m.device_name.clone(), PauseReason::SessionLocked))
+            .collect();
+    }
+
+    if policy.pause_on_remote_session && signals.remote_session {
+        return monitors
+            .iter()
+            .map(|m| (m.device_name.clone(), PauseReason::RemoteSession))
             .collect();
     }
 
@@ -318,6 +353,14 @@ pub fn query_on_battery_power() -> bool {
     query_power_flags().1
 }
 
+/// Queries whether this process's session is currently displayed through Remote Desktop (RDP)
+/// via `GetSystemMetrics(SM_REMOTESESSION)`.
+#[must_use]
+pub fn query_remote_session() -> bool {
+    // SAFETY: `GetSystemMetrics` is a pure read-only query with no pointer arguments.
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
 /// RAII wrapper around a Win32 process `HANDLE` ensuring `CloseHandle` runs on drop.
 struct OwnedProcessHandle(HANDLE);
 
@@ -402,6 +445,7 @@ pub fn sample_live_pause_signals(
 
     PauseSignals {
         session_locked,
+        remote_session: query_remote_session(),
         battery_saver_active,
         on_battery_power,
         exclusive_fullscreen,
@@ -689,6 +733,7 @@ mod tests {
         ];
         let signals = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -709,6 +754,7 @@ mod tests {
         ];
         let signals = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -740,6 +786,7 @@ mod tests {
         ];
         let battery = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: true,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -752,6 +799,7 @@ mod tests {
 
         let on_batt_signals = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: true,
             exclusive_fullscreen: false,
@@ -772,6 +820,7 @@ mod tests {
 
         let locked = PauseSignals {
             session_locked: true,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -806,6 +855,7 @@ mod tests {
 
         let obs = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -821,6 +871,7 @@ mod tests {
 
         let chrome_max = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -835,6 +886,7 @@ mod tests {
 
         let vlc = PauseSignals {
             session_locked: false,
+            remote_session: false,
             battery_saver_active: false,
             on_battery_power: false,
             exclusive_fullscreen: false,
@@ -847,5 +899,110 @@ mod tests {
             PauseReason::Active
         );
         assert!(evaluate_app_rule_mute(&vlc, &policy));
+    }
+
+    fn idle_signals() -> PauseSignals {
+        PauseSignals {
+            session_locked: false,
+            remote_session: false,
+            battery_saver_active: false,
+            on_battery_power: false,
+            exclusive_fullscreen: false,
+            foreground_window: None,
+            foreground_exe: None,
+            maximized_monitors: vec![],
+        }
+    }
+
+    #[test]
+    fn remote_session_pauses_all_monitors_when_enabled() {
+        let monitors = vec![
+            mon("DISPLAY1", 1, PixelRect::new(0, 0, 1920, 1080)),
+            mon("DISPLAY2", 2, PixelRect::new(1920, 0, 3840, 1080)),
+        ];
+        let rdp = PauseSignals {
+            remote_session: true,
+            ..idle_signals()
+        };
+        let states = evaluate_pause_states(&monitors, &rdp, &PausePolicy::default());
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().all(|(_, r)| *r == PauseReason::RemoteSession));
+        assert!(states.iter().all(|(_, r)| r.is_paused()));
+    }
+
+    #[test]
+    fn remote_session_is_ignored_when_policy_disables_it() {
+        let monitors = vec![mon("DISPLAY1", 1, PixelRect::new(0, 0, 1920, 1080))];
+        let rdp = PauseSignals {
+            remote_session: true,
+            ..idle_signals()
+        };
+        let policy = PausePolicy {
+            pause_on_remote_session: false,
+            ..PausePolicy::default()
+        };
+        let states = evaluate_pause_states(&monitors, &rdp, &policy);
+        assert_eq!(states[0].1, PauseReason::Active);
+        let states = evaluate_pause_states(&monitors, &rdp, &PausePolicy::disabled());
+        assert_eq!(states[0].1, PauseReason::Active);
+    }
+
+    #[test]
+    fn session_lock_takes_precedence_over_remote_session() {
+        let monitors = vec![mon("DISPLAY1", 1, PixelRect::new(0, 0, 1920, 1080))];
+        let both = PauseSignals {
+            session_locked: true,
+            remote_session: true,
+            ..idle_signals()
+        };
+        let states = evaluate_pause_states(&monitors, &both, &PausePolicy::default());
+        assert_eq!(states[0].1, PauseReason::SessionLocked);
+    }
+
+    #[test]
+    fn fps_cap_applies_only_on_battery_with_eco_enabled() {
+        let on_batt = PauseSignals {
+            on_battery_power: true,
+            ..idle_signals()
+        };
+        let eco = PausePolicy {
+            battery_eco_fps: 15,
+            ..PausePolicy::default()
+        };
+        assert_eq!(evaluate_fps_cap(&on_batt, &eco), Some(15));
+        // On AC power the cap is not applied.
+        assert_eq!(evaluate_fps_cap(&idle_signals(), &eco), None);
+        // Eco disabled (`0`) never caps, even on battery.
+        assert_eq!(evaluate_fps_cap(&on_batt, &PausePolicy::default()), None);
+        assert_eq!(evaluate_fps_cap(&on_batt, &PausePolicy::disabled()), None);
+    }
+
+    #[test]
+    fn fps_cap_is_skipped_when_pause_on_battery_is_enabled() {
+        let on_batt = PauseSignals {
+            on_battery_power: true,
+            ..idle_signals()
+        };
+        let policy = PausePolicy {
+            pause_on_battery: true,
+            battery_eco_fps: 15,
+            ..PausePolicy::default()
+        };
+        assert_eq!(evaluate_fps_cap(&on_batt, &policy), None);
+    }
+
+    #[test]
+    fn eco_mode_does_not_pause_rendering_on_battery() {
+        let monitors = vec![mon("DISPLAY1", 1, PixelRect::new(0, 0, 1920, 1080))];
+        let on_batt = PauseSignals {
+            on_battery_power: true,
+            ..idle_signals()
+        };
+        let eco = PausePolicy {
+            battery_eco_fps: 15,
+            ..PausePolicy::default()
+        };
+        let states = evaluate_pause_states(&monitors, &on_batt, &eco);
+        assert_eq!(states[0].1, PauseReason::Active);
     }
 }

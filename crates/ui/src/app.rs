@@ -1528,6 +1528,8 @@ impl UiApp {
                 pause_on_maximized,
                 pause_on_battery_saver,
                 pause_on_battery,
+                pause_on_remote_session,
+                battery_eco_fps,
                 mute_on_other_audio,
                 display_mode,
                 default_monitor,
@@ -1574,6 +1576,12 @@ impl UiApp {
                 self.settings.pause_on_battery_saver = pause_on_battery_saver;
                 if let Some(pb) = pause_on_battery {
                     self.settings.pause_on_battery = pb;
+                }
+                if let Some(rdp) = pause_on_remote_session {
+                    self.settings.pause_on_remote_session = rdp;
+                }
+                if let Some(eco) = battery_eco_fps {
+                    self.settings.battery_eco_fps = eco;
                 }
                 if let Some(mo) = mute_on_other_audio {
                     self.settings.mute_on_other_audio = mo;

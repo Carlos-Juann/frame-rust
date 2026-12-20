@@ -559,7 +559,6 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         host.pause_states(),
     );
 
-    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
     let pause_poll_interval = Duration::from_millis(500);
     let start = Instant::now();
     let mut last_pause_check = Instant::now();
@@ -628,6 +627,8 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         }
         rendered_frames += 1;
 
+        // Battery eco mode may lower the frame rate while running on battery power.
+        let frame_interval = effective_frame_interval(fps, events.fps_cap);
         let spent = frame_start.elapsed();
         if let Some(remaining) = frame_interval.checked_sub(spent) {
             let wait_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
@@ -645,6 +646,13 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
         start.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+/// Frame interval for the configured target `fps`, lowered to the battery eco `fps_cap` when the
+/// host reports one. A cap above the target never raises the frame rate.
+pub(crate) fn effective_frame_interval(fps: u64, fps_cap: Option<u32>) -> Duration {
+    let effective = fps_cap.map_or(fps, |cap| fps.min(u64::from(cap))).max(1);
+    Duration::from_secs_f64(1.0 / effective as f64)
 }
 
 pub(crate) fn build_pause_policy(
@@ -668,6 +676,8 @@ pub(crate) fn build_pause_policy(
         pause_on_maximized: settings.pause_on_maximized,
         pause_on_battery_saver: settings.pause_on_battery_saver,
         pause_on_battery: settings.pause_on_battery,
+        pause_on_remote_session: settings.pause_on_remote_session,
+        battery_eco_fps: settings.battery_eco_fps,
         fullscreen_scope,
         app_rules,
         ..PausePolicy::default()
@@ -1344,5 +1354,24 @@ mod tests {
         assert_eq!(parse_str_flag(&args, "--presentation"), Some("hwnd"));
         assert!(has_flag(&args, "--synthetic"));
         assert!(!has_flag(&args, "--missing"));
+    }
+
+    #[test]
+    fn eco_cap_lowers_but_never_raises_the_frame_rate() {
+        assert_eq!(
+            effective_frame_interval(30, None),
+            Duration::from_secs_f64(1.0 / 30.0)
+        );
+        assert_eq!(
+            effective_frame_interval(30, Some(15)),
+            Duration::from_secs_f64(1.0 / 15.0)
+        );
+        // A cap above the target keeps the target.
+        assert_eq!(
+            effective_frame_interval(24, Some(60)),
+            Duration::from_secs_f64(1.0 / 24.0)
+        );
+        // Degenerate zero values never divide by zero.
+        assert_eq!(effective_frame_interval(0, None), Duration::from_secs(1));
     }
 }

@@ -157,6 +157,12 @@ pub enum UiRequest {
         /// Pause whenever running on laptop battery power.
         #[serde(default)]
         pause_on_battery: Option<bool>,
+        /// Pause while the session is displayed through Remote Desktop (RDP).
+        #[serde(default)]
+        pause_on_remote_session: Option<bool>,
+        /// Battery eco mode: FPS cap while on battery power (`0` = off).
+        #[serde(default)]
+        battery_eco_fps: Option<u32>,
         /// Automatically mute wallpaper audio when another application plays audio.
         #[serde(default)]
         mute_on_other_audio: Option<bool>,
@@ -495,6 +501,10 @@ pub struct UiSettingsDto {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power.
     pub pause_on_battery: bool,
+    /// Pause while the session is displayed through Remote Desktop (RDP).
+    pub pause_on_remote_session: bool,
+    /// Battery eco mode: FPS cap while on battery power (`0` = off).
+    pub battery_eco_fps: u32,
     /// Automatically mute wallpaper audio when another app is playing sound.
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, `"span"`).
@@ -550,6 +560,8 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_maximized: s.pause_on_maximized,
             pause_on_battery_saver: s.pause_on_battery_saver,
             pause_on_battery: s.pause_on_battery,
+            pause_on_remote_session: s.pause_on_remote_session,
+            battery_eco_fps: s.battery_eco_fps,
             mute_on_other_audio: s.mute_on_other_audio,
             display_mode: s.display_mode.clone(),
             default_monitor: s.resolved_default_monitor().to_string(),

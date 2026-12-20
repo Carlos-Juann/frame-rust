@@ -2196,6 +2196,16 @@
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
     const pauseBatteryEl = document.getElementById("set-pause-battery");
     if (pauseBatteryEl) pauseBatteryEl.checked = Boolean(state.settings.pauseOnBattery);
+    const pauseRemoteEl = document.getElementById("set-pause-remote");
+    if (pauseRemoteEl) pauseRemoteEl.checked = state.settings.pauseOnRemoteSession !== false;
+    const ecoFpsEl = document.getElementById("set-eco-fps");
+    if (ecoFpsEl) {
+      const eco = String(Number(state.settings.batteryEcoFps) || 0);
+      if (!Array.from(ecoFpsEl.options).some((o) => o.value === eco)) {
+        ecoFpsEl.add(new Option(eco + " FPS", eco));
+      }
+      ecoFpsEl.value = eco;
+    }
     const muteOtherEl = document.getElementById("set-mute-other-audio");
     if (muteOtherEl) muteOtherEl.checked = Boolean(state.settings.muteOnOtherAudio);
     const hotkeysEl = document.getElementById("set-global-hotkeys");
@@ -3267,6 +3277,8 @@
         pause_on_maximized: document.getElementById("set-pause-max").checked,
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         pause_on_battery: document.getElementById("set-pause-battery").checked,
+        pause_on_remote_session: document.getElementById("set-pause-remote").checked,
+        battery_eco_fps: Number(document.getElementById("set-eco-fps").value) || 0,
         mute_on_other_audio: document.getElementById("set-mute-other-audio").checked,
         default_monitor: (document.getElementById("set-default-monitor") && document.getElementById("set-default-monitor").value) || "default",
         global_hotkeys_enabled: document.getElementById("set-global-hotkeys").checked,

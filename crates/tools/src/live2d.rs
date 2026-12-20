@@ -397,7 +397,6 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     }
     frame_desktop_host::lower_process_priority_below_normal();
 
-    let frame_period = Duration::from_secs_f64(1.0 / f64::from(fps));
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now() - pause_poll_interval;
     let mut last_step = Instant::now();
@@ -500,6 +499,8 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         };
 
         let now = Instant::now();
+        // Battery eco mode may lower the frame rate while running on battery power.
+        let frame_period = crate::effective_frame_interval(u64::from(fps), ev.fps_cap);
         next_frame = (next_frame + frame_period).max(now);
 
         // Feed smooth cursor tracking & click hit-area triggers (borrow without cloning).

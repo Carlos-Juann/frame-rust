@@ -132,6 +132,12 @@ pub struct AppSettings {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power (`ACLineStatus == 0`), even without Battery Saver.
     pub pause_on_battery: bool,
+    /// Pause while the session is displayed through Remote Desktop (RDP) (default `true`).
+    pub pause_on_remote_session: bool,
+    /// Battery "eco mode": FPS cap applied while running on battery power (`0` = off, otherwise
+    /// `5..=60`). Ignored when `pause_on_battery` is enabled. Applies to scene, Live2D and color
+    /// wallpapers; video and web wallpapers keep their own pacing.
+    pub battery_eco_fps: u32,
     /// Automatically mute wallpaper audio whenever another application is actively playing sound.
     pub mute_on_other_audio: bool,
     /// Multi-monitor layout mode (`"per_monitor"`, `"clone"`, or `"span"`).
@@ -213,6 +219,8 @@ impl Default for AppSettings {
             pause_on_maximized: true,
             pause_on_battery_saver: true,
             pause_on_battery: false,
+            pause_on_remote_session: true,
+            battery_eco_fps: 0,
             mute_on_other_audio: false,
             display_mode: "per_monitor".to_string(),
             default_monitor: "default".to_string(),
@@ -506,6 +514,9 @@ impl AppSettings {
     /// Clamps numeric fields and normalizes quality/shadow strings into valid ranges.
     pub fn sanitize(&mut self) {
         self.target_fps = self.target_fps.clamp(1, 240);
+        if self.battery_eco_fps != 0 {
+            self.battery_eco_fps = self.battery_eco_fps.clamp(5, 60);
+        }
         self.render_scale_percent = self.render_scale_percent.clamp(50, 100);
         self.particle_density_percent = self.particle_density_percent.clamp(25, 100);
         let qp = self.quality_preset.to_ascii_lowercase();
@@ -732,5 +743,30 @@ mod tests {
         let explicit = cfg.explicit_display_override_for_path(wp).unwrap();
         assert_eq!(explicit.alignment, "cover");
         assert!((explicit.playback_speed - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn power_settings_default_safely_when_loading_older_files() {
+        let cfg: AppSettings =
+            serde_json::from_str(r#"{"target_fps": 45}"#).expect("older settings file");
+        assert_eq!(cfg.target_fps, 45);
+        assert!(cfg.pause_on_remote_session);
+        assert_eq!(cfg.battery_eco_fps, 0);
+    }
+
+    #[test]
+    fn sanitize_clamps_battery_eco_fps_but_keeps_zero_as_off() {
+        let mut cfg = AppSettings {
+            battery_eco_fps: 1,
+            ..AppSettings::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.battery_eco_fps, 5);
+        cfg.battery_eco_fps = 500;
+        cfg.sanitize();
+        assert_eq!(cfg.battery_eco_fps, 60);
+        cfg.battery_eco_fps = 0;
+        cfg.sanitize();
+        assert_eq!(cfg.battery_eco_fps, 0);
     }
 }
