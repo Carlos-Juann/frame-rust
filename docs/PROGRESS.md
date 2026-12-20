@@ -1,7 +1,7 @@
 # Project Progress
 
 ## Current Phase
-- **`v2.1.0` Release Ready** — Native Live2D Cubism 3/4/5 support (with `.zip`/`.7z` auto-import, auto-preview, smooth idle/LookAt, zero-ghosting `Pose3`, studio/custom backdrop, CPU atlas drop + working-set trim, drift-free frame pacing), Windows 11 native Setup & Import UI polish, and end-user `README.md`.
+- **`v2.3.1` Released** — Fixed scaled `composelayer` black screen (#4) and alpha-weighted hardware blend modes (`screen`/`multiply`/`lighten`/`darken`, #5), local video preview thumbnails (#2), persistent global Default Display (#3), deep CPU/GPU/RAM optimization pass, native Live2D Cubism 3/4/5 support, UI/tray polish, and pinned/attested release pipeline (`main`).
 
 ## Completed
   - **Native Live2D Cubism 3/4/5 Support (`crates/render/src/live2d.rs`, `crates/scene/src/{project,library}.rs`, `crates/tools/src/{live2d,main,phase5}.rs`, `crates/ui/src/{ipc,window,app}.rs`, `crates/ui/assets/{app.js,index.html}`)**:
@@ -199,8 +199,9 @@
   - **On-Demand Real-Time 3D Shadow Maps (`ShadowMapPass`, `FRAME_SHADOW_MAP`)**: Added `SceneObject::castshadow`, single-pass dynamic-offset `1024×1024` `Rgba16Float`+`Depth32Float` shadow map rendering for primary shadow-casting 3D lights, and 9-tap PCF soft shadow sampling in `CLEAN_ROOM_LIGHTING_V1_GLSL` (`g_ShadowMatrix` + `g_Texture7`). Zero VRAM overhead when no shadow-casting lights are active.
 
 ## Next Up
-1. Gather real-world user feedback on `v1.0.5` across diverse hardware and Workshop wallpapers.
-2. Package & publish next release when requested by the owner.
+1. **Wallpaper Engine Playlist Import** (requested by Reddit user): parse WE `config.json` (`<user>.general.playlists` and active monitor `wallpaperconfig.selectedwallpapers.*.playlist`), match item paths (`scene.pkg` / `project.json` / media / folder + Workshop ID fallback) to our library, carry over rotation delay & shuffle settings, and add a 1-click **Import from Wallpaper Engine** button in the Playlists UI.
+2. Gather real-world user feedback on `v2.3.1` across diverse hardware and Workshop wallpapers.
+3. Package & publish next release when requested by the owner.
 
 ## Known Bugs & Open Risks
 - No deferred graphics features remain; all planned Scene, Video, Web, Application, Audio, SceneScript, Particle, Puppet (including `puppettexturechannels`), 3D PBR/Shadow Atlas, and `SCENESSAO` pipelines are implemented.
