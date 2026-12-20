@@ -130,6 +130,15 @@ pub struct ParticleChild {
     /// Attachment type (`"eventfollow"`, `"static"`, ...).
     #[serde(rename = "type", default, deserialize_with = "crate::flex::opt_string")]
     pub child_type: Option<String>,
+    /// Local child origin offset `"x y z"`.
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub origin: Option<String>,
+    /// Local child scale `"x y z"`.
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub scale: Option<String>,
+    /// Local child Euler angles `"x y z"`.
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub angles: Option<String>,
     /// Maximum child particle count.
     #[serde(default, deserialize_with = "crate::flex::opt_u32")]
     pub maxcount: Option<u32>,

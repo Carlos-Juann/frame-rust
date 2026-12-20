@@ -6,7 +6,7 @@
 //! `alphafade`, `sizechange`, `colorchange`, `oscillate*`, `turbulence`, `vortex`),
 //! `sprite` & `spritetrail` renderers, and `.tex` `TEXS` spritesheet frame animation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::mem::size_of;
@@ -555,7 +555,7 @@ impl ParticleCustomShader {
                     cull_mode: None,
                     ..Default::default()
                 },
-                depth_stencil,
+                depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
@@ -916,6 +916,14 @@ struct ParticleSimState {
     last_ubo: Option<[u8; std::mem::size_of::<ParticleUniforms>()]>,
 }
 
+struct ChildParticleLayer {
+    layer: ParticleLayer,
+    local_origin: [f32; 3],
+    local_scale: [f32; 3],
+    local_angles: [f32; 3],
+    last_count: Cell<u32>,
+}
+
 /// Prepared GPU + CPU particle system attached to a `SceneRenderer`.
 pub struct ParticleLayer {
     /// Human-readable layer name.
@@ -978,6 +986,8 @@ pub struct ParticleLayer {
     normal_texture: Option<Arc<GpuTexture>>,
     refract_bg_texture: Option<Arc<GpuTexture>>,
     custom_shader: Option<ParticleCustomShader>,
+    last_self_count: Cell<u32>,
+    children: Vec<ChildParticleLayer>,
 }
 
 impl ParticleLayer {
@@ -1008,6 +1018,66 @@ impl ParticleLayer {
         density_scale: f32,
         seed: u64,
     ) -> Option<(Self, bool)> {
+        Self::load_with_depth(
+            gpu,
+            assets,
+            name,
+            particle_path,
+            origin,
+            scale,
+            angles,
+            parent_transform,
+            parallax_depth,
+            color,
+            brightness,
+            alpha,
+            instance_override,
+            None,
+            user_props,
+            ortho_height,
+            perspective_fov_deg,
+            target_format,
+            depth_stencil,
+            fallback_white,
+            fallback_particle,
+            refract_bg_rt,
+            density_scale,
+            seed,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with_depth(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        name: String,
+        particle_path: &str,
+        origin: [f32; 3],
+        scale: [f32; 3],
+        angles: [f32; 3],
+        parent_transform: [f32; 16],
+        parallax_depth: [f32; 2],
+        color: [f32; 3],
+        brightness: f32,
+        alpha: f32,
+        instance_override: Option<&Value>,
+        child_maxcount_cap: Option<u32>,
+        user_props: &BTreeMap<String, Value>,
+        ortho_height: f32,
+        perspective_fov_deg: f32,
+        target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+        fallback_white: &Arc<GpuTexture>,
+        fallback_particle: &Arc<GpuTexture>,
+        refract_bg_rt: Option<&Arc<GpuTexture>>,
+        density_scale: f32,
+        seed: u64,
+        depth: u8,
+    ) -> Option<(Self, bool)> {
+        if depth > 4 {
+            return None;
+        }
         let json = assets.read_text(particle_path)?;
         let def = ParticleDefinition::parse_str(&json).ok()?;
         let mut ov = ParticleInstanceOverride::from_json(instance_override, user_props);
@@ -1098,7 +1168,10 @@ impl ParticleLayer {
 
         let default_uv_rect = [0.0, 0.0, texture.uv_scale[0], texture.uv_scale[1]];
 
-        let base_max = def.maxcount.unwrap_or(128).clamp(1, 4096) as f32;
+        let raw_base_max = def.maxcount.unwrap_or(128).clamp(1, 4096);
+        let base_max = child_maxcount_cap
+            .map_or(raw_base_max, |cap| raw_base_max.min(cap.clamp(1, 4096)))
+            as f32;
         let max_count = ((base_max * ov.count).round() as usize).clamp(1, 4096);
         let avg_lifetime = def
             .initializer
@@ -1346,7 +1419,7 @@ impl ParticleLayer {
                     cull_mode: None,
                     ..Default::default()
                 },
-                depth_stencil,
+                depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
@@ -1366,6 +1439,77 @@ impl ParticleLayer {
             _ => 0.0,
         };
         let emit_len = emitters.len();
+        // Load static child particle systems (`children: [{ name: "particles/..." }]`),
+        // e.g. `magic_charge_rays.json` under `magic_charge.json` and `snowstormfog.json` under `snowstorm.json`.
+        let mut children = Vec::new();
+        if let Some(child_defs) = def.children.as_ref() {
+            for (ci, child_def) in child_defs.iter().enumerate() {
+                if child_def.name.is_empty() {
+                    continue;
+                }
+                let is_static_child = child_def
+                    .child_type
+                    .as_deref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case("static") || t.is_empty());
+                if !is_static_child {
+                    continue;
+                }
+                let c_origin = child_def
+                    .origin
+                    .as_deref()
+                    .and_then(parse_vec3_str)
+                    .unwrap_or([0.0; 3]);
+                let c_scale = child_def
+                    .scale
+                    .as_deref()
+                    .and_then(parse_vec3_str)
+                    .unwrap_or([1.0; 3]);
+                let c_angles = child_def
+                    .angles
+                    .as_deref()
+                    .and_then(parse_vec3_str)
+                    .unwrap_or([0.0; 3]);
+                let c_seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((ci as u64 + 1).wrapping_mul(1442695040888963407));
+                if let Some((child_layer, _)) = Self::load_with_depth(
+                    gpu,
+                    assets,
+                    format!("{name}::child{ci}"),
+                    &child_def.name,
+                    c_origin,
+                    c_scale,
+                    c_angles,
+                    parent_transform,
+                    parallax_depth,
+                    color,
+                    brightness,
+                    alpha,
+                    instance_override,
+                    child_def.maxcount,
+                    user_props,
+                    ortho_height,
+                    perspective_fov_deg,
+                    target_format,
+                    depth_stencil.clone(),
+                    fallback_white,
+                    fallback_particle,
+                    refract_bg_rt,
+                    density_scale,
+                    c_seed,
+                    depth + 1,
+                ) {
+                    children.push(ChildParticleLayer {
+                        layer: child_layer,
+                        local_origin: c_origin,
+                        local_scale: c_scale,
+                        local_angles: c_angles,
+                        last_count: Cell::new(0),
+                    });
+                }
+            }
+        }
+
         let layer = Self {
             name,
             origin,
@@ -1446,6 +1590,8 @@ impl ParticleLayer {
                 None
             },
             custom_shader,
+            last_self_count: Cell::new(0),
+            children,
         };
 
         // Pre-warm continuous emitters (`rate > 0`) respecting `starttime` (up to 60s so slow
@@ -1477,8 +1623,8 @@ impl ParticleLayer {
     /// Returns `true` when this particle system samples `_rt_FullFrameBuffer` for refraction
     /// (`REFRACT=1`), requiring a scene snapshot copy prior to drawing.
     #[must_use]
-    pub const fn needs_scene_capture(&self) -> bool {
-        self.uses_refract
+    pub fn needs_scene_capture(&self) -> bool {
+        self.uses_refract || self.children.iter().any(|c| c.layer.needs_scene_capture())
     }
 
     /// Spawns a fresh runtime particle instance sharing this template's compiled pipeline and texture
@@ -1606,6 +1752,24 @@ impl ParticleLayer {
                 .custom_shader
                 .as_ref()
                 .map(|cs| cs.clone_for_spawn(gpu, &inst_name, self.max_count)),
+            last_self_count: Cell::new(0),
+            children: self
+                .children
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| ChildParticleLayer {
+                    layer: c.layer.spawn_instance(
+                        gpu,
+                        format!("{inst_name}::child{ci}"),
+                        spawn_time,
+                        seed.wrapping_add(ci as u64 + 1),
+                    ),
+                    local_origin: c.local_origin,
+                    local_scale: c.local_scale,
+                    local_angles: c.local_angles,
+                    last_count: Cell::new(0),
+                })
+                .collect(),
         };
         inst.step_once(0.0, [0.0; 3]);
         inst
@@ -1616,11 +1780,43 @@ impl ParticleLayer {
     /// pointer-locked control point or a custom particle shader that may read `g_PointerPosition`).
     #[must_use]
     pub fn uses_cursor(&self) -> bool {
-        self.custom_shader.is_some() || self.resolved_cps.iter().any(|&(_, lock, _)| lock)
+        self.custom_shader.is_some()
+            || self.resolved_cps.iter().any(|&(_, lock, _)| lock)
+            || self.children.iter().any(|c| c.layer.uses_cursor())
     }
 
-    /// Returns the number of live instances ready to draw.
+    /// Returns the number of live instances ready to draw (including attached static children).
     pub fn update_and_upload(
+        &self,
+        gpu: &GpuContext,
+        frame: &ParticleFrameContext,
+        time_sec: f32,
+    ) -> u32 {
+        let self_count = self.update_and_upload_self(gpu, frame, time_sec);
+        self.last_self_count.set(self_count);
+        let mut total = self_count;
+        for child in &self.children {
+            let local_m = mat4_trs(child.local_origin, child.local_angles, child.local_scale);
+            let child_model = mat4_mul(frame.model, local_m);
+            let child_mvp = mat4_mul(frame.vp, child_model);
+            let child_frame = ParticleFrameContext {
+                mvp: child_mvp,
+                model: child_model,
+                vp: frame.vp,
+                eye_position: frame.eye_position,
+                view_right: frame.view_right,
+                view_up: frame.view_up,
+                view_forward: frame.view_forward,
+                cursor_world: frame.cursor_world,
+            };
+            let c = child.layer.update_and_upload(gpu, &child_frame, time_sec);
+            child.last_count.set(c);
+            total = total.saturating_add(c);
+        }
+        total
+    }
+
+    fn update_and_upload_self(
         &self,
         gpu: &GpuContext,
         frame: &ParticleFrameContext,
@@ -1883,18 +2079,31 @@ impl ParticleLayer {
         if instance_count == 0 {
             return;
         }
-        if let Some(ref custom) = self.custom_shader {
-            rpass.set_pipeline(&custom.pipeline);
-            rpass.set_bind_group(0, &custom.vs_bind_group, &[]);
-            rpass.set_bind_group(1, &custom.fs_bind_group, &[]);
-            rpass.set_vertex_buffer(0, custom.vertex_buffer.slice(..));
-            rpass.draw(0..(instance_count * 6), 0..1);
-            return;
+        let self_count = if self.children.is_empty() {
+            instance_count
+        } else {
+            self.last_self_count.get()
+        };
+        if self_count > 0 {
+            if let Some(ref custom) = self.custom_shader {
+                rpass.set_pipeline(&custom.pipeline);
+                rpass.set_bind_group(0, &custom.vs_bind_group, &[]);
+                rpass.set_bind_group(1, &custom.fs_bind_group, &[]);
+                rpass.set_vertex_buffer(0, custom.vertex_buffer.slice(..));
+                rpass.draw(0..(self_count * 6), 0..1);
+            } else {
+                rpass.set_pipeline(&self.pipeline);
+                rpass.set_bind_group(0, &self.bind_group, &[]);
+                rpass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                rpass.draw(0..6, 0..self_count);
+            }
         }
-        rpass.set_pipeline(&self.pipeline);
-        rpass.set_bind_group(0, &self.bind_group, &[]);
-        rpass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-        rpass.draw(0..6, 0..instance_count);
+        for child in &self.children {
+            let c = child.last_count.get();
+            if c > 0 {
+                child.layer.record_draw(rpass, c);
+            }
+        }
     }
 
     fn advance_by(&self, mut total_dt: f32, cursor_local: [f32; 3]) {
@@ -2010,7 +2219,8 @@ impl ParticleLayer {
                         let t0 = op.get_f32("starttime").unwrap_or(0.0);
                         let t1 = op.get_f32("endtime").unwrap_or(1.0).max(t0 + 1e-4);
                         let v0 = op.get_f32("startvalue").unwrap_or(1.0);
-                        let v1 = op.get_f32("endvalue").unwrap_or(1.0);
+                        // In WE, omitted `endvalue` on `sizechange` defaults to `0.0` (shrink out).
+                        let v1 = op.get_f32("endvalue").unwrap_or(0.0);
                         let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
                         p.size *= v0 + (v1 - v0) * k;
                     }
@@ -2025,25 +2235,35 @@ impl ParticleLayer {
                         }
                     }
                     "oscillatealpha" => {
-                        let freq = op.get_f32("frequencymin").unwrap_or(1.0);
+                        let fmin = op.get_f32("frequencymin").unwrap_or(1.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
                         let smin = op.get_f32("scalemin").unwrap_or(0.0);
                         let smax = op.get_f32("scalemax").unwrap_or(1.0);
-                        let wave = 0.5 + 0.5 * (sim_time * freq * TAU + p.seed * TAU).sin();
+                        let freq = fmin + (fmax - fmin) * (p.seed * 7.13).fract();
+                        let wave = 0.5 + 0.5 * (sim_time * freq + p.seed * TAU).sin();
                         p.alpha *= smin + (smax - smin) * wave;
                     }
                     "oscillatesize" => {
-                        let freq = op.get_f32("frequencymin").unwrap_or(1.0);
+                        let fmin = op.get_f32("frequencymin").unwrap_or(1.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
                         let smin = op.get_f32("scalemin").unwrap_or(0.8);
                         let smax = op.get_f32("scalemax").unwrap_or(1.2);
-                        let wave = 0.5 + 0.5 * (sim_time * freq * TAU + p.seed * TAU).sin();
+                        let freq = fmin + (fmax - fmin) * (p.seed * 11.37).fract();
+                        let wave = 0.5 + 0.5 * (sim_time * freq + p.seed * TAU).sin();
                         p.size *= smin + (smax - smin) * wave;
                     }
                     "oscillateposition" => {
-                        let freq = op.get_f32("frequencymin").unwrap_or(0.5);
-                        let scale = op.get_f32("scalemin").unwrap_or(20.0);
-                        let t = sim_time * freq * TAU + p.seed * TAU;
-                        p.pos[0] += t.cos() * scale * dt;
-                        p.pos[1] += (t * 0.7).sin() * scale * dt;
+                        let fmin = op.get_f32("frequencymin").unwrap_or(0.5);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
+                        let smin = op.get_f32("scalemin").unwrap_or(10.0);
+                        let smax = op.get_f32("scalemax").unwrap_or(smin).max(smin);
+                        let mask = op.get_vec3("mask").unwrap_or([1.0, 1.0, 0.0]);
+                        let freq = fmin + (fmax - fmin) * (p.seed * 5.71).fract();
+                        let scale = smin + (smax - smin) * (p.seed * 13.19).fract();
+                        let t = sim_time * freq + p.seed * TAU;
+                        p.pos[0] += t.cos() * scale * mask[0] * dt;
+                        p.pos[1] += (t * 0.7).sin() * scale * mask[1] * dt;
+                        p.pos[2] += (t * 0.5).cos() * scale * mask[2] * dt;
                     }
                     "turbulence" => {
                         let speed = op.get_f32("speedmin").unwrap_or(50.0);
@@ -2222,41 +2442,54 @@ impl ParticleLayer {
         let mut ang_vel_z = 0.0f32;
 
         for init in &self.initializers {
+            let exp = init.get_f32("exponent").unwrap_or(1.0).max(0.01);
             match init.name.as_str() {
                 "lifetimerandom" => {
                     let lo = init.get_f32("min").unwrap_or(1.0);
                     let hi = init.get_f32("max").unwrap_or(lo);
-                    lifetime = rng.range(lo, hi).max(0.05);
+                    lifetime = rng_exp_range(rng, lo, hi, exp).max(0.05);
                 }
                 "sizerandom" => {
                     let lo = init.get_f32("min").unwrap_or(20.0);
                     let hi = init.get_f32("max").unwrap_or(lo);
-                    size = rng.range(lo, hi).max(1e-4);
+                    size = rng_exp_range(rng, lo, hi, exp).max(1e-4);
                 }
                 "alpharandom" => {
                     let lo = init.get_f32("min").unwrap_or(0.0);
                     let hi = init.get_f32("max").unwrap_or(1.0);
-                    alpha = rng.range(lo, hi).clamp(0.0, 1.0);
+                    alpha = rng_exp_range(rng, lo, hi, exp).clamp(0.0, 1.0);
                 }
                 "colorrandom" => {
                     let c0 = init.get_color_rgb("min").unwrap_or([1.0; 3]);
                     let c1 = init.get_color_rgb("max").unwrap_or(c0);
-                    let k = rng.f01();
+                    let k = rng.f01().powf(exp);
                     for i in 0..3 {
                         color[i] = c0[i] + (c1[i] - c0[i]) * k;
                     }
+                }
+                "hsvcolorrandom" => {
+                    let h0 = init.get_f32("huemin").unwrap_or(0.0);
+                    let h1 = init.get_f32("huemax").unwrap_or(1.0).max(h0);
+                    let s0 = init.get_f32("saturationmin").unwrap_or(0.0);
+                    let s1 = init.get_f32("saturationmax").unwrap_or(1.0).max(s0);
+                    let v0 = init.get_f32("valuemin").unwrap_or(0.0);
+                    let v1 = init.get_f32("valuemax").unwrap_or(1.0).max(v0);
+                    let h = rng_exp_range(rng, h0, h1, exp).rem_euclid(1.0);
+                    let s = rng_exp_range(rng, s0, s1, exp).clamp(0.0, 1.0);
+                    let v = rng_exp_range(rng, v0, v1, exp).clamp(0.0, 1.0);
+                    color = hsv_to_rgb(h, s, v);
                 }
                 "velocityrandom" => {
                     let v0 = init.get_vec3("min").unwrap_or([0.0; 3]);
                     let v1 = init.get_vec3("max").unwrap_or(v0);
                     for i in 0..3 {
-                        vel[i] += rng.range(v0[i], v1[i]);
+                        vel[i] += rng_exp_range(rng, v0[i], v1[i], exp);
                     }
                 }
                 "turbulentvelocityrandom" => {
                     let smin = init.get_f32("speedmin").unwrap_or(20.0);
                     let smax = init.get_f32("speedmax").unwrap_or(smin);
-                    let spd = rng.range(smin, smax);
+                    let spd = rng_exp_range(rng, smin, smax, exp);
                     let ang = rng.range(0.0, TAU);
                     vel[0] += ang.cos() * spd;
                     vel[1] += ang.sin() * spd;
@@ -2264,19 +2497,26 @@ impl ParticleLayer {
                 "rotationrandom" => {
                     let lo = init.get_vec3("min").map_or(0.0, |v| v[2]);
                     let hi = init.get_vec3("max").map_or(TAU, |v| v[2]);
-                    rot_z = rng.range(lo, hi);
+                    rot_z = rng_exp_range(rng, lo, hi, exp);
                 }
                 "angularvelocityrandom" => {
                     let v0 = init.get_vec3("min").map_or(0.0, |v| v[2]);
                     let v1 = init.get_vec3("max").map_or(v0, |v| v[2]);
-                    ang_vel_z = rng.range(v0, v1);
+                    ang_vel_z = rng_exp_range(rng, v0, v1, exp);
                 }
                 _ => {}
             }
         }
 
         if let Some(ov_c) = self.color_override {
-            color = ov_c;
+            // Preserve the preset's relative brightness (e.g. dimmed `magic_charge_rays` at ~0.55)
+            // while replacing the hue with `instanceoverride.colorn`.
+            let base_peak = color[0].max(color[1]).max(color[2]).clamp(0.0, 1.0);
+            color = [
+                ov_c[0] * base_peak,
+                ov_c[1] * base_peak,
+                ov_c[2] * base_peak,
+            ];
         }
         lifetime = (lifetime * self.lifetime_mult).max(0.05);
         size = (size * self.size_mult).max(1e-4);
@@ -2393,5 +2633,105 @@ fn particle_blend_state(blending: Option<&str>) -> wgpu::BlendState {
             alpha: wgpu::BlendComponent::OVER,
         },
         _ => wgpu::BlendState::ALPHA_BLENDING,
+    }
+}
+
+fn rng_exp_range(rng: &mut FastRng, lo: f32, hi: f32, exponent: f32) -> f32 {
+    let u = rng.f01().powf(exponent);
+    lo + (hi - lo) * u
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h6 < 1.0 {
+        (c, x, 0.0)
+    } else if h6 < 2.0 {
+        (x, c, 0.0)
+    } else if h6 < 3.0 {
+        (0.0, c, x)
+    } else if h6 < 4.0 {
+        (0.0, x, c)
+    } else if h6 < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [r + m, g + m, b + m]
+}
+
+fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
+        }
+    }
+    out
+}
+
+fn mat4_trs(origin: [f32; 3], angles: [f32; 3], scale: [f32; 3]) -> [f32; 16] {
+    let (sx, cx) = angles[0].sin_cos();
+    let (sy, cy) = angles[1].sin_cos();
+    let (sz, cz) = angles[2].sin_cos();
+    // Standard column-major T * Rz * Ry * Rx * S.
+    let r00 = cz * cy;
+    let r10 = sz * cy;
+    let r20 = -sy;
+    let r01 = cz * sy * sx - sz * cx;
+    let r11 = sz * sy * sx + cz * cx;
+    let r21 = cy * sx;
+    let r02 = cz * sy * cx + sz * sx;
+    let r12 = sz * sy * cx - cz * sx;
+    let r22 = cy * cx;
+    [
+        r00 * scale[0],
+        r10 * scale[0],
+        r20 * scale[0],
+        0.0,
+        r01 * scale[1],
+        r11 * scale[1],
+        r21 * scale[1],
+        0.0,
+        r02 * scale[2],
+        r12 * scale[2],
+        r22 * scale[2],
+        0.0,
+        origin[0],
+        origin[1],
+        origin[2],
+        1.0,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsv_to_rgb_and_exp_range_produce_expected_distributions() {
+        let red = hsv_to_rgb(0.0, 1.0, 1.0);
+        assert!((red[0] - 1.0).abs() < 1e-5 && red[1].abs() < 1e-5 && red[2].abs() < 1e-5);
+        let cyan = hsv_to_rgb(0.5, 1.0, 1.0);
+        assert!(
+            cyan[0].abs() < 1e-5 && (cyan[1] - 1.0).abs() < 1e-5 && (cyan[2] - 1.0).abs() < 1e-5
+        );
+
+        let mut rng = FastRng::new(42);
+        let mut sum_exp5 = 0.0f32;
+        for _ in 0..1000 {
+            sum_exp5 += rng_exp_range(&mut rng, 50.0, 450.0, 5.0);
+        }
+        let avg = sum_exp5 / 1000.0;
+        // E[50 + 400 * U^5] = 50 + 400/6 = 116.7 (much smaller than uniform 250.0).
+        assert!(
+            avg > 90.0 && avg < 150.0,
+            "expected skewed avg ~117, got {avg}"
+        );
     }
 }

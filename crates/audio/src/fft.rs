@@ -96,6 +96,9 @@ pub struct SpectrumAnalyzer {
     scratch_im: [f32; FFT_SIZE],
     smooth_l: [f32; BANDS_PER_CHANNEL],
     smooth_r: [f32; BANDS_PER_CHANNEL],
+    /// Running slow-decay peak for gentle automatic gain control (AGC), matching WE's
+    /// loudness-adaptive audio spectrum feel at low/moderate Windows volume levels.
+    agc_peak: f32,
 }
 
 impl SpectrumAnalyzer {
@@ -138,6 +141,7 @@ impl SpectrumAnalyzer {
             scratch_im: [0.0; FFT_SIZE],
             smooth_l: [0.0; BANDS_PER_CHANNEL],
             smooth_r: [0.0; BANDS_PER_CHANNEL],
+            agc_peak: 0.12,
         }
     }
 
@@ -168,8 +172,39 @@ impl SpectrumAnalyzer {
 
     /// Runs stereo FFT + smoothing and returns the updated [`AudioSpectrumSnapshot`].
     pub fn compute_snapshot(&mut self) -> AudioSpectrumSnapshot {
-        let raw_l = self.analyze_channel(true);
-        let raw_r = self.analyze_channel(false);
+        let mut raw_l = self.analyze_channel(true);
+        let mut raw_r = self.analyze_channel(false);
+
+        let mut frame_raw_peak = 0.0f32;
+        for i in 0..BANDS_PER_CHANNEL {
+            frame_raw_peak = frame_raw_peak.max(raw_l[i]).max(raw_r[i]);
+        }
+
+        // Gentle AGC: lift quiet system audio / soft classical tracks so narrow-range visualizers
+        // (e.g. Simple_Audio_Bars with 0..0.07 bounds) stay clearly reactive at normal volume,
+        // while keeping true silence at exact 0.0 and loud tracks bounded.
+        if frame_raw_peak > 1e-4 {
+            if frame_raw_peak > self.agc_peak {
+                self.agc_peak += (frame_raw_peak - self.agc_peak) * 0.35;
+            } else {
+                self.agc_peak = (self.agc_peak * 0.992).max(0.06);
+            }
+            let agc_gain = (0.85 / self.agc_peak.max(0.06)).clamp(1.0, 12.0);
+            for i in 0..BANDS_PER_CHANNEL {
+                raw_l[i] = (raw_l[i] * agc_gain).powf(0.75).min(2.0);
+                raw_r[i] = (raw_r[i] * agc_gain).powf(0.75).min(2.0);
+                if raw_l[i] < 1e-4 {
+                    raw_l[i] = 0.0;
+                }
+                if raw_r[i] < 1e-4 {
+                    raw_r[i] = 0.0;
+                }
+            }
+        } else {
+            self.agc_peak = (self.agc_peak * 0.99).max(0.08);
+            raw_l = [0.0; BANDS_PER_CHANNEL];
+            raw_r = [0.0; BANDS_PER_CHANNEL];
+        }
 
         let mut peak = 0.0f32;
         for i in 0..BANDS_PER_CHANNEL {
@@ -228,8 +263,8 @@ impl SpectrumAnalyzer {
             let avg_mag = sum_mag / count;
             // Blend RMS/peak with gentle high-frequency perceptual boost matching WE visualizer feel.
             let treble_boost = 1.0 + 1.5 * (band_idx as f32 / (BANDS_PER_CHANNEL - 1) as f32);
-            let val = ((0.6 * max_mag + 0.4 * avg_mag) * treble_boost).powf(0.75);
-            bands[band_idx] = if val < 1e-4 { 0.0 } else { val.min(2.0) };
+            let val = (0.6 * max_mag + 0.4 * avg_mag) * treble_boost;
+            bands[band_idx] = if val < 1e-4 { 0.0 } else { val };
         }
         bands
     }
@@ -345,5 +380,26 @@ mod tests {
             decayed = analyzer.decay_silence();
         }
         assert!(decayed.is_silent(), "expected decay to silence");
+    }
+
+    #[test]
+    fn soft_agc_lifts_quiet_audio_while_preserving_silence() {
+        let sr = 48_000u32;
+        let mut analyzer = SpectrumAnalyzer::new(sr);
+        // Simulate soft music (~3% amplitude, e.g. low Windows volume or celesta).
+        let mut lr = Vec::with_capacity(FFT_SIZE * 2);
+        for n in 0..FFT_SIZE {
+            let t = n as f32 / sr as f32;
+            let s = (TAU * 523.25 * t).sin() * 0.03;
+            lr.push(s);
+            lr.push(s);
+        }
+        analyzer.push_stereo(&lr);
+        let snap = analyzer.compute_snapshot();
+        assert!(
+            snap.peak > 0.25,
+            "soft audio should be lifted by AGC to drive visualizers, got peak={}",
+            snap.peak
+        );
     }
 }

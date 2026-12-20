@@ -8331,8 +8331,12 @@ fn build_layer_effect_passes(
                 blend,
                 wgpu::ColorWrites::ALL,
                 final_depth,
-                None,
-                PassGeometry::LayerQuad,
+                Some("nocull"),
+                if is_compose {
+                    PassGeometry::NdcQuad
+                } else {
+                    PassGeometry::LayerQuad
+                },
                 final_output_target,
                 None,
                 fallback_white,
