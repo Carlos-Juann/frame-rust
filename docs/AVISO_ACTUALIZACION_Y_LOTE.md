@@ -47,9 +47,8 @@ cuando el mensaje es largo.
 
 - Local (Linux): `cargo test -p frame-scene --lib` (tests de `import_batch` y del día del aviso),
   `rustfmt --edition 2024 --check`, `node --check crates/ui/assets/app.js`.
-- Solo CI de Windows puede compilar `frame-ui`/`window.rs` (COM `IFileOpenDialog` con
-  `FOS_ALLOWMULTISELECT`), por lo que fmt + clippy + tests completos quedan pendientes de la
-  ejecución manual del CI.
+- CI de Windows (run 50659976911): fmt + clippy `-D warnings` + `cargo test --workspace` OK, lo que
+  confirma que `frame-ui`/`window.rs` (COM `IFileOpenDialog` con `FOS_ALLOWMULTISELECT`) compila.
 - No probado a mano en Windows.
 
 ## Prueba manual
