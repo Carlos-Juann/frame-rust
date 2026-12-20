@@ -196,8 +196,7 @@ impl Live2DRenderBundle {
         model3_path: &Path,
         clear_color: [f32; 3],
         bg_image: Option<&Path>,
-        alignment: SceneAlignment,
-        justify: frame_scene::JustifyMode,
+        (alignment, justify): (SceneAlignment, frame_scene::JustifyMode),
         mirror: (bool, bool),
     ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
@@ -364,8 +363,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         &model3_path,
         clear_color,
         bg_image.as_deref(),
-        alignment,
-        justify,
+        (alignment, justify),
         mirror,
     )?;
     let title = project
@@ -458,8 +456,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                                 &model3_path,
                                 clear_color,
                                 bg_image.as_deref(),
-                                alignment,
-                                justify,
+                                (alignment, justify),
                                 mirror,
                             )?;
                         }
@@ -574,8 +571,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 &model3_path,
                 clear_color,
                 bg_image.as_deref(),
-                alignment,
-                justify,
+                (alignment, justify),
                 mirror,
             )?;
         }
