@@ -367,6 +367,7 @@ pub struct Live2DRenderer {
     /// Cooldown in seconds before gently fading into the next idle gesture.
     idle_cooldown_sec: f32,
     alignment: SceneAlignment,
+    justify: frame_scene::JustifyMode,
     clear_color: [f32; 3],
     bg_image_size: Option<(u32, u32)>,
     model_bounds: ModelBounds,
@@ -984,6 +985,7 @@ impl Live2DRenderer {
             // gently play the first idle gesture after a brief moment.
             idle_cooldown_sec: 1.5,
             alignment: SceneAlignment::Contain,
+            justify: frame_scene::JustifyMode::Center,
             clear_color,
             bg_image_size,
             model_bounds,
@@ -1045,6 +1047,11 @@ impl Live2DRenderer {
     /// Updates the viewport fit/cover alignment mode.
     pub fn set_alignment(&mut self, alignment: SceneAlignment) {
         self.alignment = alignment;
+    }
+
+    /// Updates the horizontal justification (left / center / right) of the model.
+    pub fn set_justify(&mut self, justify: frame_scene::JustifyMode) {
+        self.justify = justify;
     }
 
     /// Updates cursor tracking (`nx`, `ny` normalized in `[0.0, 1.0]`, top-left origin).
@@ -1201,7 +1208,8 @@ impl Live2DRenderer {
         let vh = viewport_height.max(1);
         self.last_viewport = (vw, vh);
 
-        let mvp = compute_model_mvp(self.model_bounds, vw, vh, self.alignment);
+        let mvp =
+            compute_model_mvp_justified(self.model_bounds, vw, vh, self.alignment, self.justify);
         self.last_mvp = mvp;
 
         let device = gpu.device();
@@ -1923,6 +1931,26 @@ pub fn compute_model_mvp(
     viewport_height: u32,
     alignment: SceneAlignment,
 ) -> [f32; 16] {
+    compute_model_mvp_justified(
+        bounds,
+        viewport_width,
+        viewport_height,
+        alignment,
+        frame_scene::JustifyMode::Center,
+    )
+}
+
+/// Like [`compute_model_mvp`], but with the model pushed against the left or right edge of the
+/// screen (`justify`): the empty bars of `Contain` end up on one side, or the cropped part of
+/// `Cover` is taken from one side. `Center` reproduces [`compute_model_mvp`] exactly.
+#[must_use]
+pub fn compute_model_mvp_justified(
+    bounds: ModelBounds,
+    viewport_width: u32,
+    viewport_height: u32,
+    alignment: SceneAlignment,
+    justify: frame_scene::JustifyMode,
+) -> [f32; 16] {
     let model_w = bounds.width();
     let model_h = bounds.height();
     let (cx, cy) = bounds.center();
@@ -1952,7 +1980,8 @@ pub fn compute_model_mvp(
         }
     };
 
-    let tx = -cx * scale_x;
+    // Where (in NDC) the middle of the model is drawn: 0 when centered.
+    let tx = justify.ndc_center(model_w * scale_x) - cx * scale_x;
     let ty = -cy * scale_y;
 
     [
@@ -2022,6 +2051,50 @@ mod tests {
         assert!((mvp[5] - 2.0).abs() < 1e-4);
         assert!((mvp[13] - 1.0).abs() < 1e-4);
         assert!(mvp[12].abs() < 1e-4);
+    }
+
+    #[test]
+    fn justified_mvp_puts_the_model_edge_on_the_screen_edge() {
+        use frame_scene::JustifyMode;
+        let bounds = ModelBounds {
+            min_x: -0.5,
+            max_x: 0.5,
+            min_y: -1.0,
+            max_y: 0.0,
+        };
+        let centered = compute_model_mvp(bounds, 1920, 1080, SceneAlignment::Contain);
+        let same = compute_model_mvp_justified(
+            bounds,
+            1920,
+            1080,
+            SceneAlignment::Contain,
+            JustifyMode::Center,
+        );
+        assert_eq!(centered, same);
+
+        // Contain on a wide monitor: the model (1.125 NDC wide) leaves bars; pushed left its
+        // left edge (x = -0.5) must land on NDC -1, pushed right its right edge on +1.
+        let left = compute_model_mvp_justified(
+            bounds,
+            1920,
+            1080,
+            SceneAlignment::Contain,
+            JustifyMode::Left,
+        );
+        assert!((left[0] * -0.5 + left[12] + 1.0).abs() < 1e-4);
+        let right = compute_model_mvp_justified(
+            bounds,
+            1920,
+            1080,
+            SceneAlignment::Contain,
+            JustifyMode::Right,
+        );
+        assert!((right[0] * 0.5 + right[12] - 1.0).abs() < 1e-4);
+        // Justifying never changes scale or vertical placement.
+        assert_eq!(
+            (left[0], left[5], left[13]),
+            (centered[0], centered[5], centered[13])
+        );
     }
 
     #[test]

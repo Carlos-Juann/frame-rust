@@ -92,6 +92,9 @@ pub struct SceneQualityConfig {
     pub ssao_enabled: bool,
     /// Aspect-ratio alignment mode (`Cover`, `Contain`, `Stretch`, `Center`).
     pub alignment: SceneAlignment,
+    /// Horizontal justification of the framed scene (left / center / right). Callers that
+    /// mirror the finished picture left-to-right pass `JustifyMode::for_mirrored` here.
+    pub justify: frame_scene::JustifyMode,
 }
 
 impl Default for SceneQualityConfig {
@@ -104,6 +107,7 @@ impl Default for SceneQualityConfig {
             reflections_enabled: true,
             ssao_enabled: true,
             alignment: SceneAlignment::Cover,
+            justify: frame_scene::JustifyMode::Center,
         }
     }
 }
@@ -125,6 +129,7 @@ impl SceneQualityConfig {
             reflections_enabled: s.reflections_enabled,
             ssao_enabled: s.ssao_enabled,
             alignment: SceneAlignment::Cover,
+            justify: frame_scene::JustifyMode::Center,
         }
     }
 }
@@ -1532,6 +1537,7 @@ pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
     alignment: SceneAlignment,
+    justify: frame_scene::JustifyMode,
     camera_mode: SceneCameraMode,
     camera_path: Option<CompiledCameraPath>,
     zoom: f32,
@@ -4079,6 +4085,7 @@ impl SceneRenderer {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
             alignment: quality.alignment,
+            justify: quality.justify,
             camera_mode,
             camera_path,
             zoom,
@@ -4753,7 +4760,10 @@ impl SceneRenderer {
         vis_w /= self.zoom;
         vis_h /= self.zoom;
 
-        let cx = self.ortho_width * 0.5;
+        // Justify slides the view window along the scene: against the left or right edge of the
+        // scene (cropped side with `Cover`, empty bars with `Contain`/`Center`). Zero when
+        // centered or when the window and the scene have the same width (`Stretch`).
+        let cx = self.ortho_width * 0.5 + self.justify.view_offset(self.ortho_width, vis_w);
         let cy = self.ortho_height * 0.5;
         let (mouse_x, mouse_y) = cursor_norm.unwrap_or((0.5, 0.5));
         let frametime = match self.last_time_sec.replace(Some(time_sec)) {

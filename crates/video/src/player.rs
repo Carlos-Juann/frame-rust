@@ -93,6 +93,22 @@ pub struct VideoPlayerConfig {
     pub flip_x: bool,
     /// Mirror top and bottom (same decoding trade-off as `flip_x`).
     pub flip_y: bool,
+    /// Horizontal justification in `-1.0..=1.0` (`-1` left edge, `0` centered, `1` right edge):
+    /// where the video sits when it leaves bars (`fit`, `center`) and which side is cropped by
+    /// `fill`. Applied after the mirror filter, so it is the final on-screen side.
+    pub align_x: f32,
+}
+
+/// Formats the `libmpv` `video-align-x` option value for a justification in `-1.0..=1.0`
+/// (out-of-range and non-finite values are clamped / treated as centered).
+#[must_use]
+pub fn mpv_align_x_value(align_x: f32) -> String {
+    let v = if align_x.is_finite() {
+        align_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    format!("{v:.3}")
 }
 
 /// Returns the `libmpv` `vf` value that mirrors the picture, or `None` when no flip is wanted.
@@ -118,6 +134,7 @@ impl Default for VideoPlayerConfig {
             d3d11_adapter: None,
             flip_x: false,
             flip_y: false,
+            align_x: 0.0,
         }
     }
 }
@@ -233,6 +250,11 @@ impl VideoPlayer {
         handle.set_option_string("keepaspect", scale_opts.keepaspect)?;
         handle.set_option_string("panscan", scale_opts.panscan)?;
         handle.set_option_string("video-unscaled", scale_opts.video_unscaled)?;
+        if let Err(err) =
+            handle.set_option_string("video-align-x", &mpv_align_x_value(config.align_x))
+        {
+            tracing::debug!(error = %err, "video-align-x not supported by this libmpv; staying centered");
+        }
 
         handle.initialize()?;
 
@@ -339,6 +361,17 @@ impl VideoPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpv_align_x_value_clamps_and_formats() {
+        assert_eq!(mpv_align_x_value(-1.0), "-1.000");
+        assert_eq!(mpv_align_x_value(0.0), "0.000");
+        assert_eq!(mpv_align_x_value(1.0), "1.000");
+        assert_eq!(mpv_align_x_value(7.5), "1.000");
+        assert_eq!(mpv_align_x_value(-3.0), "-1.000");
+        assert_eq!(mpv_align_x_value(f32::NAN), "0.000");
+        assert_eq!(VideoPlayerConfig::default().align_x, 0.0);
+    }
 
     #[test]
     fn mpv_flip_filter_maps_each_mirror_mode() {

@@ -13,9 +13,9 @@ pub mod scene;
 pub mod steam;
 
 pub use config::{
-    AppRule, AppRuleAction, AppSettings, MirrorMode, MonitorWallpaperAssignment, NamedPlaylist,
-    PurgeReport, SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
-    normalize_wallpaper_key,
+    AppRule, AppRuleAction, AppSettings, JustifyMode, MirrorMode, MonitorWallpaperAssignment,
+    NamedPlaylist, PurgeReport, SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride,
+    WallpaperDisplayOverride, normalize_wallpaper_key,
 };
 pub use library::{
     LibraryScanResult, WallpaperLibraryEntry, WallpaperSource, scan_wallpaper_library,

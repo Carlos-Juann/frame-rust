@@ -85,6 +85,10 @@ pub enum UiRequest {
         /// saved value.
         #[serde(default)]
         mirror: Option<String>,
+        /// Horizontal justification (`"left"`, `"center"`, `"right"`); omitted keeps the saved
+        /// value.
+        #[serde(default)]
+        justify: Option<String>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -453,6 +457,8 @@ pub struct UiWallpaperItem {
     pub playback_speed: f32,
     /// Per-wallpaper mirror effect (`"none"`, `"horizontal"`, `"vertical"`, `"both"`).
     pub mirror: String,
+    /// Per-wallpaper horizontal justification (`"left"`, `"center"`, `"right"`).
+    pub justify: String,
     /// Last-modified time of the wallpaper file/folder in milliseconds since the Unix epoch
     /// (`0` when unknown); used by the Installed "Date" sort.
     pub modified_ms: u64,
@@ -857,6 +863,7 @@ fn imported_path_to_ui(
             alignment: disp.alignment,
             playback_speed: disp.playback_speed,
             mirror: disp.mirror,
+            justify: disp.justify,
             modified_ms: path_modified_ms(path),
         });
     }
@@ -939,6 +946,7 @@ fn imported_path_to_ui(
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         mirror: disp.mirror,
+        justify: disp.justify,
         modified_ms: path_modified_ms(path),
     })
 }
@@ -1004,6 +1012,7 @@ fn wallpaper_entry_to_ui(
         alignment: disp.alignment,
         playback_speed: disp.playback_speed,
         mirror: disp.mirror,
+        justify: disp.justify,
         modified_ms: path_modified_ms(&entry.dir),
     }
 }
@@ -1287,6 +1296,19 @@ mod tests {
         assert!(matches!(
             save_without,
             UiRequest::SaveWallpaperDisplay { mirror: None, .. }
+        ));
+
+        let save_with_justify: UiRequest = serde_json::from_str(
+            r#"{"cmd":"saveWallpaperDisplay","path":"C:/w/a","alignment":"contain","playback_speed":1.0,"justify":"left"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            save_with_justify,
+            UiRequest::SaveWallpaperDisplay { justify: Some(ref j), .. } if j == "left"
+        ));
+        assert!(matches!(
+            save_without,
+            UiRequest::SaveWallpaperDisplay { justify: None, .. }
         ));
 
         let req_upd: UiRequest = serde_json::from_str(r#"{"cmd":"updatePromptShown"}"#).unwrap();

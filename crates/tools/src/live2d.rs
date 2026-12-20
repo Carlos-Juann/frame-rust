@@ -197,6 +197,7 @@ impl Live2DRenderBundle {
         clear_color: [f32; 3],
         bg_image: Option<&Path>,
         alignment: SceneAlignment,
+        justify: frame_scene::JustifyMode,
         mirror: (bool, bool),
     ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
@@ -238,6 +239,7 @@ impl Live2DRenderBundle {
             Live2DRenderer::load(&gpu, model3_path, target_format, clear_color, bg_image)
                 .map_err(|e| e.to_string())?;
         renderer.set_alignment(alignment);
+        renderer.set_justify(justify);
         trim_process_working_set();
         for ms in surfaces.values_mut() {
             ms.set_mirror(mirror.0, mirror.1);
@@ -323,6 +325,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         .map(|disp| SceneAlignment::parse(&disp.alignment))
         .unwrap_or(SceneAlignment::Contain);
     let mirror = crate::mirror_axes_for(&saved_settings, &input);
+    let justify = crate::justify_for_render(&saved_settings, &input, mirror.0);
 
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
@@ -362,6 +365,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         clear_color,
         bg_image.as_deref(),
         alignment,
+        justify,
         mirror,
     )?;
     let title = project
@@ -455,6 +459,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                                 clear_color,
                                 bg_image.as_deref(),
                                 alignment,
+                                justify,
                                 mirror,
                             )?;
                         }
@@ -570,6 +575,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 clear_color,
                 bg_image.as_deref(),
                 alignment,
+                justify,
                 mirror,
             )?;
         }

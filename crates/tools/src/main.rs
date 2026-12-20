@@ -748,6 +748,18 @@ pub(crate) fn mirror_axes_for(settings: &frame_scene::AppSettings, path: &Path) 
     (mode.flip_x(), mode.flip_y())
 }
 
+/// Horizontal justification saved for `path`, ready for a renderer whose finished picture is
+/// afterwards mirrored left-to-right when `flip_x` is set (left and right swap so the picture
+/// ends up on the side the user chose).
+pub(crate) fn justify_for_render(
+    settings: &frame_scene::AppSettings,
+    path: &Path,
+    flip_x: bool,
+) -> frame_scene::JustifyMode {
+    frame_scene::JustifyMode::parse(&settings.display_override_for_path(path).justify)
+        .for_mirrored(flip_x)
+}
+
 fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let input = args
         .first()
@@ -784,6 +796,11 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mirror_str = parse_str_flag(flag_args, "--mirror").unwrap_or("none");
     let mirror_mode = frame_scene::MirrorMode::parse(mirror_str);
     let (flip_x, flip_y) = (mirror_mode.flip_x(), mirror_mode.flip_y());
+    // libmpv mirrors the frame before placing it, so its `video-align-x` is already the
+    // final on-screen side (no left/right swap needed here).
+    let align_x =
+        frame_scene::JustifyMode::parse(parse_str_flag(flag_args, "--justify").unwrap_or("center"))
+            .align_x();
     let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
     let d3d11_adapter = parse_str_flag(flag_args, "--adapter").map(str::to_string);
     let max_seconds = parse_opt_u64_flag(flag_args, "--seconds");
@@ -842,7 +859,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             span_all,
             ready_event.as_deref(),
             max_seconds,
-            (flip_x, flip_y),
+            (flip_x, flip_y, align_x),
         );
     };
     let stop = install_ctrlc_flag()?;
@@ -868,6 +885,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         d3d11_adapter,
         flip_x,
         flip_y,
+        align_x,
     };
 
     let mut players: HashMap<String, VideoPlayer> = HashMap::new();
@@ -1014,7 +1032,7 @@ fn run_media_with_builtin_webview(
     span_all_monitors: bool,
     ready_event: Option<&str>,
     max_seconds: Option<u64>,
-    (flip_x, flip_y): (bool, bool),
+    (flip_x, flip_y, align_x): (bool, bool, f32),
 ) -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
     let stop = install_ctrlc_flag()?;
@@ -1036,6 +1054,9 @@ fn run_media_with_builtin_webview(
         VideoScaleMode::Center => "none",
     };
     let vol_norm = (volume / 100.0).clamp(0.0, 1.0);
+    // The WebView element is mirrored with a CSS transform *after* `object-position` is applied,
+    // so the chosen side must be swapped to end up on the right place on screen.
+    let web_align_x = if flip_x { -align_x } else { align_x };
     let mut views: HashMap<String, frame_web::MediaWallpaperView> = HashMap::new();
     for win in host.windows() {
         let cfg = frame_web::MediaWallpaperConfig {
@@ -1048,6 +1069,7 @@ fn run_media_with_builtin_webview(
             speed,
             flip_x,
             flip_y,
+            align_x: web_align_x,
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
@@ -1110,6 +1132,7 @@ fn run_media_with_builtin_webview(
                         speed,
                         flip_x,
                         flip_y,
+                        align_x: web_align_x,
                     };
                     if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
                         views.insert(dev.clone(), view);

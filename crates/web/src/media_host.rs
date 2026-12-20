@@ -46,6 +46,24 @@ pub struct MediaWallpaperConfig {
     pub flip_x: bool,
     /// Mirror top and bottom (CSS `scaleY(-1)`).
     pub flip_y: bool,
+    /// Horizontal justification in `-1.0..=1.0` (`-1` left, `0` centered, `1` right) as seen
+    /// *inside the element* (CSS `object-position`). The element is mirrored afterwards, so
+    /// callers pass the opposite side when `flip_x` is set.
+    pub align_x: f32,
+}
+
+/// CSS declaration that anchors the media inside its box horizontally (`object-position`), or an
+/// empty string when centered.
+fn object_position_css(align_x: f32) -> String {
+    let a = if align_x.is_finite() {
+        align_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    if a.abs() < 1e-3 {
+        return String::new();
+    }
+    format!(" object-position: {:.1}% 50%;", (a + 1.0) * 50.0)
 }
 
 /// CSS declaration that mirrors the media element, or an empty string when no flip is wanted.
@@ -120,7 +138,11 @@ fn build_media_player_html(is_image: bool, cfg: &MediaWallpaperConfig) -> String
         "contain" | "fill" | "none" => cfg.object_fit.as_str(),
         _ => "cover",
     };
-    let flip = flip_transform_css(cfg.flip_x, cfg.flip_y);
+    let flip = format!(
+        "{}{}",
+        flip_transform_css(cfg.flip_x, cfg.flip_y),
+        object_position_css(cfg.align_x)
+    );
     let vol = cfg.volume.clamp(0.0, 1.0);
     let speed = cfg.speed.clamp(0.1, 4.0);
     let muted_attr = if cfg.muted || vol <= 0.001 {
@@ -476,6 +498,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn object_position_css_anchors_left_and_right_only() {
+        assert_eq!(object_position_css(0.0), "");
+        assert_eq!(object_position_css(f32::NAN), "");
+        assert_eq!(object_position_css(-1.0), " object-position: 0.0% 50%;");
+        assert_eq!(object_position_css(1.0), " object-position: 100.0% 50%;");
+        assert_eq!(object_position_css(9.0), " object-position: 100.0% 50%;");
+    }
+
+    #[test]
+    fn justified_media_html_carries_object_position_for_image_and_video() {
+        let cfg = MediaWallpaperConfig {
+            media_path: PathBuf::from("x.png"),
+            width: 10,
+            height: 10,
+            object_fit: "contain".into(),
+            muted: true,
+            volume: 0.0,
+            speed: 1.0,
+            flip_x: false,
+            flip_y: false,
+            align_x: -1.0,
+        };
+        assert!(build_media_player_html(true, &cfg).contains("object-position: 0.0% 50%;"));
+        assert!(build_media_player_html(false, &cfg).contains("object-position: 0.0% 50%;"));
+        let centered = MediaWallpaperConfig {
+            align_x: 0.0,
+            ..cfg
+        };
+        assert!(!build_media_player_html(true, &centered).contains("object-position"));
+    }
+
+    #[test]
     fn flip_css_mirrors_only_the_requested_axes() {
         assert_eq!(flip_transform_css(false, false), "");
         assert_eq!(flip_transform_css(true, false), " transform: scale(-1, 1);");
@@ -491,6 +545,7 @@ mod tests {
             speed: 1.0,
             flip_x: true,
             flip_y: false,
+            align_x: 0.0,
         };
         assert!(build_media_player_html(false, &cfg).contains("transform: scale(-1, 1);"));
         assert!(build_media_player_html(true, &cfg).contains("transform: scale(-1, 1);"));

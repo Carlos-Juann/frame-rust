@@ -106,6 +106,87 @@ impl MirrorMode {
     }
 }
 
+fn default_justify() -> String {
+    "center".to_string()
+}
+
+/// Horizontal justification of a wallpaper that does not exactly fill the screen: where the
+/// picture sits when `Contain`/`Center` leave empty bars, and which part survives when `Cover`
+/// crops the sides. `Stretch` always fills the screen, so it has nothing to justify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JustifyMode {
+    /// Picture against the left edge of the screen.
+    Left,
+    /// Picture centered (default, the behavior before this option existed).
+    #[default]
+    Center,
+    /// Picture against the right edge of the screen.
+    Right,
+}
+
+impl JustifyMode {
+    /// Parses a stored / IPC string; unknown values mean [`JustifyMode::Center`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" | "start" => Self::Left,
+            "right" | "r" | "end" => Self::Right,
+            _ => Self::Center,
+        }
+    }
+
+    /// Canonical string stored in settings and sent to the UI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    /// Horizontal anchor in `-1.0..=1.0` (`-1` left edge, `0` centered, `1` right edge); the
+    /// same convention as `libmpv`'s `video-align-x`.
+    #[must_use]
+    pub const fn align_x(self) -> f32 {
+        match self {
+            Self::Left => -1.0,
+            Self::Center => 0.0,
+            Self::Right => 1.0,
+        }
+    }
+
+    /// The justification to render with when the finished picture is afterwards mirrored left to
+    /// right (`flip_x`): left and right swap so the picture ends up where the user asked for it
+    /// on screen.
+    #[must_use]
+    pub const fn for_mirrored(self, flip_x: bool) -> Self {
+        match (self, flip_x) {
+            (Self::Left, true) => Self::Right,
+            (Self::Right, true) => Self::Left,
+            _ => self,
+        }
+    }
+
+    /// Offset to add to the center of a view window so that content of width `content` is seen
+    /// through a window of width `visible` with this justification (works for a window that is
+    /// narrower than the content, which crops the other side, and for one that is wider, which
+    /// leaves empty bars). `0.0` when centered or when both widths are equal.
+    #[must_use]
+    pub fn view_offset(self, content: f32, visible: f32) -> f32 {
+        -self.align_x() * (visible - content) * 0.5
+    }
+
+    /// NDC `x` (in `-1..=1` screen space) where the center of content that is `content_ndc`
+    /// wide (`2.0` = exactly the screen) must be drawn: `0.0` centered, and the content's left
+    /// or right edge against the screen edge otherwise (a crop when `content_ndc > 2`, a bar
+    /// when `< 2`).
+    #[must_use]
+    pub fn ndc_center(self, content_ndc: f32) -> f32 {
+        self.align_x() * (1.0 - content_ndc * 0.5)
+    }
+}
+
 const fn default_playback_speed() -> f32 {
     1.0
 }
@@ -123,6 +204,10 @@ pub struct WallpaperDisplayOverride {
     /// Use [`MirrorMode::parse`] to read it.
     #[serde(default = "default_mirror")]
     pub mirror: String,
+    /// Horizontal justification (`"left"`, `"center"`, `"right"`; default `"center"`).
+    /// Use [`JustifyMode::parse`] to read it.
+    #[serde(default = "default_justify")]
+    pub justify: String,
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -131,6 +216,7 @@ impl Default for WallpaperDisplayOverride {
             alignment: default_alignment(),
             playback_speed: default_playback_speed(),
             mirror: default_mirror(),
+            justify: default_justify(),
         }
     }
 }
@@ -544,6 +630,10 @@ impl AppSettings {
             .wallpaper_display
             .get(&key)
             .map_or_else(default_mirror, |ov| ov.mirror.clone());
+        let previous_justify = self
+            .wallpaper_display
+            .get(&key)
+            .map_or_else(default_justify, |ov| ov.justify.clone());
         let norm_align = normalize_alignment(alignment);
         let clamped_speed = if playback_speed.is_finite() {
             playback_speed.clamp(0.25, 2.0)
@@ -556,6 +646,7 @@ impl AppSettings {
                 alignment: norm_align,
                 playback_speed: clamped_speed,
                 mirror: previous_mirror,
+                justify: previous_justify,
             },
         );
     }
@@ -566,6 +657,14 @@ impl AppSettings {
         let key = normalize_wallpaper_key(wallpaper_path);
         let mode = MirrorMode::parse(mirror).as_str().to_string();
         self.wallpaper_display.entry(key).or_default().mirror = mode;
+    }
+
+    /// Saves the per-wallpaper horizontal justification (`"left"|"center"|"right"`), keeping the
+    /// saved alignment, speed and mirror (defaults when none were saved yet).
+    pub fn set_display_justify_for_path(&mut self, wallpaper_path: &Path, justify: &str) {
+        let key = normalize_wallpaper_key(wallpaper_path);
+        let mode = JustifyMode::parse(justify).as_str().to_string();
+        self.wallpaper_display.entry(key).or_default().justify = mode;
     }
 
     /// Toggles `wallpaper_path` in the persistent favorites list and returns the new favorite state.
@@ -711,6 +810,7 @@ impl AppSettings {
         for ov in self.wallpaper_display.values_mut() {
             ov.alignment = normalize_alignment(&ov.alignment);
             ov.mirror = MirrorMode::parse(&ov.mirror).as_str().to_string();
+            ov.justify = JustifyMode::parse(&ov.justify).as_str().to_string();
             ov.playback_speed = if ov.playback_speed.is_finite() {
                 ov.playback_speed.clamp(0.25, 2.0)
             } else {
@@ -801,6 +901,99 @@ pub fn normalize_wallpaper_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn justify_mode_parses_and_is_saved_per_wallpaper() {
+        assert_eq!(JustifyMode::parse("Left"), JustifyMode::Left);
+        assert_eq!(JustifyMode::parse(" RIGHT "), JustifyMode::Right);
+        assert_eq!(JustifyMode::parse("center"), JustifyMode::Center);
+        assert_eq!(JustifyMode::parse("garbage"), JustifyMode::Center);
+        assert_eq!(JustifyMode::parse(""), JustifyMode::Center);
+        assert_eq!(JustifyMode::default(), JustifyMode::Center);
+
+        let mut cfg = AppSettings::default();
+        let wp = Path::new(r"C:\WP\Justify");
+        assert_eq!(cfg.display_override_for_path(wp).justify, "center");
+        cfg.set_display_justify_for_path(wp, "LEFT");
+        assert_eq!(cfg.display_override_for_path(wp).justify, "left");
+        // Saving alignment / speed / mirror afterwards keeps the justification.
+        cfg.set_display_override_for_path(wp, "contain", 1.5);
+        cfg.set_display_mirror_for_path(wp, "horizontal");
+        let ov = cfg.display_override_for_path(wp);
+        assert_eq!(
+            (ov.justify.as_str(), ov.alignment.as_str()),
+            ("left", "contain")
+        );
+        // Garbage is normalized.
+        cfg.set_display_justify_for_path(wp, "diagonal");
+        assert_eq!(cfg.display_override_for_path(wp).justify, "center");
+    }
+
+    #[test]
+    fn display_override_without_justify_field_loads_from_older_files() {
+        let ov: WallpaperDisplayOverride =
+            serde_json::from_str(r#"{"alignment":"contain","playback_speed":1.0,"mirror":"none"}"#)
+                .unwrap();
+        assert_eq!(ov.justify, "center");
+        assert_eq!(JustifyMode::parse(&ov.justify), JustifyMode::Center);
+    }
+
+    #[test]
+    fn justify_swaps_sides_only_when_the_picture_is_mirrored_afterwards() {
+        assert_eq!(JustifyMode::Left.for_mirrored(true), JustifyMode::Right);
+        assert_eq!(JustifyMode::Right.for_mirrored(true), JustifyMode::Left);
+        assert_eq!(JustifyMode::Center.for_mirrored(true), JustifyMode::Center);
+        assert_eq!(JustifyMode::Left.for_mirrored(false), JustifyMode::Left);
+        assert_eq!(JustifyMode::Right.for_mirrored(false), JustifyMode::Right);
+    }
+
+    #[test]
+    fn justify_view_window_math_covers_crops_and_bars() {
+        let eps = 1e-3;
+        // Cover on a narrow monitor: content 1920 wide, window shows 1080 -> a crop.
+        let (content, vis) = (1920.0_f32, 1080.0_f32);
+        let center = content * 0.5;
+        // Left: window's left edge sits on the content's left edge (window spans 0..vis).
+        let left = center + JustifyMode::Left.view_offset(content, vis);
+        assert!((left - vis * 0.5).abs() < eps);
+        let right = center + JustifyMode::Right.view_offset(content, vis);
+        assert!((right - (content - vis * 0.5)).abs() < eps);
+        assert!(JustifyMode::Center.view_offset(content, vis).abs() < eps);
+
+        // Contain on a wide monitor: window 3000 wide over 1920 of content -> bars.
+        let vis = 3000.0_f32;
+        let left = center + JustifyMode::Left.view_offset(content, vis);
+        assert!(
+            (left - vis * 0.5).abs() < eps,
+            "content starts at the left edge"
+        );
+        let right = center + JustifyMode::Right.view_offset(content, vis);
+        assert!(
+            (right - (content - vis * 0.5)).abs() < eps,
+            "content ends at the right edge"
+        );
+
+        // Exact fit: nothing to justify.
+        for m in [JustifyMode::Left, JustifyMode::Center, JustifyMode::Right] {
+            assert!(m.view_offset(1920.0, 1920.0).abs() < eps);
+        }
+    }
+
+    #[test]
+    fn justify_ndc_center_places_content_edges_against_the_screen_edges() {
+        let eps = 1e-5;
+        // Bar case: content spans 1.5 of the 2.0 NDC width.
+        let w = 1.5_f32;
+        assert!((JustifyMode::Left.ndc_center(w) - (-1.0 + w * 0.5)).abs() < eps);
+        assert!((JustifyMode::Right.ndc_center(w) - (1.0 - w * 0.5)).abs() < eps);
+        assert!(JustifyMode::Center.ndc_center(w).abs() < eps);
+        // Crop case: content is 3.0 wide, so its left edge (center - 1.5) must land on -1.0.
+        let w = 3.0_f32;
+        assert!((JustifyMode::Left.ndc_center(w) - 0.5).abs() < eps);
+        assert!((JustifyMode::Right.ndc_center(w) + 0.5).abs() < eps);
+        // Exact fit.
+        assert!(JustifyMode::Left.ndc_center(2.0).abs() < eps);
+    }
 
     #[test]
     fn mirror_mode_parses_flags_and_is_saved_per_wallpaper() {

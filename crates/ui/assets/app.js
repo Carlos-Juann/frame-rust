@@ -1904,9 +1904,14 @@
     alignSel.value = align;
     const mirrorSel = document.getElementById("wp-mirror");
     if (mirrorSel) mirrorSel.value = wp.mirror || "none";
+    const justifySel = document.getElementById("wp-justify");
+    if (justifySel) justifySel.value = wp.justify || "center";
     // A shader always fills the screen: alignment has no effect, only the time speed does.
     const alignRow = alignSel.closest(".prop-row");
     if (alignRow) alignRow.hidden = wp.wallpaperType === "Shader";
+    // Same for Justify: a shader has no framing to slide.
+    const justifyRow = document.getElementById("wp-justify-row");
+    if (justifyRow) justifyRow.hidden = wp.wallpaperType === "Shader";
     speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
     speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
     updateSliderFill(speedInp);
@@ -3074,6 +3079,7 @@
 
     const wpAlignSel = document.getElementById("wp-alignment");
     const wpMirrorSel = document.getElementById("wp-mirror");
+    const wpJustifySel = document.getElementById("wp-justify");
     const wpSpeedInp = document.getElementById("wp-speed");
     const wpSpeedVal = document.getElementById("wp-speed-val");
     function pushWallpaperDisplay() {
@@ -3085,11 +3091,13 @@
         alignment: wpAlignSel.value || "cover",
         playback_speed: Number(wpSpeedInp.value) || 1.0,
         mirror: wpMirrorSel.value || "none",
+        justify: wpJustifySel.value || "center",
         apply_now: true,
       });
     }
     wpAlignSel.addEventListener("change", pushWallpaperDisplay);
     wpMirrorSel.addEventListener("change", pushWallpaperDisplay);
+    wpJustifySel.addEventListener("change", pushWallpaperDisplay);
     wpSpeedInp.addEventListener("input", () => {
       wpSpeedVal.textContent = `${Number(wpSpeedInp.value).toFixed(2)}×`;
       updateSliderFill(wpSpeedInp);

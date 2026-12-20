@@ -1216,6 +1216,7 @@ impl UiApp {
                 alignment,
                 playback_speed,
                 mirror,
+                justify,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
@@ -1223,6 +1224,10 @@ impl UiApp {
                     .set_display_override_for_path(&wp_path, &alignment, playback_speed);
                 if let Some(mirror) = mirror {
                     self.settings.set_display_mirror_for_path(&wp_path, &mirror);
+                }
+                if let Some(justify) = justify {
+                    self.settings
+                        .set_display_justify_for_path(&wp_path, &justify);
                 }
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_library_overrides();
@@ -2201,6 +2206,7 @@ impl UiApp {
             item.alignment = disp.alignment;
             item.playback_speed = disp.playback_speed;
             item.mirror = disp.mirror;
+            item.justify = disp.justify;
         }
     }
 

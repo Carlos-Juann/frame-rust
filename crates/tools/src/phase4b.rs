@@ -330,6 +330,8 @@ impl SceneRenderBundle {
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
             mirror = crate::mirror_axes_for(&settings, preset_dir.unwrap_or(scene_path));
+            quality.justify =
+                crate::justify_for_render(&settings, preset_dir.unwrap_or(scene_path), mirror.0);
             merged_overrides.extend(settings.property_overrides_for_path(scene_path));
             if let Some(pdir) = preset_dir {
                 merged_overrides.extend(settings.property_overrides_for_path(pdir));
