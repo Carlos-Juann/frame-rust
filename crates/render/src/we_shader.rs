@@ -1406,8 +1406,14 @@ fn rewrite_to_glsl_450(
         )),
         &final_combos,
     );
+    let uniform_names: HashSet<&str> = uniforms.iter().map(|u| u.name.as_str()).collect();
+    rewritten_body = rewrite_runtime_global_consts(&rewritten_body, &uniform_names);
     rewritten_body = rewrite_narrowing_varying_assignments(&rewritten_body, &known_vec4_types);
+    rewritten_body = rewrite_scalar_ternary_conditions(&rewritten_body);
     rewritten_body = rewrite_float_array_subscripts(&rewritten_body);
+    if stage == WeShaderStage::Fragment {
+        rewritten_body = rewrite_mutated_frag_varyings(&rewritten_body, &local_varying_types);
+    }
     if !unpacked_scalar_arrays.is_empty() {
         rewritten_body =
             inject_scalar_array_unpack_in_main(&rewritten_body, &unpacked_scalar_arrays);
@@ -1549,6 +1555,7 @@ fn rewrite_narrowing_varying_assignments(
     src: &str,
     known_types: &BTreeMap<String, String>,
 ) -> String {
+    let mut tracked_types = known_types.clone();
     let mut out = String::with_capacity(src.len() + 64);
     for line in src.lines() {
         let trimmed = line.trim();
@@ -1562,14 +1569,15 @@ fn rewrite_narrowing_varying_assignments(
             let rhs = rhs_raw.trim();
             let indent = &line[..line.len() - line.trim_start().len()];
 
-            // 1. Typed declaration: `vec2 x = <vec4_ident>;` or `vec2 x = 1;`
+            // 1. Typed declaration: `vec2 x = <vec4_ident>;`, `vec2 x = <vec4_var> * <vec2_var>;`, or `vec2 x = 1;`
             let mut decl_parts = lhs.split_whitespace();
             if let (Some(decl_ty), Some(decl_name), None) =
                 (decl_parts.next(), decl_parts.next(), decl_parts.next())
                 && matches!(decl_ty, "vec2" | "vec3" | "vec4" | "float")
                 && decl_name.bytes().all(is_ident_byte)
             {
-                if let Some(rhs_ty) = known_types.get(rhs)
+                tracked_types.insert(decl_name.to_string(), decl_ty.to_string());
+                if let Some(rhs_ty) = tracked_types.get(rhs)
                     && let Some(swizzle) = match (decl_ty, rhs_ty.as_str()) {
                         ("vec2", "vec4" | "vec3") => Some(".xy"),
                         ("vec3", "vec4") => Some(".xyz"),
@@ -1579,6 +1587,14 @@ fn rewrite_narrowing_varying_assignments(
                 {
                     out.push_str(&format!(
                         "{indent}{decl_ty} {decl_name} = {rhs}{swizzle};\n"
+                    ));
+                    replaced = true;
+                } else if matches!(decl_ty, "vec2" | "vec3")
+                    && let Some(narrowed_rhs) =
+                        narrow_wider_vars_in_vec_expr(rhs, decl_ty, &tracked_types)
+                {
+                    out.push_str(&format!(
+                        "{indent}{decl_ty} {decl_name} = {narrowed_rhs};\n"
                     ));
                     replaced = true;
                 } else if matches!(decl_ty, "vec2" | "vec3" | "vec4")
@@ -1597,13 +1613,13 @@ fn rewrite_narrowing_varying_assignments(
             }
 
             // 2. Swizzled assignment from wider known symbol: `albedo.rgb = g_BrushColor;`
-            if !replaced && let Some(rhs_ty) = known_types.get(rhs) {
+            if !replaced && let Some(rhs_ty) = tracked_types.get(rhs) {
                 let lhs_swizzle_ty = if lhs.ends_with(".rgb") || lhs.ends_with(".xyz") {
                     Some("vec3")
                 } else if lhs.ends_with(".rg") || lhs.ends_with(".xy") || lhs.ends_with(".zw") {
                     Some("vec2")
                 } else {
-                    known_types.get(lhs).map(String::as_str)
+                    tracked_types.get(lhs).map(String::as_str)
                 };
                 if let Some(lhs_ty) = lhs_swizzle_ty
                     && let Some(swizzle) = match (lhs_ty, rhs_ty.as_str()) {
@@ -1624,6 +1640,313 @@ fn rewrite_narrowing_varying_assignments(
         }
     }
     out
+}
+
+/// Narrows bare `vec4` (or `vec3`) identifiers inside a `vec2`/`vec3` arithmetic expression
+/// (e.g. HLSL `vec2 da = transformedCursorPosition * g_CursorScale * 0.001;` where
+/// `transformedCursorPosition` is `vec4` and `g_CursorScale` is `vec2`).
+fn narrow_wider_vars_in_vec_expr(
+    rhs: &str,
+    target_ty: &str,
+    tracked_types: &BTreeMap<String, String>,
+) -> Option<String> {
+    let swizzle = match target_ty {
+        "vec2" => ".xy",
+        "vec3" => ".xyz",
+        _ => return None,
+    };
+    // Only apply to flat arithmetic expressions (avoid altering function arguments like `dot(v4, ...)`).
+    if rhs.contains('(') || rhs.contains(')') {
+        return None;
+    }
+    let bytes = rhs.as_bytes();
+    let mut out = String::with_capacity(rhs.len() + 16);
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &rhs[start..i];
+            let prev_is_dot = start > 0 && bytes[start - 1] == b'.';
+            let next_is_dot_or_index = i < bytes.len() && matches!(bytes[i], b'.' | b'[');
+            out.push_str(ident);
+            if !prev_is_dot
+                && !next_is_dot_or_index
+                && let Some(ty) = tracked_types.get(ident)
+                && matches!(
+                    (target_ty, ty.as_str()),
+                    ("vec2", "vec4" | "vec3") | ("vec3", "vec4")
+                )
+            {
+                out.push_str(swizzle);
+                changed = true;
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Rewrites global-scope `const <type> NAME = <expr>;` whose initializer references a uniform
+/// (legal in HLSL, rejected as `Unexpected runtime-expression` by GLSL 450 / `naga`) into a
+/// `#define NAME (<expr>)` macro so helper functions and `main()` evaluate it cleanly.
+fn rewrite_runtime_global_consts(src: &str, uniform_names: &HashSet<&str>) -> String {
+    if uniform_names.is_empty() {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut depth = 0i32;
+    for line in src.lines() {
+        let code = strip_line_comment(line);
+        let trimmed = code.trim();
+        let mut rewritten = false;
+        if depth == 0
+            && let Some(rest) = trimmed.strip_prefix("const ")
+            && let Some(stmt) = rest.strip_suffix(';')
+            && let Some((lhs_raw, rhs_raw)) = stmt.split_once('=')
+        {
+            let mut parts = lhs_raw.split_whitespace();
+            if let (Some(_ty), Some(name), None) = (parts.next(), parts.next(), parts.next())
+                && name.bytes().all(is_ident_byte)
+                && !name.contains('[')
+            {
+                let rhs = rhs_raw.trim();
+                let refs_uniform = rhs
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|tok| !tok.is_empty() && uniform_names.contains(tok));
+                if refs_uniform {
+                    out.push_str(&format!("#define {name} ({rhs})\n"));
+                    rewritten = true;
+                }
+            }
+        }
+        if !rewritten {
+            out.push_str(line);
+            out.push('\n');
+        }
+        for ch in code.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth = (depth - 1).max(0);
+            }
+        }
+    }
+    out
+}
+
+/// Rewrites HLSL scalar ternary conditions (`float outside = ...; vec4 x = outside ? a : b;`)
+/// into GLSL 450 strict boolean conditions (`(outside != 0.0) ? a : b;`).
+fn rewrite_scalar_ternary_conditions(src: &str) -> String {
+    let mut scalar_types: HashMap<String, &'static str> = HashMap::new();
+    let mut out = String::with_capacity(src.len() + 32);
+    for line in src.lines() {
+        let code = strip_line_comment(line);
+        let trimmed = code.trim();
+        // Record simple scalar declarations, including multi-declarations like `float a = 1.0, b = 0.0;`.
+        let decl_kind = trimmed
+            .strip_prefix("float ")
+            .map(|rest| ("float", rest))
+            .or_else(|| trimmed.strip_prefix("int ").map(|rest| ("int", rest)))
+            .or_else(|| trimmed.strip_prefix("uint ").map(|rest| ("uint", rest)));
+        if let Some((ty, rest)) = decl_kind
+            && rest.ends_with(';')
+        {
+            let stmt = rest.trim_end_matches(';');
+            let mut paren_depth = 0i32;
+            let mut part_start = 0usize;
+            for (idx, ch) in stmt.char_indices() {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth = (paren_depth - 1).max(0),
+                    ',' if paren_depth == 0 => {
+                        let lhs = stmt[part_start..idx].split('=').next().unwrap_or("").trim();
+                        if !lhs.is_empty() && lhs.bytes().all(is_ident_byte) {
+                            scalar_types.insert(lhs.to_string(), ty);
+                        }
+                        part_start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let lhs = stmt[part_start..].split('=').next().unwrap_or("").trim();
+            if !lhs.is_empty() && lhs.bytes().all(is_ident_byte) {
+                scalar_types.insert(lhs.to_string(), ty);
+            }
+        }
+
+        if code.contains('?') && !scalar_types.is_empty() {
+            let mut rebuilt = String::with_capacity(line.len() + 16);
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'?' {
+                    // Look backward past whitespace for a bare scalar identifier.
+                    let mut j = rebuilt.len();
+                    while j > 0 && rebuilt.as_bytes()[j - 1].is_ascii_whitespace() {
+                        j -= 1;
+                    }
+                    let ident_end = j;
+                    while j > 0 && is_ident_byte(rebuilt.as_bytes()[j - 1]) {
+                        j -= 1;
+                    }
+                    let ident_start = j;
+                    let ident = &rebuilt[ident_start..ident_end];
+                    // Ensure the identifier is standalone (preceded by `=`, `(`, `,`, `!`, or start/whitespace after `=`).
+                    let mut k = ident_start;
+                    while k > 0 && rebuilt.as_bytes()[k - 1].is_ascii_whitespace() {
+                        k -= 1;
+                    }
+                    let prev_ok = k == 0
+                        || matches!(
+                            rebuilt.as_bytes()[k - 1],
+                            b'=' | b'(' | b',' | b':' | b'?' | b'&' | b'|'
+                        );
+                    let prev_not_dot =
+                        ident_start == 0 || rebuilt.as_bytes()[ident_start - 1] != b'.';
+                    if prev_ok
+                        && prev_not_dot
+                        && let Some(&ty) = scalar_types.get(ident)
+                    {
+                        let cmp = if ty == "float" { "!= 0.0" } else { "!= 0" };
+                        let ws_tail = rebuilt[ident_end..].to_string();
+                        let ident_owned = ident.to_string();
+                        rebuilt.truncate(ident_start);
+                        rebuilt.push_str(&format!("({ident_owned} {cmp}){ws_tail}?"));
+                        i += 1;
+                        continue;
+                    }
+                }
+                rebuilt.push(bytes[i] as char);
+                i += 1;
+            }
+            out.push_str(&rebuilt);
+            out.push('\n');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// In HLSL / WE fragment shaders, authors sometimes mutate `varying` inputs in place
+/// (e.g. `v_TexCoord.y += offset;`). GLSL 450 forbids assigning to `in` variables (`Variable cannot
+/// be used in LHS position`). For any mutated fragment `in` varying, shadow it with a writable
+/// private global initialized from `_we_in_<name>` at the start of `main()`.
+fn rewrite_mutated_frag_varyings(src: &str, varying_types: &BTreeMap<String, String>) -> String {
+    if varying_types.is_empty() {
+        return src.to_string();
+    }
+    let mut mutated: Vec<String> = Vec::new();
+    for line in src.lines() {
+        let code = strip_line_comment(line).trim();
+        if code.starts_with("layout(") || code.starts_with('#') {
+            continue;
+        }
+        // Check each statement separated by `;`.
+        for stmt in code.split(';') {
+            let s = stmt.trim();
+            let Some(eq_idx) = s.find('=') else {
+                continue;
+            };
+            let after_eq = s.as_bytes().get(eq_idx + 1).copied();
+            if after_eq == Some(b'=') {
+                continue;
+            }
+            let before_eq = if eq_idx > 0 {
+                s.as_bytes()[eq_idx - 1]
+            } else {
+                0
+            };
+            if matches!(before_eq, b'!' | b'<' | b'>') {
+                continue;
+            }
+            let lhs = s[..eq_idx].trim_end_matches(['+', '-', '*', '/']).trim();
+            let root = lhs.split(['.', '[']).next().unwrap_or("").trim();
+            if varying_types.contains_key(root) && !mutated.iter().any(|m| m == root) {
+                mutated.push(root.to_string());
+            }
+        }
+    }
+    if mutated.is_empty() {
+        return src.to_string();
+    }
+
+    let mut init_stmts: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(src.len() + mutated.len() * 64);
+    let mut skip_next_define: Option<String> = None;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(ref target_name) = skip_next_define
+            && trimmed.starts_with(&format!("#define {target_name} "))
+        {
+            skip_next_define = None;
+            continue;
+        }
+        skip_next_define = None;
+
+        let mut handled = false;
+        if trimmed.starts_with("layout(") && trimmed.contains(" in ") && trimmed.ends_with(';') {
+            for name in &mutated {
+                let exact_tail = format!(" {name};");
+                let adapted_tail = format!(" _we_var_{name};");
+                if let Some(prefix) = trimmed.strip_suffix(&exact_tail) {
+                    let ty = varying_types.get(name).map_or("vec4", String::as_str);
+                    out.push_str(&format!("{prefix} _we_in_{name};\n{ty} {name};\n"));
+                    init_stmts.push(format!("    {name} = _we_in_{name};\n"));
+                    handled = true;
+                    break;
+                } else if trimmed.ends_with(&adapted_tail) {
+                    let ty = varying_types.get(name).map_or("vec2", String::as_str);
+                    let swizzle = match ty {
+                        "vec2" => "xy",
+                        "vec3" => "xyz",
+                        "float" => "x",
+                        _ => "xyzw",
+                    };
+                    out.push_str(line);
+                    out.push('\n');
+                    out.push_str(&format!("{ty} {name};\n"));
+                    init_stmts.push(format!("    {name} = _we_var_{name}.{swizzle};\n"));
+                    skip_next_define = Some(name.clone());
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if !handled {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    if init_stmts.is_empty() {
+        return out;
+    }
+
+    // Inject initialization at the top of `void main()`.
+    let Some(main_pos) = out.find("void main") else {
+        return out;
+    };
+    let Some(rel_brace) = out[main_pos..].find('{') else {
+        return out;
+    };
+    let insert_at = main_pos + rel_brace + 1;
+    let mut final_out = String::with_capacity(out.len() + init_stmts.len() * 32);
+    final_out.push_str(&out[..insert_at]);
+    final_out.push('\n');
+    for stmt in &init_stmts {
+        final_out.push_str(stmt);
+    }
+    final_out.push_str(&out[insert_at..]);
+    final_out
 }
 
 /// Renames identifiers that are legal in GLSL 120 / HLSL but reserved keywords in GLSL 450
@@ -3059,6 +3382,112 @@ void main() {
             fs_darken.wgsl.contains("_we_orig_main") && fs_darken.wgsl.contains("mix("),
             "Mode 2 should wrap original main with mix(1.0, rgb, a):\n{}",
             fs_darken.wgsl
+        );
+    }
+
+    #[test]
+    fn translates_issue7_workshop_hlsl_patterns() {
+        // 1. Global runtime `const` referencing a uniform (e.g. `phantomtransitionfx.frag`).
+        let runtime_const_frag = r#"
+uniform sampler2D g_Texture0;
+uniform float u_Feather;
+varying vec2 v_TexCoord;
+const float FEATHER = u_Feather * 0.5;
+void main() {
+    vec4 col = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(col.rgb * FEATHER, col.a);
+}
+"#;
+        let fs_const = translate_we_shader(
+            runtime_const_frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("global runtime const referencing uniform translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_const.wgsl).is_ok(),
+            "runtime const WGSL must parse cleanly:\n{}",
+            fs_const.wgsl
+        );
+
+        // 2. HLSL scalar ternary condition (e.g. `frame_builder.frag`).
+        let scalar_ternary_frag = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 a = texSample2D(g_Texture0, v_TexCoord);
+    vec4 b = vec4(0.0, 0.0, 0.0, 1.0);
+    float outside = step(0.5, v_TexCoord.x);
+    vec4 final = outside ? a : b;
+    gl_FragColor = final;
+}
+"#;
+        let fs_tern = translate_we_shader(
+            scalar_ternary_frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("HLSL scalar ternary condition translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_tern.wgsl).is_ok(),
+            "scalar ternary WGSL must parse cleanly:\n{}",
+            fs_tern.wgsl
+        );
+
+        // 3. Fragment varying mutated on the LHS (e.g. `geometric_transform.frag`).
+        let mutated_varying_frag = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    v_TexCoord.y += 0.1;
+    v_TexCoord.x = fract(v_TexCoord.x);
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+}
+"#;
+        let fs_mut = translate_we_shader(
+            mutated_varying_frag,
+            WeShaderStage::Fragment,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("mutated fragment varying translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&fs_mut.wgsl).is_ok(),
+            "mutated fragment varying WGSL must parse cleanly:\n{}",
+            fs_mut.wgsl
+        );
+
+        // 4. Local `vec4` implicitly narrowed inside a `vec2` expression (e.g. `iris_movement__.vert`).
+        let narrow_local_vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec2 g_CursorScale;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 transformedCursorPosition = vec4(a_Position, 1.0);
+    vec2 da = transformedCursorPosition * g_CursorScale * 0.001;
+    v_TexCoord = a_TexCoord + da;
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+}
+"#;
+        let vs_narrow_local = translate_we_shader(
+            narrow_local_vert,
+            WeShaderStage::Vertex,
+            &BTreeMap::new(),
+            None,
+            |_| None,
+        )
+        .expect("local vec4 narrowed inside vec2 expression translates cleanly");
+        assert!(
+            naga::front::wgsl::parse_str(&vs_narrow_local.wgsl).is_ok(),
+            "local vec4 narrowing WGSL must parse cleanly:\n{}",
+            vs_narrow_local.wgsl
         );
     }
 }

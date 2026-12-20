@@ -8039,8 +8039,13 @@ fn build_layer_effect_passes(
 
             // Fill remaining unbound slots from inline shader `"default"` texture annotations
             // (e.g. `util/noise`, `util/clouds_256`, `_rt_FullFrameBuffer`) and activate `"combo"` flags.
+            // Note: fallback placeholder textures (`util/white`, `util/black`) do NOT activate
+            // optional feature combos (such as `OPACITYMASK` or `MASK`) when the material/scene
+            // pass did not bind a real texture to that slot.
             for annot in &sampler_annots {
                 let slot = annot.slot;
+                let was_explicitly_bound = slot < slot_is_bound.len() && slot_is_bound[slot];
+                let mut bound_from_rt = false;
                 if slot < slot_is_bound.len()
                     && !slot_is_bound[slot]
                     && let Some(def_tex) = annot.default_texture.as_deref()
@@ -8048,6 +8053,7 @@ fn build_layer_effect_passes(
                     if let Some(rt) = resolve_rt_ref(def_tex, &prev_rt, scene_rt, &fbo_map) {
                         resolved_textures[slot] = rt;
                         slot_is_bound[slot] = true;
+                        bound_from_rt = true;
                     } else if let Some(gpu_tex) = try_load_or_cache_texture(
                         gpu,
                         assets,
@@ -8061,7 +8067,7 @@ fn build_layer_effect_passes(
                     }
                 }
                 if let Some(combo_key) = &annot.combo_name {
-                    let is_bound = slot < slot_is_bound.len() && slot_is_bound[slot];
+                    let is_bound = was_explicitly_bound || bound_from_rt;
                     combos
                         .entry(combo_key.clone())
                         .or_insert(i64::from(is_bound));
@@ -10607,7 +10613,7 @@ fn effective_we_blending(
         Some(2) => Some("multiply"),
         Some(6 | 10) => Some("lighten"),
         Some(7) => Some("screen"),
-        Some(8 | 9) => Some("additive"),
+        Some(8 | 9 | 31) => Some("additive"),
         _ => mat_blending,
     }
 }
@@ -11965,5 +11971,16 @@ void main() {
         assert_eq!(alpha_output_mode_for_blending(Some("translucent")), 0);
         assert_eq!(alpha_output_mode_for_blending(Some("additive")), 0);
         assert_eq!(alpha_output_mode_for_blending(None), 0);
+
+        // Issue #7: WE `common_blending.h` BLENDMODE 31 is `A + B * opacity` (additive).
+        assert_eq!(
+            effective_we_blending(Some(31), Some("translucent")),
+            Some("additive")
+        );
+        assert_eq!(effective_we_blending(Some(8), None), Some("additive"));
+        assert_eq!(
+            effective_we_blending(Some(0), Some("translucent")),
+            Some("translucent")
+        );
     }
 }

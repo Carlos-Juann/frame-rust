@@ -19,6 +19,8 @@ const MAX_TRACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// `a_Position` (`vec3<f32>`, 12 bytes).
 pub const MDL_VFLAG_POSITION: u32 = 0x0000_0001;
+/// `a_Position` with 4th component (`vec4<f32>`, 16 bytes, used by `MDLV0023` morph-enabled puppets).
+pub const MDL_VFLAG_POSITION4: u32 = 0x0001_0000;
 /// `a_Normal` (`vec3<f32>`, 12 bytes).
 pub const MDL_VFLAG_NORMAL: u32 = 0x0000_0002;
 /// `a_Tangent4` (`vec4<f32>`, 16 bytes).
@@ -33,6 +35,7 @@ pub const MDL_VFLAG_BLEND_INDICES: u32 = 0x0080_0000;
 pub const MDL_VFLAG_BLEND_WEIGHTS: u32 = 0x0100_0000;
 
 const KNOWN_VERTEX_FLAGS: u32 = MDL_VFLAG_POSITION
+    | MDL_VFLAG_POSITION4
     | MDL_VFLAG_NORMAL
     | MDL_VFLAG_TANGENT4
     | MDL_VFLAG_TEXCOORD
@@ -311,6 +314,8 @@ impl MdlFile {
         let mut animations = Vec::new();
 
         // Parse optional trailing tagged sections (`MDLS####`, `MDLA####`).
+        // `MDLV0023` puppets with blend-shape / morph targets store a variable-length morph table
+        // between the submesh index buffer and `MDLS####`; advance cleanly to the next section tag.
         while r.remaining() >= 9 {
             let Some(peek) = r.peek_slice(4) else {
                 break;
@@ -318,7 +323,10 @@ impl MdlFile {
             if peek == b"MDLS" {
                 skeleton = Some(parse_mdls_section(&mut r)?);
             } else if peek == b"MDLA" {
-                animations = parse_mdla_section(&mut r)?;
+                animations = parse_mdla_section(&mut r).unwrap_or_default();
+            } else if let Some(rel) = find_next_mdl_section(&bytes[r.position()..]) {
+                let target = r.position() + rel;
+                r.seek(target, "skip MDLV morph/trailer to next MDL section")?;
             } else {
                 break;
             }
@@ -363,10 +371,30 @@ fn parse_mdl_magic_version(magic: &str, expected: &'static str) -> Result<u32> {
         })
 }
 
+/// Scans `tail` for the next NUL-terminated `MDLS####\0` or `MDLA####\0` section header.
+fn find_next_mdl_section(tail: &[u8]) -> Option<usize> {
+    if tail.len() < 9 {
+        return None;
+    }
+    for i in 0..=(tail.len() - 9) {
+        let s = &tail[i..i + 9];
+        if (s.starts_with(b"MDLS") || s.starts_with(b"MDLA"))
+            && s[4..8].iter().all(u8::is_ascii_digit)
+            && s[8] == 0
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 const fn vertex_stride_for_flags(flags: u32) -> usize {
     let mut stride = 0usize;
     if (flags & MDL_VFLAG_POSITION) != 0 {
         stride += 12;
+    }
+    if (flags & MDL_VFLAG_POSITION4) != 0 {
+        stride += 16;
     }
     if (flags & MDL_VFLAG_NORMAL) != 0 {
         stride += 12;
@@ -401,6 +429,12 @@ fn unpack_vertices(vbytes: &[u8], flags: u32, stride: usize) -> Result<Vec<MdlVe
                 vr.read_f32("vertex pos.y")?,
                 vr.read_f32("vertex pos.z")?,
             ]
+        } else if (flags & MDL_VFLAG_POSITION4) != 0 {
+            let x = vr.read_f32("vertex pos4.x")?;
+            let y = vr.read_f32("vertex pos4.y")?;
+            let z = vr.read_f32("vertex pos4.z")?;
+            let _w = vr.read_f32("vertex pos4.w")?;
+            [x, y, z]
         } else {
             [0.0; 3]
         };
@@ -1003,5 +1037,90 @@ mod tests {
             parsed23.submeshes[1].material_path,
             "materials/headphones.json"
         );
+    }
+
+    #[test]
+    fn parses_mdlv0023_position4_morph_puppet_with_skeleton() {
+        let vflags = MDL_VFLAG_POSITION4
+            | MDL_VFLAG_NORMAL
+            | MDL_VFLAG_TANGENT4
+            | MDL_VFLAG_BLEND_INDICES
+            | MDL_VFLAG_BLEND_WEIGHTS
+            | MDL_VFLAG_TEXCOORD;
+        assert_eq!(vflags, 0x0181_000E);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MDLV0023\0");
+        out.extend_from_slice(&vflags.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // material_count
+        out.extend_from_slice(&1u32.to_le_bytes()); // submesh_count
+        out.extend_from_slice(b"materials/sl_puppet.json\0");
+        out.extend_from_slice(&0u32.to_le_bytes()); // submesh_kind
+        for _ in 0..6 {
+            out.extend_from_slice(&0.0f32.to_le_bytes()); // aabb
+        }
+        out.extend_from_slice(&vflags.to_le_bytes());
+        // 3 vertices * 84 bytes (vec4 pos + vec3 norm + vec4 tan + u32x4 idx + f32x4 w + vec2 uv)
+        out.extend_from_slice(&(3u32 * 84).to_le_bytes());
+        for i in 0..3 {
+            let x = i as f32 * 10.0;
+            for f in [x, 5.0, -1.0, 1.0] {
+                out.extend_from_slice(&f.to_le_bytes()); // vec4 position
+            }
+            for f in [0.0f32, 0.0, 1.0] {
+                out.extend_from_slice(&f.to_le_bytes()); // normal
+            }
+            for f in [1.0f32, 0.0, 0.0, 1.0] {
+                out.extend_from_slice(&f.to_le_bytes()); // tangent4
+            }
+            for u in [0u32, 0, 0, 0] {
+                out.extend_from_slice(&u.to_le_bytes()); // blend indices
+            }
+            for f in [1.0f32, 0.0, 0.0, 0.0] {
+                out.extend_from_slice(&f.to_le_bytes()); // blend weights
+            }
+            for f in [0.25f32, 0.75] {
+                out.extend_from_slice(&f.to_le_bytes()); // texcoord
+            }
+        }
+        out.extend_from_slice(&6u32.to_le_bytes());
+        for idx in [0u16, 1, 2] {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        // Variable-length MDLV0023 morph-target payload before MDLS section.
+        out.extend_from_slice(&[0xABu8; 37]);
+
+        // MDLS0002 skeleton section after morph bytes.
+        out.extend_from_slice(b"MDLS0002\0");
+        let mdls_end_patch = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 bone
+        out.extend_from_slice(b"root\0");
+        out.extend_from_slice(&1u32.to_le_bytes()); // flags
+        out.extend_from_slice(&(-1i32).to_le_bytes()); // parent
+        out.extend_from_slice(&64u32.to_le_bytes());
+        for f in translation_mat4(12.0, -4.0, 0.0) {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(b"{}\0");
+        out.extend_from_slice(&[0u8, 0u8, 0u8]); // no default pose
+        let mdls_end = out.len() as u32;
+        out[mdls_end_patch..mdls_end_patch + 4].copy_from_slice(&mdls_end.to_le_bytes());
+        out.push(0);
+
+        let parsed = MdlFile::from_bytes(&out).expect("parse MDLV0023 POSITION4 morph puppet");
+        assert_eq!(parsed.mdlv_version, 23);
+        let sub = parsed.primary_submesh().expect("primary submesh");
+        assert!(sub.is_skinned());
+        assert_eq!(sub.vertices.len(), 3);
+        assert_eq!(sub.vertices[2].position, [20.0, 5.0, -1.0]);
+        assert_eq!(sub.vertices[2].tex_coord, [0.25, 0.75]);
+        let skel = parsed
+            .skeleton
+            .expect("skeleton found past MDLV0023 morph bytes");
+        assert_eq!(skel.bones.len(), 1);
+        assert_eq!(skel.bones[0].name, "root");
+        assert!((skel.bones[0].bind_local_matrix[12] - 12.0).abs() < 1e-6);
     }
 }
