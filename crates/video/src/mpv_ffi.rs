@@ -131,16 +131,25 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
         paths.push(dir.join("bin").join("libmpv-2.dll"));
         paths.push(dir.join("bin").join("mpv-2.dll"));
     }
-    paths.push(PathBuf::from("third_party/mpv/libmpv-2.dll"));
-    paths.push(PathBuf::from("third_party/mpv/mpv-2.dll"));
-    paths.push(PathBuf::from("libmpv-2.dll"));
-    paths.push(PathBuf::from("mpv-2.dll"));
+    // Development-only fallbacks. They are relative to the *current directory* (or resolved by the
+    // Windows loader's search order, which can include the current directory and `PATH`), so a
+    // planted DLL in whichever folder the app was launched from could be loaded. They are
+    // compiled out of release builds; release builds only load the explicit override,
+    // `FRAME_MPV_DLL`, or a DLL that sits next to the executable.
+    #[cfg(debug_assertions)]
+    {
+        paths.push(PathBuf::from("third_party/mpv/libmpv-2.dll"));
+        paths.push(PathBuf::from("third_party/mpv/mpv-2.dll"));
+        paths.push(PathBuf::from("libmpv-2.dll"));
+        paths.push(PathBuf::from("mpv-2.dll"));
+    }
     paths
 }
 
 impl MpvLibrary {
-    /// Dynamically loads `libmpv` from an explicit path, `FRAME_MPV_DLL`, adjacent to
-    /// the executable, `third_party/mpv/`, or `PATH`.
+    /// Dynamically loads `libmpv` from an explicit path, `FRAME_MPV_DLL`, or next to the
+    /// executable (and its `bin` folder). Debug builds additionally try `third_party/mpv/` and
+    /// the loader's default search path.
     pub fn load(explicit_override: Option<&Path>) -> Result<Arc<Self>> {
         let candidates = candidate_mpv_dll_paths(explicit_override);
         let mut last_error = String::from("no candidates attempted");
@@ -498,11 +507,13 @@ mod tests {
         let custom = Path::new("C:/custom/libmpv-2.dll");
         let list = candidate_mpv_dll_paths(Some(custom));
         assert_eq!(list[0], custom);
-        assert!(
-            list.iter()
-                .any(|p| p == Path::new("third_party/mpv/libmpv-2.dll"))
-        );
-        assert!(list.iter().any(|p| p == Path::new("mpv-2.dll")));
+        // Current-directory / PATH fallbacks exist only in debug builds.
+        let has_relative_fallback = list
+            .iter()
+            .any(|p| p == Path::new("third_party/mpv/libmpv-2.dll"));
+        assert_eq!(has_relative_fallback, cfg!(debug_assertions));
+        let has_bare_name = list.iter().any(|p| p == Path::new("mpv-2.dll"));
+        assert_eq!(has_bare_name, cfg!(debug_assertions));
     }
 
     #[test]

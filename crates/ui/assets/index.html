@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- Defense in depth against script injection through untrusted wallpaper metadata:
+       only same-origin scripts may run (no inline scripts / event-handler attributes), and the UI
+       cannot open network connections itself (all network access goes through the Rust backend). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
   <title>frame-rust</title>
   <link rel="stylesheet" href="https://frameui.localhost/styles.css" />
 </head>
@@ -41,7 +45,7 @@
 
         <div class="header-right-bar">
           <div class="header-controls">
-            <button class="header-update-pill" id="btn-header-update" hidden title="A new frame-rust release is available — click to review and install">
+            <button class="header-update-pill" id="btn-header-update" hidden title="A new frame-rust release is available — click for details">
               <span class="update-pulse-dot" id="header-update-dot"></span>
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65">
                 <path d="M8 2.5V10.5M4.8 7.5L8 10.7L11.2 7.5M3 13.5H13" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1208,7 +1212,7 @@
     </div>
   </div>
 
-  <!-- Native Windows 11 Update Modal Dialog (Version Diff, Release Notes, Live Download Progress Bar) -->
+  <!-- Native Windows 11 Update Modal Dialog (notify-only: version diff + release notes; no downloads) -->
   <div class="modal-backdrop" id="update-modal" hidden role="dialog" aria-modal="true" aria-labelledby="upd-modal-title">
     <div class="upd-dialog">
       <div class="upd-dialog-head">
@@ -1220,7 +1224,6 @@
               <span class="upd-ver-pill" id="upd-cur-ver">v1.0.2</span>
               <span class="upd-ver-arrow">&rarr;</span>
               <span class="upd-ver-pill is-new" id="upd-new-ver">v1.0.3</span>
-              <span class="upd-size-pill" id="upd-size-pill" hidden>5.8 MB</span>
             </div>
           </div>
         </div>
@@ -1231,28 +1234,13 @@
         <div class="upd-notes-label">What&rsquo;s new in this release</div>
         <div class="upd-notes-box" id="upd-notes-box"></div>
 
-        <div class="upd-progress-card" id="upd-progress-card" hidden>
-          <div class="upd-progress-top">
-            <span class="upd-progress-stage" id="upd-progress-stage">Connecting to GitHub…</span>
-            <span class="upd-progress-pct" id="upd-progress-pct">0%</span>
-          </div>
-          <div class="upd-progress-track">
-            <div class="upd-progress-fill" id="upd-progress-fill"></div>
-          </div>
-          <div class="upd-progress-meta">
-            <span id="upd-progress-bytes">Preparing download…</span>
-            <span id="upd-progress-hint">MSI installer</span>
-          </div>
-        </div>
-
-        <div class="upd-error-box" id="upd-error-box" hidden></div>
+        <p class="upd-notes-label" id="upd-manual-note">frame-rust does not download or install updates by itself. Open the releases page to get the new version manually.</p>
       </div>
 
       <div class="upd-dialog-foot">
-        <button class="link-btn" id="btn-update-notes">View on GitHub</button>
         <div class="upd-foot-actions">
           <button class="win-btn" id="btn-update-dismiss">Later</button>
-          <button class="win-btn-accent" id="btn-update-install">Download &amp; Install</button>
+          <button class="win-btn-accent" id="btn-update-open">Open Releases Page</button>
         </div>
       </div>
     </div>

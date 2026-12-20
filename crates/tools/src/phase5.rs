@@ -128,6 +128,19 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
     let no_pause = has_flag(args, "--no-pause") || synthetic;
     let no_tray = has_flag(args, "--no-tray") || synthetic;
 
+    // Application wallpapers are arbitrary programs (possibly shipped inside an imported archive
+    // or a Workshop item): never run one without an explicit per-launch confirmation from the
+    // user. The default answer is "No", and there is intentionally no flag to skip the prompt.
+    let mut app_cfg = AppWallpaperConfig::new(exe_path.clone());
+    app_cfg.working_dir = Some(working_dir);
+    if !app_cfg.confirm_launch() {
+        return Err(format!(
+            "launch of `{}` was cancelled by the user",
+            exe_path.display()
+        ));
+    }
+    app_cfg.user_confirmed = true;
+
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
 
@@ -155,8 +168,6 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "no monitor windows created by DesktopHost".to_string())?;
     let monitor_dev = first_win.monitor().device_name.clone();
 
-    let mut app_cfg = AppWallpaperConfig::new(exe_path.clone());
-    app_cfg.working_dir = Some(working_dir);
     let mut embedded =
         EmbeddedAppWallpaper::launch_into(first_win, &app_cfg).map_err(|e| e.to_string())?;
 

@@ -13,11 +13,12 @@ use raw_window_handle::HasWindowHandle;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Request, Response, StatusCode, header};
 use wry::{
-    MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
-    WebViewExtWindows,
+    MemoryUsageLevel, NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 use crate::error::{Result, WebError};
+use crate::protocol::is_local_origin_url;
 
 /// Custom protocol scheme for the built-in zero-DLL media player (`https://framemedia.localhost/`).
 pub const MEDIA_PROTOCOL_SCHEME: &str = "framemedia";
@@ -348,11 +349,10 @@ impl MediaWallpaperView {
         // element in HTML/JS) to avoid WebView2 `0x8007139F` environment mismatch errors.
         const MEDIA_ARGS: &str = "\
             --autoplay-policy=no-user-gesture-required \
-            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
+            --disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
             --no-first-run \
             --no-default-browser-check \
             --disable-domain-reliability \
-            --disable-client-side-phishing-detection \
             --disable-breakpad \
             --disable-background-networking \
             --disable-component-update \
@@ -381,6 +381,10 @@ impl MediaWallpaperView {
             .with_browser_accelerator_keys(false)
             .with_https_scheme(true)
             .with_additional_browser_args(MEDIA_ARGS)
+            // The media player only ever shows its own local page: refuse any other top-level
+            // navigation and any popup.
+            .with_navigation_handler(|url| is_local_origin_url(&url, MEDIA_PROTOCOL_SCHEME))
+            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
             .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_media_request(&media_path, &html, &req)
             })

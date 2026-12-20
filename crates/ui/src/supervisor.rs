@@ -643,9 +643,15 @@ impl Drop for WallpaperSupervisor {
     }
 }
 
-/// Resolves `frame-tools.exe` beside the current executable (with workspace target fallbacks).
+/// Resolves `frame-tools.exe` beside the current executable.
+///
+/// Release builds only ever return a path under the executable's own folder. Workspace
+/// fallbacks (parent folder, `target/release`, `target/debug`) exist only in debug builds,
+/// because relative paths are resolved against the *current directory* and could otherwise
+/// launch an unrelated `frame-tools.exe` placed there.
 #[must_use]
 pub fn resolve_worker_executable() -> PathBuf {
+    let mut expected = PathBuf::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -657,18 +663,25 @@ pub fn resolve_worker_executable() -> PathBuf {
         if sibling.is_file() {
             return sibling;
         }
-        if let Some(parent) = dir.parent() {
+        if cfg!(debug_assertions)
+            && let Some(parent) = dir.parent()
+        {
             let up = parent.join("frame-tools.exe");
             if up.is_file() {
                 return up;
             }
         }
+        // Not found: report where it was expected (absolute) so the UI error is actionable.
+        expected = nested;
     }
-    let release = PathBuf::from("target/release/frame-tools.exe");
-    if release.is_file() {
-        return release;
+    if cfg!(debug_assertions) {
+        let release = PathBuf::from("target/release/frame-tools.exe");
+        if release.is_file() {
+            return release;
+        }
+        return PathBuf::from("target/debug/frame-tools.exe");
     }
-    PathBuf::from("target/debug/frame-tools.exe")
+    expected
 }
 
 #[cfg(test)]

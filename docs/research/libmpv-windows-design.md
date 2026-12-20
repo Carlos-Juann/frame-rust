@@ -31,7 +31,7 @@ Instead of statically linking the LGPL-2.1 `libmpv2` crate, `frame-video` implem
 - Loads only 13 stable `include/mpv/client.h` ABI v2.x symbols at runtime.
 - Verifies `mpv_client_api_version() >> 16 == 2` before calling any other symbol.
 - Keeps `Arc<MpvLibrary>` alive inside every `MpvHandle` so `mpv_terminate_destroy` always runs before the DLL can unload.
-- Users drop an **LGPL-2.1 (`-Dgpl=false`)** `libmpv-2.dll` / `mpv-2.dll` into `third_party/mpv/libmpv-2.dll` (gitignored), next to the binary, or pass `--mpv-dll <path>` / `FRAME_MPV_DLL`.
+- Users drop an **LGPL-2.1 (`-Dgpl=false`)** `libmpv-2.dll` / `mpv-2.dll` next to the binary (or its `bin` folder), or pass `--mpv-dll <path>` / `FRAME_MPV_DLL`. Debug builds additionally try `third_party/mpv/libmpv-2.dll` (gitignored) and the loader's default search path; release builds never load a DLL from the current directory or `PATH`.
 
 ---
 

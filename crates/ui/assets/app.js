@@ -152,7 +152,6 @@
     updateInfo: null,
     updateModalOpen: false,
     updateAutoPromptedVersion: null,
-    updateProgress: null,
 
     // Active quality draft in Settings (so segmented buttons stay crisp before Save)
     qualityDraft: {
@@ -244,6 +243,19 @@
     const val = Number(inp.value || 0);
     const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
     inp.style.setProperty("--pct", `${Math.max(0, Math.min(100, pct))}%`);
+  }
+
+  // Escapes untrusted text (wallpaper titles from project.json, monitor labels, paths, remote
+  // metadata) before it is interpolated into an HTML template string. Prefer `textContent`
+  // whenever possible; use this only where markup must be built with `innerHTML`.
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;")
+      .replace(/`/g, "&#96;");
   }
 
   function formatBytes(bytes) {
@@ -442,14 +454,6 @@
   function isExternalDiscoverSource(src) {
     return src === "wallhaven" || src === "nasa" || src === "wikimedia";
   }
-
-  window.__frameUpdateProgress = function (prog) {
-    state.updateProgress = prog || null;
-    if (prog && prog.stage && prog.stage !== "idle") {
-      state.updateModalOpen = true;
-    }
-    renderUpdateBanner();
-  };
 
   function buildFilterDrawers() {
     // 1. Installed Filter Drawer checkboxes
@@ -684,11 +688,12 @@
   }
 
   function renderUpdateBanner() {
+    // Notify-only updates: the app never downloads or installs anything by itself. The modal
+    // just announces the new version and lets the user decide whether to open the releases page.
     const headerBtn = document.getElementById("btn-header-update");
     const headerLabel = document.getElementById("header-update-label");
     const modal = document.getElementById("update-modal");
     const upd = state.updateInfo;
-    const prog = state.updateProgress;
     const hasUpdate = Boolean(upd && upd.updateAvailable);
 
     if (!hasUpdate) {
@@ -698,33 +703,14 @@
     }
 
     const latestVer = upd.latestVersion || "New Version";
-    const isBusy = Boolean(
-      prog && (prog.stage === "connecting" || prog.stage === "downloading" || prog.stage === "verifying")
-    );
-    const isDone = Boolean(prog && prog.stage === "launching");
-    const isErr = Boolean(prog && prog.stage === "error");
-
     headerBtn.hidden = false;
-    if (isBusy) {
-      headerLabel.textContent = prog.percent > 0 ? `Downloading ${prog.percent}%` : "Updating…";
-    } else if (isDone) {
-      headerLabel.textContent = "Installer Ready";
-    } else {
-      headerLabel.textContent = `Update ${latestVer}`;
-    }
+    headerLabel.textContent = `Update ${latestVer}`;
 
     modal.hidden = !state.updateModalOpen;
     if (!state.updateModalOpen) return;
 
     document.getElementById("upd-cur-ver").textContent = `v${state.appVersion}`;
     document.getElementById("upd-new-ver").textContent = latestVer;
-    const sizeEl = document.getElementById("upd-size-pill");
-    if (upd.msiSizeBytes && upd.msiSizeBytes > 0) {
-      sizeEl.hidden = false;
-      sizeEl.textContent = formatBytes(upd.msiSizeBytes);
-    } else {
-      sizeEl.hidden = true;
-    }
 
     const notesBox = document.getElementById("upd-notes-box");
     notesBox.innerHTML = "";
@@ -733,48 +719,6 @@
       notesBox.innerHTML = rendered;
     } else {
       notesBox.appendChild(rendered);
-    }
-
-    const progCard = document.getElementById("upd-progress-card");
-    const errBox = document.getElementById("upd-error-box");
-    const installBtn = document.getElementById("btn-update-install");
-    const dismissBtn = document.getElementById("btn-update-dismiss");
-
-    if (isErr) {
-      progCard.hidden = true;
-      errBox.hidden = false;
-      errBox.textContent = prog.message || "Failed to download the update installer.";
-      installBtn.disabled = false;
-      installBtn.textContent = "Retry Download";
-      dismissBtn.textContent = "Later";
-    } else if (isBusy || isDone) {
-      errBox.hidden = true;
-      progCard.hidden = false;
-      const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
-      const fill = document.getElementById("upd-progress-fill");
-      const isIndet = prog.stage === "connecting" || (prog.stage === "downloading" && !prog.totalBytes);
-      fill.classList.toggle("is-indeterminate", isIndet);
-      fill.style.width = `${pct}%`;
-
-      document.getElementById("upd-progress-stage").textContent = prog.message || "Downloading…";
-      document.getElementById("upd-progress-pct").textContent = isIndet ? "…" : `${pct}%`;
-      const bytesText = prog.totalBytes > 0
-        ? `${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)}`
-        : (prog.downloadedBytes > 0 ? `${formatBytes(prog.downloadedBytes)} downloaded` : "Connecting…");
-      document.getElementById("upd-progress-bytes").textContent = bytesText;
-      document.getElementById("upd-progress-hint").textContent = isDone
-        ? "Setup Wizard launched"
-        : (upd.msiName || "Verified MSI installer");
-
-      installBtn.disabled = true;
-      installBtn.textContent = isDone ? "Installer Launched" : `Downloading ${pct}%…`;
-      dismissBtn.textContent = isDone ? "Close" : "Hide";
-    } else {
-      errBox.hidden = true;
-      progCard.hidden = true;
-      installBtn.disabled = false;
-      installBtn.textContent = upd.msiUrl ? "Download & Install" : "Open Download Page";
-      dismissBtn.textContent = "Later";
     }
   }
 
@@ -2197,8 +2141,8 @@
 
       const info = document.createElement("div");
       info.className = "monitor-rect-info";
-      info.innerHTML = `<div class="monitor-rect-label">${m.label}${m.isPrimary ? " · Primary" : ""}</div>
-        <div class="monitor-rect-res">${m.width}×${m.height} · ${m.dpiPercent}%</div>`;
+      info.innerHTML = `<div class="monitor-rect-label">${escapeHtml(m.label)}${m.isPrimary ? " · Primary" : ""}</div>
+        <div class="monitor-rect-res">${Number(m.width)}×${Number(m.height)} · ${Number(m.dpiPercent)}%</div>`;
       rect.appendChild(info);
 
       rect.addEventListener("click", () => {
@@ -2213,13 +2157,13 @@
       card.className = "display-info-card";
       card.innerHTML = `
         <div class="display-info-head">
-          <strong>${m.label}${m.isPrimary ? " · Primary" : ""}</strong>
-          <span class="meta-mono">${m.deviceName}</span>
+          <strong>${escapeHtml(m.label)}${m.isPrimary ? " · Primary" : ""}</strong>
+          <span class="meta-mono">${escapeHtml(m.deviceName)}</span>
         </div>
-        <div class="display-kv"><span>Resolution</span><code>${m.width} × ${m.height}</code></div>
-        <div class="display-kv"><span>Origin</span><code>(${m.x}, ${m.y})</code></div>
-        <div class="display-kv"><span>DPI Scale</span><code>${m.dpiPercent}%</code></div>
-        <div class="display-kv"><span>Wallpaper</span><code>${wp ? wp.title : (m.assignedPath || "None")}</code></div>
+        <div class="display-kv"><span>Resolution</span><code>${Number(m.width)} × ${Number(m.height)}</code></div>
+        <div class="display-kv"><span>Origin</span><code>(${Number(m.x)}, ${Number(m.y)})</code></div>
+        <div class="display-kv"><span>DPI Scale</span><code>${Number(m.dpiPercent)}%</code></div>
+        <div class="display-kv"><span>Wallpaper</span><code>${escapeHtml(wp ? wp.title : (m.assignedPath || "None"))}</code></div>
       `;
       list.appendChild(card);
     }
@@ -2965,27 +2909,12 @@
         renderUpdateBanner();
       }
     });
-    document.getElementById("btn-update-install").addEventListener("click", () => {
+    document.getElementById("btn-update-open").addEventListener("click", () => {
       if (!state.updateInfo) return;
-      state.updateProgress = {
-        stage: "connecting",
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: state.updateInfo.msiSizeBytes || 0,
-        message: "Connecting to GitHub Releases…",
-      };
+      // The backend opens a fixed GitHub releases URL in the default browser; no URL is sent here.
+      post({ cmd: "openUpdatePage" });
+      state.updateModalOpen = false;
       renderUpdateBanner();
-      post({
-        cmd: "installUpdate",
-        msi_url: state.updateInfo.msiUrl || null,
-        msi_name: state.updateInfo.msiName || null,
-        release_url: state.updateInfo.releaseUrl || null,
-      });
-    });
-    document.getElementById("btn-update-notes").addEventListener("click", () => {
-      if (state.updateInfo && state.updateInfo.releaseUrl) {
-        post({ cmd: "openExternalUrl", url: state.updateInfo.releaseUrl });
-      }
     });
     document.getElementById("btn-update-dismiss").addEventListener("click", () => {
       state.updateModalOpen = false;
@@ -2993,7 +2922,6 @@
     });
     document.getElementById("btn-check-updates").addEventListener("click", () => {
       state.updateAutoPromptedVersion = null;
-      state.updateProgress = null;
       post({ cmd: "checkForUpdates" });
     });
     document.getElementById("btn-open-logs").addEventListener("click", () => {

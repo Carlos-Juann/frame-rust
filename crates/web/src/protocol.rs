@@ -21,6 +21,29 @@ pub fn build_entry_url(relative_entry: &str) -> String {
     format!("https://{WALLPAPER_PROTOCOL_SCHEME}.localhost/{clean}")
 }
 
+/// Returns `true` when `url` stays on the wallpaper's own local origin
+/// (`https://<scheme>.localhost/...`) or is `about:blank`.
+///
+/// Used to confine **top-level** navigation of a wallpaper WebView: a wallpaper may keep loading
+/// remote images, scripts, `fetch` calls and iframes (many Wallpaper Engine web wallpapers need
+/// that), but the page itself cannot be redirected to an arbitrary website.
+#[must_use]
+pub fn is_local_origin_url(url: &str, scheme: &str) -> bool {
+    let url = url.trim();
+    if url.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let origin = format!("https://{scheme}.localhost");
+    let Some(head) = url.get(..origin.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(&origin) {
+        return false;
+    }
+    let rest = &url[origin.len()..];
+    rest.is_empty() || rest.starts_with(['/', '?', '#'])
+}
+
 /// Resolves an incoming HTTP request path safely under `root_dir` and returns an HTTP response.
 #[must_use]
 pub fn serve_local_asset(
@@ -162,6 +185,29 @@ mod tests {
             build_entry_url(r".\sub\index.html"),
             "https://frame.localhost/sub/index.html"
         );
+    }
+
+    #[test]
+    fn local_origin_guard_allows_only_the_wallpaper_origin() {
+        let ok = |u: &str| is_local_origin_url(u, WALLPAPER_PROTOCOL_SCHEME);
+        assert!(ok("https://frame.localhost/index.html"));
+        assert!(ok("https://frame.localhost"));
+        assert!(ok("https://frame.localhost/sub/page.html?a=1#x"));
+        assert!(ok("HTTPS://FRAME.LOCALHOST/index.html"));
+        assert!(ok("about:blank"));
+
+        assert!(!ok("https://evil.example.com/"));
+        assert!(!ok("http://frame.localhost/index.html"));
+        assert!(!ok("https://frame.localhost.evil.com/"));
+        assert!(!ok("https://frame.localhost@evil.com/"));
+        assert!(!ok("https://frame.localhost:8443/"));
+        assert!(!ok("https://framexlocalhost/"));
+        assert!(!ok("file:///C:/Windows/win.ini"));
+        assert!(!ok("javascript:alert(1)"));
+        assert!(!ok("data:text/html,<script>1</script>"));
+        assert!(!ok(""));
+        assert!(!ok("https://frame.localhos"));
+        assert!(!ok("https://\u{e9}frame.localhost/"));
     }
 
     #[test]

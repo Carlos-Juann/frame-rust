@@ -293,18 +293,9 @@ pub enum UiRequest {
     },
     /// Manually trigger a GitHub Releases update check.
     CheckForUpdates,
-    /// Download and launch a newer `.msi` installer (or open the release page).
-    InstallUpdate {
-        /// Direct GitHub `.msi` download URL, if available.
-        #[serde(default)]
-        msi_url: Option<String>,
-        /// Suggested `.msi` filename.
-        #[serde(default)]
-        msi_name: Option<String>,
-        /// Fallback GitHub release HTML URL.
-        #[serde(default)]
-        release_url: Option<String>,
-    },
+    /// Open the project's fixed GitHub releases page in the default browser (notify-only
+    /// updates: frame-rust never downloads or installs anything by itself).
+    OpenUpdatePage,
     /// Open a validated `https://` or `steam://` URL in the OS handler.
     OpenExternalUrl {
         /// Target URL.

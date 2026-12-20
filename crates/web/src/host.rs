@@ -9,12 +9,14 @@ use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{
-    MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
-    WebViewExtWindows,
+    MemoryUsageLevel, NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 use crate::error::{Result, WebError};
-use crate::protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, serve_local_asset};
+use crate::protocol::{
+    WALLPAPER_PROTOCOL_SCHEME, build_entry_url, is_local_origin_url, serve_local_asset,
+};
 use crate::shim::{
     MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
     build_apply_general_properties_js, build_apply_user_properties_js, build_audio_dispatch_js,
@@ -134,11 +136,10 @@ impl WebWallpaperView {
         // `webview-wallpaper` profile with `HRESULT(0x8007139F)` (`ERROR_INVALID_STATE`).
         const BROWSER_ARGS: &str = "\
             --autoplay-policy=no-user-gesture-required \
-            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
+            --disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
             --no-first-run \
             --no-default-browser-check \
             --disable-domain-reliability \
-            --disable-client-side-phishing-detection \
             --disable-breakpad \
             --disable-background-networking \
             --disable-component-update \
@@ -180,6 +181,20 @@ impl WebWallpaperView {
                 .with_https_scheme(true)
                 .with_initialization_script(&preload_js)
                 .with_additional_browser_args(BROWSER_ARGS)
+                // Top-level navigation is confined to the wallpaper's own local origin and popups
+                // are denied, so a (possibly third-party) web wallpaper cannot redirect the page
+                // to an arbitrary site. Subresources and iframes are unaffected.
+                .with_navigation_handler(|url| {
+                    let allowed = is_local_origin_url(&url, WALLPAPER_PROTOCOL_SCHEME);
+                    if !allowed {
+                        tracing::warn!(%url, "blocked web wallpaper top-level navigation");
+                    }
+                    allowed
+                })
+                .with_new_window_req_handler(|url, _features| {
+                    tracing::warn!(%url, "blocked web wallpaper popup window");
+                    NewWindowResponse::Deny
+                })
                 .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
                     serve_local_asset(&root_for_protocol, &req)
                 })

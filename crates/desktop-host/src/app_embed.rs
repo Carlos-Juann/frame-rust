@@ -26,6 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+};
 use windows::core::{BOOL, PCWSTR};
 
 use crate::error::{DesktopHostError, Result, win32_err};
@@ -96,6 +99,10 @@ pub struct AppWallpaperConfig {
     pub args: Vec<String>,
     /// Maximum time to wait for the child process to create a visible top-level window.
     pub window_discover_timeout: Duration,
+    /// Set to `true` only after the user explicitly approved running this executable (see
+    /// [`AppWallpaperConfig::confirm_launch`]). [`EmbeddedAppWallpaper::launch_into`] refuses to
+    /// spawn anything while this is `false`.
+    pub user_confirmed: bool,
 }
 
 impl AppWallpaperConfig {
@@ -107,8 +114,48 @@ impl AppWallpaperConfig {
             executable,
             args: Vec::new(),
             window_discover_timeout: Duration::from_secs(5),
+            user_confirmed: false,
         }
     }
+
+    /// Shows a native modal warning asking whether `executable` may be run as a wallpaper.
+    ///
+    /// Application wallpapers are ordinary programs with the user's full privileges, and they can
+    /// arrive inside imported archives or Workshop items, so launching one always needs an
+    /// explicit decision. Returns `true` only when the user picks **Yes**; **No** is the default
+    /// button, and closing the dialog counts as **No**.
+    #[must_use]
+    pub fn confirm_launch(&self) -> bool {
+        let args_line = if self.args.is_empty() {
+            String::new()
+        } else {
+            format!("\nArguments: {}\n", self.args.join(" "))
+        };
+        let text = format!(
+            "frame-rust is about to run this program as an animated wallpaper:\n\n{}\n{args_line}\n\
+             Application wallpapers are ordinary programs with full access to your files and \
+             account. Only continue if you trust where this wallpaper came from.\n\n\
+             Run this program?",
+            self.executable.display()
+        );
+        let text_w = to_wide_nul(&text);
+        let caption_w = to_wide_nul("frame-rust - Run application wallpaper?");
+        // SAFETY: `text_w` and `caption_w` are valid NUL-terminated UTF-16 strings that outlive
+        // the call; a null owner window makes the dialog an ordinary top-most modal message box.
+        let answer = unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR::from_raw(text_w.as_ptr()),
+                PCWSTR::from_raw(caption_w.as_ptr()),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        };
+        answer == IDYES
+    }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Manages one external Application wallpaper process embedded inside a [`WallpaperWindow`].
@@ -125,6 +172,13 @@ impl EmbeddedAppWallpaper {
     /// Spawns `cfg.executable`, binds it to a kill-on-close Job Object, waits for its main
     /// visible window, strips chrome/taskbar styles, and embeds it into `host_window`.
     pub fn launch_into(host_window: &WallpaperWindow, cfg: &AppWallpaperConfig) -> Result<Self> {
+        if !cfg.user_confirmed {
+            return Err(DesktopHostError::AppEmbed(format!(
+                "refusing to run `{}`: the user has not confirmed launching this application \
+                 wallpaper",
+                cfg.executable.display()
+            )));
+        }
         if !cfg.executable.is_file() {
             return Err(DesktopHostError::AppEmbed(format!(
                 "executable not found: `{}`",
@@ -383,5 +437,14 @@ mod tests {
     fn job_object_kill_on_close_creates_and_drops_cleanly() {
         let job = JobObjectGuard::create_kill_on_close().expect("create win32 job object");
         drop(job);
+    }
+
+    #[test]
+    fn app_wallpaper_config_requires_explicit_confirmation_by_default() {
+        let cfg = AppWallpaperConfig::new(PathBuf::from("C:/apps/demo.exe"));
+        assert!(
+            !cfg.user_confirmed,
+            "launching an application wallpaper must never be pre-approved"
+        );
     }
 }

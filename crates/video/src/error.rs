@@ -57,7 +57,7 @@ impl fmt::Display for VideoError {
                 )?;
                 writeln!(
                     f,
-                    "Place an LGPL-2.1 build (`-Dgpl=false`) in `third_party/mpv/libmpv-2.dll`, next to the executable, on PATH, or pass `--mpv-dll <path>` / `FRAME_MPV_DLL`."
+                    "Place an LGPL-2.1 build (`-Dgpl=false`) as `libmpv-2.dll` next to the executable (or in its `bin` folder), or pass `--mpv-dll <path>` / `FRAME_MPV_DLL`. Debug builds also look in `third_party/mpv/` and on PATH."
                 )?;
                 writeln!(f, "Searched locations:")?;
                 for p in searched {
