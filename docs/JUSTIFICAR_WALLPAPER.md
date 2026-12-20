@@ -45,7 +45,7 @@ Internamente Scene, Live2D e imagen/GIF intercambian izquierda/derecha antes de 
   viejos, el intercambio con Mirror y la matemática de ventana: recorte y barras, ambos lados,
   ajuste exacto = sin movimiento), `cargo test -p frame-video` (valor de `video-align-x`),
   clippy `-D warnings` sobre `frame-scene`, rustfmt de todo el workspace, `node --check`.
-- Solo en CI de Windows (esos crates no compilan en Linux): `frame-render` (Scene/Live2D, incluido
+- CI de Windows (run 50681979416, verde; el primer intento falló por clippy `too_many_arguments` en `Live2DRenderBundle::build` y se corrigió): fmt, clippy `-D warnings` y tests de todo el workspace. Esos crates no compilan en Linux: `frame-render` (Scene/Live2D, incluido
   el test de la matriz de Live2D), `frame-web` (`object-position`), `frame-tools`, `frame-ui`.
 - **No probado a mano en Windows.** Dos puntos a mirar en la prueba manual: que `libmpv`
   (embebido con `wid`) respete `video-align-x` con Fit/Fill/Center, y que las escenas
