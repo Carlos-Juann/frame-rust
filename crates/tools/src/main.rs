@@ -2220,7 +2220,6 @@ fn print_help() {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn eco_cap_lowers_but_never_raises_the_frame_rate() {
         assert_eq!(
@@ -2240,6 +2239,7 @@ mod tests {
         assert_eq!(effective_frame_interval(0, None), Duration::from_secs(1));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_video_diagnostics_describe_egl_and_decoder_preference() {
         for backend in [
