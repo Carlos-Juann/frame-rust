@@ -132,9 +132,6 @@ impl Default for WallpaperDisplayOverride {
 impl WallpaperDisplayOverride {
     /// Clamps all numeric fields to safe ranges and normalizes `alignment`.
     pub fn sanitize(&mut self) {
-        if self.battery_eco_fps != 0 {
-            self.battery_eco_fps = self.battery_eco_fps.clamp(5, 60);
-        }
         self.alignment = normalize_alignment(&self.alignment);
         self.playback_speed = clamp_finite(self.playback_speed, 0.25, 2.0, 1.0);
         self.saturation = clamp_finite(self.saturation, 0.0, 2.0, 1.0);
@@ -1057,6 +1054,9 @@ impl AppSettings {
 
     /// Clamps numeric fields and normalizes quality/shadow strings into valid ranges.
     pub fn sanitize(&mut self) {
+        if self.battery_eco_fps != 0 {
+            self.battery_eco_fps = self.battery_eco_fps.clamp(5, 60);
+        }
         let language = self.language.trim().to_ascii_lowercase();
         self.language = match language.as_str() {
             "auto" => "auto".to_string(),
