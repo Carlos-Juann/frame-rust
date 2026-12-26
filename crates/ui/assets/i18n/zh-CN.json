@@ -477,6 +477,7 @@
   "settings.weAssetsFolder": "Wallpaper Engine 资产文件夹",
   "settings.weAssetsPlaceholder": "从 Steam 库自动检测",
   "sort.added": "最近添加",
+  "library.reverseSort": "反转顺序",
   "sort.updated": "最近更新",
   "sort.name": "名称",
   "sort.source": "来源",

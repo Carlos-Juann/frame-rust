@@ -498,6 +498,10 @@ impl MediaWallpaperView {
             .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 serve_media_request(&media_path, &html, &req)
             })
+            .with_navigation_handler(|url| {
+                crate::protocol::is_local_origin_url(&url, MEDIA_PROTOCOL_SCHEME)
+            })
+            .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
             .with_url(format!(
                 "https://{MEDIA_PROTOCOL_SCHEME}.localhost/index.html"
             ))

@@ -291,6 +291,20 @@ impl WebWallpaperView {
                         }
                     }
                 })
+                // The page stays on its own local origin and cannot open windows.
+                // Subresources and iframes are unaffected.
+                .with_navigation_handler(|url| {
+                    let allowed =
+                        crate::protocol::is_local_origin_url(&url, WALLPAPER_PROTOCOL_SCHEME);
+                    if !allowed {
+                        tracing::warn!(%url, "blocked web wallpaper top-level navigation");
+                    }
+                    allowed
+                })
+                .with_new_window_req_handler(|url, _features| {
+                    tracing::warn!(%url, "blocked web wallpaper popup window");
+                    wry::NewWindowResponse::Deny
+                })
                 .with_url(&entry_url)
                 .build_as_child(parent_window);
             match res {

@@ -51,7 +51,7 @@ use crate::sources::{
 use crate::supervisor::WallpaperSupervisor;
 use crate::supervisor::connected_monitors;
 use crate::updater::{
-    CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
+    UpdateCheckResult, UpdateDownloadProgress, check_for_updates, display_version,
     download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
 };
 #[cfg(target_os = "linux")]
@@ -139,6 +139,23 @@ impl Drop for ComApartmentGuard {
     }
 }
 
+/// Today's local calendar day as `YYYY-MM-DD`, the key of the once-a-day update popup.
+#[cfg(windows)]
+fn today_key() -> String {
+    // SAFETY: `GetLocalTime` takes no arguments and returns the struct by value.
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay)
+}
+
+/// Days since the Unix epoch (UTC).
+#[cfg(not(windows))]
+fn today_key() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (secs / 86_400).to_string()
+}
+
 /// Active WebView2 UI window session.
 ///
 /// Field drop order is critical: `webview` MUST drop before `_web_context` and `window` so
@@ -200,7 +217,7 @@ impl UiSession {
         ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
         devtools: bool,
     ) -> Result<Self, String> {
-        let window = UiWindow::new(concat!("frame-rust ", env!("CARGO_PKG_VERSION")), 1360, 860)?;
+        let window = UiWindow::new(&format!("frame-rust {}", display_version()), 1360, 860)?;
         let (w, h) = window.client_size();
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -1848,7 +1865,8 @@ impl UiApp {
             status: self.supervisor.status(&self.settings),
             accent: self.accent.clone(),
             config_path: self.config_path.to_string_lossy().into_owned(),
-            app_version: CURRENT_VERSION.to_string(),
+            app_version: display_version(),
+            update_prompt_due: self.settings.update_prompt_due(&today_key()),
             we_installed: self.we_installed,
             is_portable_install: is_portable_install(),
             catalog: list_free_catalog(&installed_ids),
@@ -3662,6 +3680,10 @@ impl UiApp {
                     }));
                 }
             },
+            UiRequest::UpdatePromptShown => {
+                self.settings.mark_update_prompted(&today_key());
+                self.save_settings();
+            }
             UiRequest::CheckForUpdates => {
                 self.upkeep.forget_announced();
                 let tx = self.update_tx.clone();

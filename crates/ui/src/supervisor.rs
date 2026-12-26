@@ -2114,6 +2114,7 @@ impl Drop for WallpaperSupervisor {
 #[cfg(windows)]
 #[must_use]
 pub fn resolve_worker_executable() -> PathBuf {
+    let mut expected = PathBuf::from("frame-tools.exe");
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -2125,26 +2126,32 @@ pub fn resolve_worker_executable() -> PathBuf {
         if sibling.is_file() {
             return sibling;
         }
-        // Handle `target/<profile>/deps/` and `target/<profile>/build/<crate>/<hash>/out/` test binaries.
-        for ancestor in dir.ancestors().skip(1).take(5) {
-            let candidate = ancestor.join("frame-tools.exe");
-            if candidate.is_file() {
-                return candidate;
+        // Handle `target/<profile>/deps/` and `target/<profile>/build/<crate>/<hash>/out/` test
+        // binaries. Debug builds only.
+        if cfg!(debug_assertions) {
+            for ancestor in dir.ancestors().skip(1).take(5) {
+                let candidate = ancestor.join("frame-tools.exe");
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
         }
+        // Not found: report the absolute path where it was expected.
+        expected = nested;
     }
-    #[cfg(debug_assertions)]
-    {
+    // Paths relative to the current directory could run a planted program: debug builds only.
+    if cfg!(debug_assertions) {
         let debug = PathBuf::from("target/debug/frame-tools.exe");
         if debug.is_file() {
             return debug;
         }
+        let release = PathBuf::from("target/release/frame-tools.exe");
+        if release.is_file() {
+            return release;
+        }
+        return debug;
     }
-    let release = PathBuf::from("target/release/frame-tools.exe");
-    if release.is_file() {
-        return release;
-    }
-    PathBuf::from("target/debug/frame-tools.exe")
+    expected
 }
 
 /// Resolves `frame-tools` beside the current executable or on the system (never the working

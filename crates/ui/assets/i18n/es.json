@@ -518,6 +518,7 @@
   "settings.weAssetsFolder": "Carpeta de recursos de Wallpaper Engine",
   "settings.weAssetsPlaceholder": "Detectar automáticamente desde la biblioteca de Steam",
   "sort.added": "Añadidos recientemente",
+  "library.reverseSort": "Invertir el orden",
   "sort.updated": "Actualizados recientemente",
   "sort.name": "Nombre",
   "sort.source": "Fuente",

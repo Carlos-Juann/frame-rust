@@ -29,6 +29,12 @@ pub const GITHUB_REPO_NAME: &str = "frame-rust";
 /// Current compiled application version (`Cargo.toml`).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The version as shown to the user. Cargo only accepts `3.4.0+1`; this fork calls it `3.4.0.1`.
+#[must_use]
+pub fn display_version() -> String {
+    CURRENT_VERSION.replace('+', ".")
+}
+
 /// Result of checking GitHub Releases for a newer version.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,6 +138,8 @@ impl PartialOrd for SemVer {
 #[must_use]
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    // Build metadata (`+1`, this fork's fourth number) takes no part in the comparison.
+    let trimmed = trimmed.split_once('+').map_or(trimmed, |(c, _)| c);
     let (core, is_prerelease) = match trimmed.split_once('-') {
         Some((c, _)) => (c, true),
         None => (trimmed, false),
@@ -1011,6 +1019,12 @@ fn query_winhttp_header_string(request: *mut c_void, query_flag: u32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_build_number_does_not_hide_upstream_releases() {
+        assert_eq!(parse_semver("3.4.0+1"), parse_semver("3.4.0"));
+        assert!(parse_semver("3.4.0+1").is_some());
+    }
 
     #[test]
     fn semver_ordering_handles_prerelease_and_major_bumps() {

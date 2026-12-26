@@ -457,6 +457,9 @@ pub struct AppSettings {
     pub sync_windows_lockscreen: bool,
     /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
     pub check_for_updates: bool,
+    /// Local day (`YYYY-MM-DD`) on which the "new version" popup last opened on its own.
+    #[serde(default)]
+    pub update_prompt_last_day: String,
     /// Whether the user has completed or skipped the first-run setup wizard.
     pub onboarding_completed: bool,
     /// Whether the user has dismissed the Steam Workshop first-visit info guide.
@@ -555,6 +558,7 @@ impl Default for AppSettings {
             sync_windows_wallpaper: true,
             sync_windows_lockscreen: false,
             check_for_updates: true,
+            update_prompt_last_day: String::new(),
             onboarding_completed: false,
             workshop_notice_dismissed: false,
             playlist_interval_minutes: 0,
@@ -1019,6 +1023,18 @@ impl AppSettings {
         true
     }
 
+    /// Returns `true` when the "new version" popup may open by itself on `today`: at most once
+    /// per calendar day, however many times the window is reopened.
+    #[must_use]
+    pub fn update_prompt_due(&self, today: &str) -> bool {
+        self.update_prompt_last_day != today
+    }
+
+    /// Records that the popup was shown on `today` (`YYYY-MM-DD`).
+    pub fn mark_update_prompted(&mut self, today: &str) {
+        self.update_prompt_last_day = today.to_string();
+    }
+
     /// Removes an imported external wallpaper entry by path.
     pub fn remove_imported_wallpaper(&mut self, path: &Path) -> bool {
         let key = normalize_wallpaper_key(path);
@@ -1229,6 +1245,15 @@ fn sanitize_lists(lists: &mut Vec<NamedPlaylist>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_popup_is_due_once_per_calendar_day() {
+        let mut s = AppSettings::default();
+        assert!(s.update_prompt_due("2026-12-26"));
+        s.mark_update_prompted("2026-12-26");
+        assert!(!s.update_prompt_due("2026-12-26"));
+        assert!(s.update_prompt_due("2026-12-27"));
+    }
 
     #[test]
     fn library_folders_are_cleaned_and_persist() {

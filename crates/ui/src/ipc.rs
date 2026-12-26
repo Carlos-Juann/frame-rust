@@ -457,6 +457,8 @@ pub enum UiRequest {
     },
     /// Manually trigger a GitHub Releases update check.
     CheckForUpdates,
+    /// The "new version" popup opened on its own; it stays quiet until tomorrow.
+    UpdatePromptShown,
     /// Download and launch a newer `.msi` installer (or open the release page).
     InstallUpdate {
         /// Direct GitHub `.msi` download URL, if available.
@@ -595,6 +597,8 @@ pub struct UiStateSnapshot {
     pub config_path: String,
     /// Compiled `frame-rust` semantic version (e.g. `"1.0.0"`).
     pub app_version: String,
+    /// `true` while the update popup has not opened on its own today.
+    pub update_prompt_due: bool,
     /// Whether a local Steam Wallpaper Engine installation/workshop folder was detected.
     pub we_installed: bool,
     /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.

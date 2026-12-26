@@ -8,6 +8,10 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../ui/assets/app.ico");
         res.set("ProductName", "frame-rust");
+        // The fork shows `3.4.0+1` as `3.4.0.1`.
+        let version = env!("CARGO_PKG_VERSION").replace('+', ".");
+        res.set("FileVersion", &version);
+        res.set("ProductVersion", &version);
         res.set("CompanyName", "frame-rust Contributors");
         res.set("FileDescription", "frame-rust wallpaper worker");
         res.set("OriginalFilename", "frame-tools.exe");

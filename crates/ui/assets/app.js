@@ -491,6 +491,7 @@
     selectedKey: null,
     ctxTargetKey: null,
     sortBy: "title",
+    sortReversed: false,
     density: "medium",
     search: "",
     draftProps: {},
@@ -512,6 +513,9 @@
     updateInfo: null,
     updateModalOpen: false,
     updateAutoPromptedVersion: null,
+    // The backend lets the popup open by itself once a day; "Check now" always may.
+    updatePromptDue: false,
+    manualUpdateCheck: false,
     updateProgress: null,
 
     // Active quality draft in Settings (so segmented buttons stay crisp before Save)
@@ -724,6 +728,9 @@
     if (!state.catalog.some((c) => c.id === state.catalogSelectedId)) {
       state.catalogSelectedId = state.catalog[0] ? state.catalog[0].id : null;
     }
+    if (snapshot.updatePromptDue !== undefined) {
+      state.updatePromptDue = Boolean(snapshot.updatePromptDue);
+    }
     if (snapshot.updateInfo !== undefined) {
       const prevVer = state.updateInfo && state.updateInfo.latestVersion;
       state.updateInfo = snapshot.updateInfo;
@@ -732,9 +739,15 @@
         && state.updateInfo.updateAvailable
         && state.updateInfo.latestVersion
         && state.updateAutoPromptedVersion !== state.updateInfo.latestVersion
+        && (state.updatePromptDue || state.manualUpdateCheck)
       ) {
         state.updateAutoPromptedVersion = state.updateInfo.latestVersion;
         state.updateModalOpen = true;
+        if (!state.manualUpdateCheck) {
+          state.updatePromptDue = false;
+          post({ cmd: "updatePromptShown" });
+        }
+        state.manualUpdateCheck = false;
       } else if (
         prevVer
         && state.updateInfo
@@ -2231,13 +2244,15 @@
       return true;
     });
 
-    list.sort((a, b) => {
+    const direction = state.sortReversed ? -1 : 1;
+    const compare = (a, b) => {
       if (state.sortBy === "type") return a.wallpaperType.localeCompare(b.wallpaperType) || a.title.localeCompare(b.title);
       if (state.sortBy === "source") return a.source.localeCompare(b.source) || a.title.localeCompare(b.title);
       if (state.sortBy === "added") return b.addedAt - a.addedAt || a.title.localeCompare(b.title);
       if (state.sortBy === "updated") return b.updatedAt - a.updatedAt || a.title.localeCompare(b.title);
       return a.title.localeCompare(b.title);
-    });
+    };
+    list.sort((a, b) => direction * compare(a, b));
     return list;
   }
 
@@ -4752,6 +4767,7 @@
     });
     document.getElementById("btn-check-updates").addEventListener("click", () => {
       state.updateAutoPromptedVersion = null;
+      state.manualUpdateCheck = true;
       state.updateProgress = null;
       post({ cmd: "checkForUpdates" });
     });
@@ -4785,6 +4801,12 @@
 
     document.getElementById("sort-select").addEventListener("change", (e) => {
       state.sortBy = e.target.value;
+      renderGrid();
+    });
+    document.getElementById("btn-sort-reverse").addEventListener("click", (e) => {
+      state.sortReversed = !state.sortReversed;
+      e.currentTarget.setAttribute("aria-pressed", String(state.sortReversed));
+      e.currentTarget.textContent = state.sortReversed ? "↑" : "↓";
       renderGrid();
     });
 

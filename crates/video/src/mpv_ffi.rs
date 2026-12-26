@@ -362,7 +362,7 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
         paths.push(dir.join("bin").join("libmpv-2.dll"));
         paths.push(dir.join("bin").join("mpv-2.dll"));
         // Also find `third_party/mpv/` when running dev/test binaries from any working directory.
-        #[cfg(windows)]
+        #[cfg(all(windows, debug_assertions))]
         if let Some(workspace_root) = dir.parent().and_then(Path::parent) {
             paths.push(workspace_root.join("third_party/mpv/libmpv-2.dll"));
             paths.push(workspace_root.join("third_party/mpv/mpv-2.dll"));
@@ -370,13 +370,18 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
     }
     // CWD-relative candidates stay Windows-only: on Linux `dlopen` resolves a path with a `/`
     // against the working directory, which would let a planted file be loaded.
-    #[cfg(windows)]
+    #[cfg(all(windows, debug_assertions))]
     {
         paths.push(PathBuf::from("third_party/mpv/libmpv-2.dll"));
         paths.push(PathBuf::from("third_party/mpv/mpv-2.dll"));
     }
-    paths.push(PathBuf::from("libmpv-2.dll"));
-    paths.push(PathBuf::from("mpv-2.dll"));
+    // Bare names follow the Windows loader search order (current directory, PATH), so release
+    // builds only load a DLL that was named explicitly or that sits next to the program.
+    #[cfg(any(debug_assertions, not(windows)))]
+    {
+        paths.push(PathBuf::from("libmpv-2.dll"));
+        paths.push(PathBuf::from("mpv-2.dll"));
+    }
     #[cfg(target_os = "linux")]
     {
         paths.push(PathBuf::from("libmpv.so.2"));
@@ -387,7 +392,7 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
 
 impl MpvLibrary {
     /// Dynamically loads `libmpv` from an explicit path, `FRAME_MPV_DLL`, adjacent to
-    /// the executable, `third_party/mpv/`, or `PATH`.
+    /// the executable. Windows debug builds also try `third_party/mpv/` and `PATH`.
     pub fn load(explicit_override: Option<&Path>) -> Result<Arc<Self>> {
         let candidates = candidate_mpv_dll_paths(explicit_override);
         let mut last_error = String::from("no candidates attempted");
@@ -1008,13 +1013,17 @@ mod tests {
         let list = candidate_mpv_dll_paths(Some(custom));
         assert_eq!(list[0], custom);
         #[cfg(windows)]
-        assert!(
+        assert_eq!(
             list.iter()
-                .any(|p| p == Path::new("third_party/mpv/libmpv-2.dll"))
+                .any(|p| p == Path::new("third_party/mpv/libmpv-2.dll")),
+            cfg!(debug_assertions)
         );
         #[cfg(not(windows))]
         assert!(!list.iter().any(|p| p.starts_with("third_party")));
-        assert!(list.iter().any(|p| p == Path::new("mpv-2.dll")));
+        assert_eq!(
+            list.iter().any(|p| p == Path::new("mpv-2.dll")),
+            cfg!(any(debug_assertions, not(windows)))
+        );
     }
 
     #[cfg(target_os = "linux")]

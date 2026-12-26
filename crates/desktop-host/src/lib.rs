@@ -217,6 +217,8 @@ pub struct AppWallpaperConfig {
     pub args: Vec<String>,
     /// Maximum time to wait for the child process to create a visible top-level window.
     pub window_discover_timeout: Duration,
+    /// Set to `true` only after the user approved running this executable.
+    pub user_confirmed: bool,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -229,6 +231,7 @@ impl AppWallpaperConfig {
             executable,
             args: Vec::new(),
             window_discover_timeout: Duration::from_secs(5),
+            user_confirmed: false,
         }
     }
 }
