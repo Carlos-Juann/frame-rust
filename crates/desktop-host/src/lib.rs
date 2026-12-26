@@ -66,7 +66,7 @@ pub use monitor::{
 #[cfg(any(windows, target_os = "linux"))]
 pub use pause::{
     AppPauseRule, AppRuleBehavior, FullscreenPauseScope, PausePolicy, PauseReason, PauseSignals,
-    evaluate_app_rule_mute, evaluate_pause_states,
+    evaluate_app_rule_mute, evaluate_fps_cap, evaluate_pause_states,
 };
 #[cfg(windows)]
 pub use pause::{query_battery_saver_active, query_on_battery_power, sample_live_pause_signals};
@@ -110,6 +110,8 @@ pub struct HostFrameEvents {
     /// `true` if a user-defined per-app rule requests muting audio while the current foreground
     /// application is active.
     pub app_rule_mute: bool,
+    /// Battery eco frame-rate cap to apply now, or `None` for the configured rate.
+    pub fps_cap: Option<u32>,
     /// `true` if `WM_QUIT` was received.
     pub quit_requested: bool,
 }

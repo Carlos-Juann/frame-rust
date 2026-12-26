@@ -3904,6 +3904,13 @@
     document.getElementById("set-pause-bat").checked = Boolean(state.settings.pauseOnBatterySaver);
     const pauseBatteryEl = document.getElementById("set-pause-battery");
     if (pauseBatteryEl) pauseBatteryEl.checked = Boolean(state.settings.pauseOnBattery);
+    document.getElementById("set-pause-remote").checked = state.settings.pauseOnRemoteSession !== false;
+    const ecoFpsEl = document.getElementById("set-eco-fps");
+    const eco = String(Number(state.settings.batteryEcoFps) || 0);
+    if (!Array.from(ecoFpsEl.options).some((o) => o.value === eco)) {
+      ecoFpsEl.add(new Option(`${eco} FPS`, eco));
+    }
+    ecoFpsEl.value = eco;
     const pauseFreeMemEl = document.getElementById("set-pause-free-mem");
     if (pauseFreeMemEl) pauseFreeMemEl.checked = Boolean(state.settings.pauseFreeMemory);
     document.getElementById("set-wallpaper-cache").checked = Boolean(state.settings.wallpaperCache);
@@ -5259,6 +5266,8 @@
         pause_on_maximized: document.getElementById("set-pause-max").checked,
         pause_on_battery_saver: document.getElementById("set-pause-bat").checked,
         pause_on_battery: document.getElementById("set-pause-battery").checked,
+        pause_on_remote_session: document.getElementById("set-pause-remote").checked,
+        battery_eco_fps: Number(document.getElementById("set-eco-fps").value) || 0,
         pause_free_memory: Boolean(document.getElementById("set-pause-free-mem") && document.getElementById("set-pause-free-mem").checked),
         wallpaper_cache: document.getElementById("set-wallpaper-cache").checked,
         smooth_transition: document.getElementById("set-smooth-transition").checked,

@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- Defense in depth against script injection through untrusted wallpaper metadata:
+       only same-origin scripts may run (no inline scripts / event-handler attributes), and the UI
+       cannot open network connections itself (all network access goes through the Rust backend). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
   <title>frame-rust</title>
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="picker.css" />
@@ -1230,6 +1234,37 @@
                 </div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="set-pause-battery" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="3.5" width="13" height="8.5" rx="1.3"/><path d="M6.5 15H11.5M9 12V15" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title" data-i18n="settings.pauseRemote">Pause during Remote Desktop</div>
+                  <div class="setting-desc" data-i18n="settings.pauseRemoteDesc">Stop rendering while this session is shown through RDP</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-pause-remote" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="5.5" width="11.5" height="7" rx="1.3"/><path d="M15.5 7.8V10.2M5.5 9H9.5" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title" data-i18n="settings.ecoMode">Battery eco mode</div>
+                  <div class="setting-desc" data-i18n="settings.ecoModeDesc">Lower the frame rate on battery instead of pausing (scene, Live2D and color wallpapers; ignored if "Pause on battery power" is on)</div>
+                </div>
+              </div>
+              <select id="set-eco-fps" class="win-select">
+                <option value="0" data-i18n="settings.ecoOff">Off</option>
+                <option value="24">24 FPS</option>
+                <option value="15">15 FPS</option>
+                <option value="10">10 FPS</option>
+              </select>
             </div>
 
             <div class="win-setting-card">

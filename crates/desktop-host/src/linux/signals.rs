@@ -161,6 +161,7 @@ pub(crate) fn pause_signals(
     });
     PauseSignals {
         session_locked: system.session_locked || shell.is_some_and(|s| s.locked),
+        remote_session: false,
         // Windows' Battery Saver only engages on battery power; the `power-saver` profile is a
         // lasting choice that also exists on desktops.
         battery_saver_active: system.power_saver && system.on_battery,

@@ -252,6 +252,12 @@ pub enum UiRequest {
         /// Pause whenever running on laptop battery power.
         #[serde(default)]
         pause_on_battery: Option<bool>,
+        /// Pause while the session is displayed through Remote Desktop.
+        #[serde(default)]
+        pause_on_remote_session: Option<bool>,
+        /// Battery eco mode FPS cap (`0` = off).
+        #[serde(default)]
+        battery_eco_fps: Option<u32>,
         /// Unload scene GPU textures and swapchains while paused to free VRAM (#27).
         #[serde(default)]
         pause_free_memory: Option<bool>,
@@ -892,6 +898,10 @@ pub struct UiSettingsDto {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power.
     pub pause_on_battery: bool,
+    /// Pause during Remote Desktop.
+    pub pause_on_remote_session: bool,
+    /// Battery eco mode FPS cap (`0` = off).
+    pub battery_eco_fps: u32,
     /// Unload scene GPU memory while paused ("Stop (free memory)").
     pub pause_free_memory: bool,
     /// Show the last picture of the wallpaper while it loads again.
@@ -973,6 +983,8 @@ impl From<&AppSettings> for UiSettingsDto {
             pause_on_maximized: s.pause_on_maximized,
             pause_on_battery_saver: s.pause_on_battery_saver,
             pause_on_battery: s.pause_on_battery,
+            pause_on_remote_session: s.pause_on_remote_session,
+            battery_eco_fps: s.battery_eco_fps,
             pause_free_memory: s.pause_free_memory,
             wallpaper_cache: s.wallpaper_cache,
             smooth_transition: s.smooth_transition,

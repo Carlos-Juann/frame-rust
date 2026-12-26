@@ -1284,6 +1284,8 @@ mod tests {
                 "{path}"
             );
         }
+        // Script injected through wallpaper metadata must not run.
+        assert!(INDEX_HTML.contains("script-src 'self';"));
         // Root-relative asset references work under both custom-protocol origins.
         assert!(!INDEX_HTML.contains("frameui.localhost"));
         assert!(!APP_JS.contains("frameui.localhost"));

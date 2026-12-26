@@ -947,7 +947,6 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let start = Instant::now();
     let mut sim_time_sec = 0.0f32;
     let mut last_sim_tick: Option<Instant> = None;
-    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
     let mut rendered_frames = 0u64;
@@ -1269,6 +1268,7 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         }
         // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
         let now = Instant::now();
+        let frame_interval = crate::effective_frame_interval(fps, events.fps_cap);
         next_frame = (next_frame + frame_interval).max(now);
 
         if let Some(prev) = last_sim_tick {

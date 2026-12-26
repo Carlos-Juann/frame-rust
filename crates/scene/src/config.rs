@@ -132,6 +132,9 @@ impl Default for WallpaperDisplayOverride {
 impl WallpaperDisplayOverride {
     /// Clamps all numeric fields to safe ranges and normalizes `alignment`.
     pub fn sanitize(&mut self) {
+        if self.battery_eco_fps != 0 {
+            self.battery_eco_fps = self.battery_eco_fps.clamp(5, 60);
+        }
         self.alignment = normalize_alignment(&self.alignment);
         self.playback_speed = clamp_finite(self.playback_speed, 0.25, 2.0, 1.0);
         self.saturation = clamp_finite(self.saturation, 0.0, 2.0, 1.0);
@@ -401,6 +404,12 @@ pub struct AppSettings {
     pub pause_on_battery_saver: bool,
     /// Pause whenever running on laptop battery power (`ACLineStatus == 0`), even without Battery Saver.
     pub pause_on_battery: bool,
+    /// Pause while the session is displayed through Remote Desktop (RDP) (default `true`).
+    #[serde(default = "default_true")]
+    pub pause_on_remote_session: bool,
+    /// Battery eco mode: FPS cap while on battery (`0` = off, otherwise `5..=60`).
+    #[serde(default)]
+    pub battery_eco_fps: u32,
     /// Unload scene GPU resources (`wgpu` textures, render targets, swapchain) after 2s of pause
     /// to return VRAM to idle for fullscreen games ("Stop (free memory)" mode, issue #27).
     #[serde(default)]
@@ -539,6 +548,8 @@ impl Default for AppSettings {
             pause_on_maximized: true,
             pause_on_battery_saver: true,
             pause_on_battery: false,
+            pause_on_remote_session: true,
+            battery_eco_fps: 0,
             pause_free_memory: false,
             wallpaper_cache: false,
             smooth_transition: true,
@@ -1771,5 +1782,30 @@ mod tests {
 
         assert_eq!(cfg.clear_hidden_wallpapers(), 1);
         assert!(!cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
+    }
+
+    #[test]
+    fn power_settings_default_safely_when_loading_older_files() {
+        let cfg: AppSettings =
+            serde_json::from_str(r#"{"target_fps": 45}"#).expect("older settings file");
+        assert_eq!(cfg.target_fps, 45);
+        assert!(cfg.pause_on_remote_session);
+        assert_eq!(cfg.battery_eco_fps, 0);
+    }
+
+    #[test]
+    fn sanitize_clamps_battery_eco_fps_but_keeps_zero_as_off() {
+        let mut cfg = AppSettings {
+            battery_eco_fps: 1,
+            ..AppSettings::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.battery_eco_fps, 5);
+        cfg.battery_eco_fps = 500;
+        cfg.sanitize();
+        assert_eq!(cfg.battery_eco_fps, 60);
+        cfg.battery_eco_fps = 0;
+        cfg.sanitize();
+        assert_eq!(cfg.battery_eco_fps, 0);
     }
 }

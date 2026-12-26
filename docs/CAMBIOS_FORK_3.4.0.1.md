@@ -9,9 +9,12 @@
 - GitHub Actions solo manual y solo ZIP portable de Windows.
 
 El aviso de actualizaciones sigue consultando el repositorio del autor.
+- Política de seguridad de contenido (CSP) en la interfaz.
+- Pausa durante sesiones de Escritorio Remoto (activada por defecto).
+- Modo eco en batería: tope de FPS en escenas, Live2D y colores.
 
 ## Pendiente
-CSP en la interfaz, pausa por Escritorio Remoto, modo eco en batería y wallpapers de shader.
+Wallpapers de shader.
 
 ## Probar a mano
 - Aplicar un wallpaper `.exe`: aparece la confirmación.
