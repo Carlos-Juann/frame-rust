@@ -2386,15 +2386,65 @@
     if (hoveredAnimCard === target) hoveredAnimCard = null;
   }
 
-  function updateCardSelection(prevKey, nextKey) {
-    if (prevKey && prevKey !== nextKey) {
-      const oldCard = libraryCardCache.get(prevKey);
-      if (oldCard) oldCard.classList.remove("is-selected");
+  // More than one card picked, as in a file manager. With one, `selectedKey` alone says which.
+  const multiKeys = new Set();
+  let anchorKey = null;
+
+  function updateCardSelection() {
+    for (const [key, card] of libraryCardCache) {
+      card.classList.toggle("is-selected", isCardSelected(key));
     }
-    if (nextKey) {
-      const newCard = libraryCardCache.get(nextKey);
-      if (newCard) newCard.classList.add("is-selected");
+  }
+
+  function isCardSelected(key) {
+    return multiKeys.size > 0 ? multiKeys.has(key) : key === state.selectedKey;
+  }
+
+  /** Shows `key` in the inspector, keeping the selection. */
+  function showInInspector(key) {
+    if (state.selectedKey !== key) {
+      state.selectedKey = key;
+      resetDraftFromSelected();
+      renderInspector();
     }
+    updateCardSelection();
+  }
+
+  function selectOnly(key) {
+    multiKeys.clear();
+    anchorKey = key;
+    showInInspector(key);
+  }
+
+  function toggleSelected(key) {
+    if (multiKeys.size === 0 && libraryCardCache.has(state.selectedKey)) multiKeys.add(state.selectedKey);
+    if (!multiKeys.delete(key)) multiKeys.add(key);
+    anchorKey = key;
+    const next = multiKeys.has(key) ? key : [...multiKeys].pop() || key;
+    if (multiKeys.size < 2) multiKeys.clear();
+    showInInspector(next);
+  }
+
+  /** Everything between the last clicked card and `key`, in the order on screen. */
+  function selectRange(key, keepOthers) {
+    const keys = getFilteredLibrary().map((w) => w.key);
+    const from = keys.indexOf(anchorKey || state.selectedKey);
+    const to = keys.indexOf(key);
+    if (from < 0 || to < 0) {
+      selectOnly(key);
+      return;
+    }
+    if (!keepOthers) multiKeys.clear();
+    for (const k of keys.slice(Math.min(from, to), Math.max(from, to) + 1)) multiKeys.add(k);
+    if (multiKeys.size < 2) multiKeys.clear();
+    showInInspector(key);
+  }
+
+  function selectAllShown() {
+    const keys = getFilteredLibrary().map((w) => w.key);
+    if (keys.length < 2) return;
+    for (const k of keys) multiKeys.add(k);
+    showInInspector(multiKeys.has(state.selectedKey) ? state.selectedKey : keys[0]);
   }
 
   function createWallpaperCard(wp) {
@@ -2456,20 +2506,17 @@
       }
     });
 
-    card.addEventListener("click", () => {
+    card.addEventListener("click", (e) => {
       const cur = card._wpData;
-      if (cur && state.selectedKey !== cur.key) {
-        const prevKey = state.selectedKey;
-        state.selectedKey = cur.key;
-        resetDraftFromSelected();
-        updateCardSelection(prevKey, cur.key);
-        renderInspector();
-      }
+      if (!cur) return;
+      if (e.shiftKey) selectRange(cur.key, e.ctrlKey || e.metaKey);
+      else if (e.ctrlKey || e.metaKey) toggleSelected(cur.key);
+      else selectOnly(cur.key);
     });
 
-    card.addEventListener("dblclick", () => {
+    card.addEventListener("dblclick", (e) => {
       const cur = card._wpData;
-      if (cur) {
+      if (cur && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         const prevKey = state.selectedKey;
         state.selectedKey = cur.key;
         updateCardSelection(prevKey, cur.key);
@@ -2482,12 +2529,10 @@
       if (!cur) return;
       e.preventDefault();
       e.stopPropagation();
-      const prevKey = state.selectedKey;
-      state.selectedKey = cur.key;
+      // A right click inside the selection acts on all of it.
+      if (multiKeys.has(cur.key)) showInInspector(cur.key);
+      else selectOnly(cur.key);
       state.ctxTargetKey = cur.key;
-      resetDraftFromSelected();
-      updateCardSelection(prevKey, cur.key);
-      renderInspector();
       openContextMenu(e.clientX, e.clientY, cur);
     });
 
@@ -2523,7 +2568,7 @@
   function syncWallpaperCard(card, wp) {
     card._wpData = wp;
     const { mediaSlot, favBtn, liveDot, titleEl } = card._refs;
-    card.classList.toggle("is-selected", wp.key === state.selectedKey);
+    card.classList.toggle("is-selected", isCardSelected(wp.key));
 
     const staticUrl = wp.previewThumbUrl || wp.previewUrl || null;
     if (staticUrl) {
@@ -2710,6 +2755,12 @@
     const emptyTitle = document.getElementById("empty-title");
     const emptySub = document.getElementById("empty-sub");
     const items = getFilteredLibrary();
+    // Cards filtered out of sight leave the selection, so that no action reaches them unseen.
+    const shownKeys = new Set(items.map((w) => w.key));
+    for (const key of [...multiKeys]) {
+      if (!shownKeys.has(key)) multiKeys.delete(key);
+    }
+    if (multiKeys.size < 2) multiKeys.clear();
 
     grid.className = `wallpaper-grid is-${state.density}`;
     empty.hidden = items.length > 0;
@@ -3077,26 +3128,33 @@
     if (hideBtn) hideBtn.hidden = Boolean(wp.isDeletable || wp.isImported);
 
     const plWrap = document.getElementById("ctx-playlists-wrap");
+    const many = multiKeys.size > 1;
+    menu.classList.toggle("is-selection", many);
     if (plWrap) {
-      plWrap.innerHTML = "";
-      if (state.playlistsDraft.length > 0) {
-        plWrap.hidden = false;
-        const hdr = document.createElement("div");
-        hdr.className = "ctx-playlists-label";
-        hdr.textContent = t("ctx.playlists", "Playlists");
-        plWrap.appendChild(hdr);
-        for (const pl of state.playlistsDraft) {
-          const inPl = (pl.items || []).includes(wp.normKey);
-          const itemBtn = document.createElement("button");
-          itemBtn.className = "ctx-item";
-          itemBtn.dataset.action = "togglePlaylist";
-          itemBtn.dataset.playlistId = pl.id;
-          itemBtn.textContent = `${inPl ? "✓ " : "+ "}${pl.name}`;
-          plWrap.appendChild(itemBtn);
+      plWrap.replaceChildren();
+      plWrap.hidden = false;
+      const hdr = document.createElement("div");
+      hdr.className = "ctx-playlists-label";
+      hdr.textContent = many
+        ? t("ctx.addSelected", "Add {count} selected to playlist", { count: multiKeys.size })
+        : t("ctx.playlists", "Playlists");
+      plWrap.appendChild(hdr);
+      const entry = (label, action, id) => {
+        const itemBtn = document.createElement("button");
+        itemBtn.className = "ctx-item";
+        itemBtn.dataset.action = action;
+        if (id) itemBtn.dataset.playlistId = id;
+        itemBtn.textContent = label;
+        plWrap.appendChild(itemBtn);
+      };
+      for (const pl of state.playlistsDraft) {
+        if (many) {
+          entry(`+ ${pl.name}`, "addSelectionToPlaylist", pl.id);
+        } else {
+          entry(`${(pl.items || []).includes(wp.normKey) ? "\u2713 " : "+ "}${pl.name}`, "togglePlaylist", pl.id);
         }
-      } else {
-        plWrap.hidden = true;
       }
+      entry(`+ ${t("ctx.newPlaylist", "New playlist")}`, "newPlaylist");
     }
 
     const folderWrap = document.getElementById("ctx-folders-wrap");
@@ -3241,47 +3299,47 @@
   function renderWallpaperDisplayControl(wp) {
     const card = document.getElementById("wp-display-card");
     if (card) {
-      const supportsDisplay =
-        wp.wallpaperType === "Scene" ||
-        wp.wallpaperType === "Video" ||
-        wp.wallpaperType === "Web" ||
-        wp.wallpaperType === "Live2D" ||
-        wp.wallpaperType === "Shader" ||
-        wp.wallpaperType === "Preset";
-      card.hidden = !supportsDisplay;
-      if (supportsDisplay) {
+      card.hidden = false;
+      {
+        const type = wp.wallpaperType;
         const alignSel = document.getElementById("wp-alignment");
         const speedInp = document.getElementById("wp-speed");
         const speedVal = document.getElementById("wp-speed-val");
-        const flipXInp = document.getElementById("wp-flip-x");
-        const flipYInp = document.getElementById("wp-flip-y");
-        const flipRow = document.getElementById("wp-flip-row");
-        const align = wp.alignment || (wp.wallpaperType === "Live2D" ? "contain" : "cover");
+        const align = wp.alignment || (type === "Live2D" ? "contain" : "cover");
         const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
         alignSel.value = align;
-        // A shader always fills the screen, so there is no alignment or position to choose.
-        const isShader = wp.wallpaperType === "Shader";
-        const alignRow = alignSel.closest(".prop-row");
-        if (alignRow) alignRow.hidden = isShader;
+        const at = Number.isFinite(Number(wp.positionX)) ? Number(wp.positionX) : 0.5;
+        document.getElementById("wp-justify").value = at < 0.25 ? "left" : at > 0.75 ? "right" : "center";
+        document.getElementById("wp-mirror").value =
+          wp.flipX && wp.flipY ? "both" : wp.flipX ? "horizontal" : wp.flipY ? "vertical" : "none";
+        document.getElementById("wp-framing-all").checked =
+          Boolean(state.settings && state.settings.framingForAll);
+
+        // These fill the screen or lay themselves out, so some choices change nothing on them.
+        const fillsScreen = type === "Web" || type === "Shader";
+        const noFraming = type === "Application" || type === "Music";
+        const note = document.getElementById("wp-framing-note");
+        note.hidden = !fillsScreen && !noFraming;
+        note.textContent = fillsScreen
+          ? t("inspector.framingFillsNote", "This type of wallpaper only honors mirroring, not alignment or justification.")
+          : noFraming
+            ? t("inspector.framingNoneNote", "This type of wallpaper does not honor alignment, justification or mirroring.")
+            : "";
+
+        const isStill = type === "Image" || type === "GIF" || /\.(gif|png|jpe?g|webp|bmp)$/i.test(wp.path || "");
+        document.getElementById("wp-speed-row").hidden = isStill || noFraming;
         speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
         speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
         updateSliderFill(speedInp);
-        if (flipRow) flipRow.hidden = wp.wallpaperType === "Live2D";
-        // Only a picture that Cover cuts has a part to choose; web pages lay themselves out.
-        const canPosition =
-          !isShader && align === "cover" && wp.wallpaperType !== "Web" && wp.wallpaperType !== "Live2D";
-        for (const axis of ["x", "y"]) {
-          const row = document.getElementById(`wp-position-${axis}-row`);
-          const inp = document.getElementById(`wp-position-${axis}`);
-          const out = document.getElementById(`wp-position-${axis}-val`);
-          if (!row || !inp || !out) continue;
-          row.hidden = !canPosition;
-          const at = Number(axis === "x" ? wp.positionX : wp.positionY);
-          inp.value = String(Math.round((Number.isFinite(at) ? at : 0.5) * 100));
-          out.textContent = `${inp.value}%`;
-          updateSliderFill(inp);
-        }
+
+        const yRow = document.getElementById("wp-position-y-row");
+        const yInp = document.getElementById("wp-position-y");
+        yRow.hidden = fillsScreen || noFraming || align === "stretch";
+        const atY = Number(wp.positionY);
+        yInp.value = String(Math.round((Number.isFinite(atY) ? atY : 0.5) * 100));
+        document.getElementById("wp-position-y-val").textContent = `${yInp.value}%`;
+        updateSliderFill(yInp);
         const stopRow = document.getElementById("wp-stop-row");
         const stopSel = document.getElementById("wp-stop-after");
         if (stopRow && stopSel) {
@@ -3299,8 +3357,6 @@
           document.getElementById("wp-stop-hint").hidden =
             limit < 0 || document.documentElement.dataset.platform === "linux";
         }
-        if (flipXInp) flipXInp.checked = Boolean(wp.flipX);
-        if (flipYInp) flipYInp.checked = Boolean(wp.flipY);
       }
     }
 
@@ -3394,6 +3450,30 @@
       playlists: state.playlistsDraft,
       active_playlist_id: state.activePlaylistIdDraft,
     });
+  }
+
+  function addToPlaylist(playlist, wallpapers) {
+    let added = 0;
+    for (const wp of wallpapers) {
+      if (!playlist.items.includes(wp.normKey)) {
+        playlist.items.push(wp.normKey);
+        added += 1;
+      }
+    }
+    post({
+      cmd: "savePlaylists",
+      playlists: state.playlistsDraft,
+      active_playlist_id: state.activePlaylistIdDraft,
+    });
+    showToast("info", t("toast.addedToPlaylist", "Added {count} to {name}", { count: added, name: playlist.name }));
+  }
+
+  function newPlaylist(name) {
+    const id = `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const playlist = { id, name, items: [] };
+    state.playlistsDraft.push(playlist);
+    if (!state.activePlaylistIdDraft) state.activePlaylistIdDraft = id;
+    return playlist;
   }
 
   function renderWallpaperAudioControl(wp) {
@@ -4638,6 +4718,12 @@
         toggleWallpaperInFolder(btn.dataset.folderId, wp);
       } else if (action === "newFolder") {
         startFolderName("", wp.normKey);
+      } else if (action === "addSelectionToPlaylist" || action === "newPlaylist") {
+        const chosen = multiKeys.size > 1 ? getFilteredLibrary().filter((w) => multiKeys.has(w.key)) : [wp];
+        const playlist = action === "newPlaylist"
+          ? newPlaylist(t("playlists.autoName", "Playlist {n}", { n: state.playlistsDraft.length + 1 }))
+          : state.playlistsDraft.find((p) => p.id === btn.dataset.playlistId);
+        if (playlist) addToPlaylist(playlist, chosen);
       } else if (action === "togglePlaylist") {
         const pid = btn.dataset.playlistId;
         if (pid) toggleWallpaperInPlaylist(pid, wp);
@@ -4885,8 +4971,9 @@
     const wpBriInp = document.getElementById("wp-brightness");
     const wpConInp = document.getElementById("wp-contrast");
     const wpGamInp = document.getElementById("wp-gamma");
-    const wpFlipXInp = document.getElementById("wp-flip-x");
-    const wpFlipYInp = document.getElementById("wp-flip-y");
+    const wpJustifySel = document.getElementById("wp-justify");
+    const wpMirrorSel = document.getElementById("wp-mirror");
+    const wpAllInp = document.getElementById("wp-framing-all");
     function pushWallpaperDisplay() {
       const wp = selectedWallpaper();
       if (!wp) return;
@@ -4905,17 +4992,19 @@
         brightness: Number.isFinite(bri) ? bri : 1.0,
         contrast: Number.isFinite(con) ? con : 1.0,
         gamma: Number.isFinite(gam) ? gam : 1.0,
-        flip_x: Boolean(wpFlipXInp && wpFlipXInp.checked),
-        flip_y: Boolean(wpFlipYInp && wpFlipYInp.checked),
-        position_x: Number(document.getElementById("wp-position-x").value) / 100,
+        flip_x: wpMirrorSel.value === "horizontal" || wpMirrorSel.value === "both",
+        flip_y: wpMirrorSel.value === "vertical" || wpMirrorSel.value === "both",
+        position_x: { left: 0, right: 1 }[wpJustifySel.value] ?? 0.5,
         position_y: Number(document.getElementById("wp-position-y").value) / 100,
         stop_after: Number(document.getElementById("wp-stop-after").value),
+        apply_to_all: wpAllInp.checked,
         apply_now: true,
       });
     }
     wpAlignSel.addEventListener("change", pushWallpaperDisplay);
-    if (wpFlipXInp) wpFlipXInp.addEventListener("change", pushWallpaperDisplay);
-    if (wpFlipYInp) wpFlipYInp.addEventListener("change", pushWallpaperDisplay);
+    for (const control of [wpJustifySel, wpMirrorSel, wpAllInp]) {
+      control.addEventListener("change", pushWallpaperDisplay);
+    }
     wpSpeedInp.addEventListener("input", () => {
       wpSpeedVal.textContent = `${Number(wpSpeedInp.value).toFixed(2)}×`;
       updateSliderFill(wpSpeedInp);
@@ -4926,14 +5015,12 @@
         Number(event.target.value) < 0 || document.documentElement.dataset.platform === "linux";
       pushWallpaperDisplay();
     });
-    for (const axis of ["x", "y"]) {
-      const inp = document.getElementById(`wp-position-${axis}`);
-      inp.addEventListener("input", () => {
-        document.getElementById(`wp-position-${axis}-val`).textContent = `${inp.value}%`;
-        updateSliderFill(inp);
-      });
-      inp.addEventListener("change", pushWallpaperDisplay);
-    }
+    const wpPositionY = document.getElementById("wp-position-y");
+    wpPositionY.addEventListener("input", () => {
+      document.getElementById("wp-position-y-val").textContent = `${wpPositionY.value}%`;
+      updateSliderFill(wpPositionY);
+    });
+    wpPositionY.addEventListener("change", pushWallpaperDisplay);
 
     [
       [wpSatInp, "wp-saturation-val", (v) => `${Math.round(v * 100)}%`],
@@ -5007,9 +5094,7 @@
     function createNamedPlaylist() {
       const name = (plNameInp.value || "").trim();
       if (!name) return;
-      const slug = `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      state.playlistsDraft.push({ id: slug, name, items: [] });
-      if (!state.activePlaylistIdDraft) state.activePlaylistIdDraft = slug;
+      newPlaylist(name);
       plNameInp.value = "";
       post({
         cmd: "savePlaylists",
@@ -5330,6 +5415,8 @@
         closeContextMenu();
         closeImportMenu();
         toggleNetworkMonitor(false);
+        multiKeys.clear();
+        updateCardSelection();
         if (document.activeElement === searchInp) {
           state.search = "";
           searchInp.value = "";
@@ -5337,6 +5424,10 @@
           searchInp.blur();
           renderGrid();
         }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !typing &&
+          (state.view === "installed" || state.view === "favorites")) {
+        e.preventDefault();
+        selectAllShown();
       } else if (e.key === "/" && !typing) {
         e.preventDefault();
         if (state.view === "discover") wsSearchInp.focus();

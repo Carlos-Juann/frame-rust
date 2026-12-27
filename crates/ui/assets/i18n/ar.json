@@ -878,5 +878,20 @@
   "folders.deleteConfirm": "هل تريد حذف المجلد \"{name}\"؟ تبقى خلفياته في مكتبتك.",
   "ctx.folders": "المجلدات",
   "library.emptyFolderTitle": "لا يوجد ما يُعرض في هذا المجلد",
-  "library.emptyFolderSub": "انقر بزر الفأرة الأيمن على خلفية لإضافتها هنا."
+  "library.emptyFolderSub": "انقر بزر الفأرة الأيمن على خلفية لإضافتها هنا.",
+  "inspector.justify": "المحاذاة الأفقية",
+  "inspector.justifyLeft": "يسار",
+  "inspector.justifyCenter": "وسط",
+  "inspector.justifyRight": "يمين",
+  "inspector.mirror": "عكس",
+  "inspector.mirrorOff": "إيقاف",
+  "inspector.mirrorBoth": "كلاهما",
+  "inspector.applyAll": "الكل",
+  "inspector.applyAllHint": "تطبيق هذه المحاذاة والعكس على جميع الخلفيات.",
+  "inspector.framingFillsNote": "هذا النوع من الخلفيات يدعم العكس فقط دون المحاذاة.",
+  "inspector.framingNoneNote": "هذا النوع من الخلفيات لا يدعم المحاذاة أو العكس.",
+  "ctx.addSelected": "إضافة {count} من العناصر المحددة إلى قائمة التشغيل",
+  "ctx.newPlaylist": "قائمة تشغيل جديدة",
+  "toast.addedToPlaylist": "تمت إضافة {count} إلى {name}",
+  "playlists.autoName": "قائمة التشغيل {n}"
 }

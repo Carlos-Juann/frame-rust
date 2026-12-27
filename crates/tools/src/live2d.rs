@@ -204,6 +204,14 @@ pub(crate) fn cmd_render_live2d(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy)]
+struct Live2DFraming {
+    alignment: SceneAlignment,
+    position: [f32; 2],
+    flip: [bool; 2],
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 struct Live2DRenderBundle {
     // Drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
@@ -219,7 +227,7 @@ impl Live2DRenderBundle {
         model3_path: &Path,
         clear_color: [f32; 3],
         bg_image: Option<&Path>,
-        alignment: SceneAlignment,
+        framing: Live2DFraming,
     ) -> Result<Self, String> {
         let instance = GpuContext::create_instance(gpu_cfg);
         let first_win = host
@@ -259,7 +267,8 @@ impl Live2DRenderBundle {
         let mut renderer =
             Live2DRenderer::load(&gpu, model3_path, target_format, clear_color, bg_image)
                 .map_err(|e| e.to_string())?;
-        renderer.set_alignment(alignment);
+        renderer.set_alignment(framing.alignment);
+        renderer.set_framing(framing.position, framing.flip);
         trim_process_working_set();
 
         Ok(Self {
@@ -336,10 +345,21 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     let bg_image = resolve_bg_image(&input, project.as_ref(), &saved_settings);
     // Live2D characters default to `Contain` (full character framed, never zoomed 1.78×)
     // unless the user explicitly selects another alignment override.
-    let alignment = saved_settings
-        .explicit_display_override_for_path(&input)
-        .map(|disp| SceneAlignment::parse(&disp.alignment))
-        .unwrap_or(SceneAlignment::Contain);
+    let saved = saved_settings.explicit_display_override_for_path(&input);
+    let alignment = saved.as_ref().map_or(SceneAlignment::Contain, |disp| {
+        SceneAlignment::parse(&disp.alignment)
+    });
+    let (position, flip) = saved.map_or(([0.5; 2], [false; 2]), |disp| {
+        (
+            [disp.position_x, disp.position_y],
+            [disp.flip_x, disp.flip_y],
+        )
+    });
+    let framing = Live2DFraming {
+        alignment,
+        position,
+        flip,
+    };
 
     let dpi_status = enable_per_monitor_dpi_awareness();
     let stop_flag = install_ctrlc_flag()?;
@@ -394,7 +414,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
         &model3_path,
         clear_color,
         bg_image.as_deref(),
-        alignment,
+        framing,
     )?;
     let title = project
         .as_ref()
@@ -501,7 +521,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                                 &model3_path,
                                 clear_color,
                                 bg_image.as_deref(),
-                                alignment,
+                                framing,
                             )?;
                             unpainted = crate::unpainted_monitors(&host);
                         }
@@ -643,7 +663,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
                 &model3_path,
                 clear_color,
                 bg_image.as_deref(),
-                alignment,
+                framing,
             )?;
             unpainted = crate::unpainted_monitors(&host);
         }

@@ -7312,17 +7312,13 @@ impl SceneRenderer {
             SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
             SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
         };
-        // Only what `Cover` cuts off can be brought into view. The scene's Y points up.
+        // Where the view goes along the space that the fit leaves over: the part `Cover` cuts
+        // off, or the empty bands of `Contain` and `Center`. The scene's Y points up.
         let [at_x, at_y] = self.position;
-        self.position_shift
-            .set(if self.alignment == SceneAlignment::Cover {
-                [
-                    (at_x - 0.5) * (self.ortho_width - vis_w).max(0.0),
-                    (0.5 - at_y) * (self.ortho_height - vis_h).max(0.0),
-                ]
-            } else {
-                [0.0; 2]
-            });
+        self.position_shift.set([
+            (at_x - 0.5) * (self.ortho_width - vis_w),
+            (0.5 - at_y) * (self.ortho_height - vis_h),
+        ]);
         vis_w /= self.zoom.get();
         vis_h /= self.zoom.get();
         self.visible_size.set([vis_w, vis_h]);

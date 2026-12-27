@@ -1119,7 +1119,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             speed,
             css_filter,
             css_transform,
-            (display_ov.position_x, display_ov.position_y),
+            display_ov.position_before_flip(),
             composition_hint,
             pause_policy,
             watch_other_audio,

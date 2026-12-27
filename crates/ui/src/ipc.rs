@@ -137,6 +137,9 @@ pub enum UiRequest {
         /// When a video stops: `-1` never, `0` after playing once, else after that many seconds.
         #[serde(default)]
         stop_after: Option<i32>,
+        /// Keep alignment, mirroring and justification the same for every wallpaper.
+        #[serde(default)]
+        apply_to_all: Option<bool>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -944,6 +947,8 @@ pub struct UiSettingsDto {
     pub sync_windows_wallpaper: bool,
     /// Match Windows lock screen image to a still of the active live wallpaper (#57).
     pub sync_windows_lockscreen: bool,
+    /// Alignment, mirroring and justification are shared by all wallpapers.
+    pub framing_for_all: bool,
     /// Automatically check GitHub Releases for newer versions on startup.
     pub check_for_updates: bool,
     /// Whether the user has completed or skipped the first-run setup wizard.
@@ -1007,6 +1012,7 @@ impl From<&AppSettings> for UiSettingsDto {
             start_with_windows: s.start_with_windows,
             sync_windows_wallpaper: s.sync_windows_wallpaper,
             sync_windows_lockscreen: s.sync_windows_lockscreen,
+            framing_for_all: s.framing_for_all.is_some(),
             check_for_updates: s.check_for_updates,
             onboarding_completed: s.onboarding_completed,
             workshop_notice_dismissed: s.workshop_notice_dismissed,

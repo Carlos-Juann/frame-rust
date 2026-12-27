@@ -2214,11 +2214,30 @@ impl UiApp {
                 position_x,
                 position_y,
                 stop_after,
+                apply_to_all,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
-                let mut disp = self.settings.display_override_for_path(&wp_path);
-                disp.alignment = alignment;
+                let before = self.settings.framing_for_all.clone();
+                let shown = self.settings.display_override_for_path(&wp_path);
+                let mut disp = self.settings.own_display_override_for_path(&wp_path);
+                let framing = frame_scene::GlobalFraming {
+                    alignment,
+                    flip_x: flip_x.unwrap_or(shown.flip_x),
+                    flip_y: flip_y.unwrap_or(shown.flip_y),
+                    position_x: position_x.unwrap_or(shown.position_x),
+                };
+                if apply_to_all.unwrap_or(before.is_some()) {
+                    self.settings.framing_for_all = Some(framing);
+                } else if before.is_some() {
+                    // Switching it off gives each wallpaper back what it had saved.
+                    self.settings.framing_for_all = None;
+                } else {
+                    disp.alignment = framing.alignment;
+                    disp.flip_x = framing.flip_x;
+                    disp.flip_y = framing.flip_y;
+                    disp.position_x = framing.position_x;
+                }
                 disp.playback_speed = playback_speed;
                 if let Some(v) = saturation {
                     disp.saturation = v;
@@ -2234,15 +2253,6 @@ impl UiApp {
                 }
                 if let Some(v) = gamma {
                     disp.gamma = v;
-                }
-                if let Some(v) = flip_x {
-                    disp.flip_x = v;
-                }
-                if let Some(v) = flip_y {
-                    disp.flip_y = v;
-                }
-                if let Some(v) = position_x {
-                    disp.position_x = v;
                 }
                 if let Some(v) = position_y {
                     disp.position_y = v;
@@ -2261,7 +2271,9 @@ impl UiApp {
                 let was_active = self
                     .supervisor
                     .has_active_path(&normalize_wallpaper_key(&wp_path));
-                if apply_now.unwrap_or(true) && was_active {
+                // The framing for all also changes what the other monitors show.
+                let shared_changed = self.settings.framing_for_all != before;
+                if apply_now.unwrap_or(true) && (was_active || shared_changed) {
                     if let Err(e) = self.supervisor.reload(&self.settings) {
                         reload_err = Some(e);
                     } else if self.settings.sync_windows_wallpaper

@@ -876,5 +876,20 @@
   "folders.deleteConfirm": "\"{name}\" klasörü silinsin mi? İçindeki duvar kağıtları kütüphanende kalır.",
   "ctx.folders": "Klasörler",
   "library.emptyFolderTitle": "Bu klasörde gösterilecek bir şey yok",
-  "library.emptyFolderSub": "Buraya eklemek için bir duvar kağıdına sağ tıkla."
+  "library.emptyFolderSub": "Buraya eklemek için bir duvar kağıdına sağ tıkla.",
+  "inspector.justify": "Yaslama",
+  "inspector.justifyLeft": "Sol",
+  "inspector.justifyCenter": "Orta",
+  "inspector.justifyRight": "Sağ",
+  "inspector.mirror": "Aynalama",
+  "inspector.mirrorOff": "Kapalı",
+  "inspector.mirrorBoth": "İkisi de",
+  "inspector.applyAll": "TÜMÜ",
+  "inspector.applyAllHint": "Bu hizalamayı, yaslamayı ve aynalamayı tüm duvar kağıtlarına uygula.",
+  "inspector.framingFillsNote": "Bu duvar kağıdı türü yalnızca aynalamayı destekler; hizalama ve yaslama etki etmez.",
+  "inspector.framingNoneNote": "Bu duvar kağıdı türü hizalama, yaslama veya aynalamayı desteklemez.",
+  "ctx.addSelected": "Seçilen {count} öğeyi oynatma listesine ekle",
+  "ctx.newPlaylist": "Yeni oynatma listesi",
+  "toast.addedToPlaylist": "{name} listesine {count} öğe eklendi",
+  "playlists.autoName": "Oynatma listesi {n}"
 }

@@ -879,5 +879,20 @@
   "yt.upToRes": "До {height}p",
   "yt.urlLabel": "Ссылка на видео YouTube",
   "yt.urlPlaceholder": "https://www.youtube.com/watch?v=... или https://youtu.be/...",
-  "yt.working": "Выполняется…"
+  "yt.working": "Выполняется…",
+  "inspector.justify": "Выравнивание по горизонтали",
+  "inspector.justifyLeft": "Слева",
+  "inspector.justifyCenter": "По центру",
+  "inspector.justifyRight": "Справа",
+  "inspector.mirror": "Отражение",
+  "inspector.mirrorOff": "Выкл.",
+  "inspector.mirrorBoth": "Оба",
+  "inspector.applyAll": "ВСЕ",
+  "inspector.applyAllHint": "Применять это выравнивание и отражение ко всем обоям.",
+  "inspector.framingFillsNote": "Для этого типа обоев действует только отражение, без выравнивания.",
+  "inspector.framingNoneNote": "Этот тип обоев не поддерживает выравнивание и отражение.",
+  "ctx.addSelected": "Добавить выбранные ({count}) в плейлист",
+  "ctx.newPlaylist": "Новый плейлист",
+  "toast.addedToPlaylist": "Добавлено в {name}: {count}",
+  "playlists.autoName": "Плейлист {n}"
 }

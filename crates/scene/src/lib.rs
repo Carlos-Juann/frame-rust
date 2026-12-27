@@ -19,7 +19,7 @@ pub mod wallpaper_cache;
 pub mod youtube;
 
 pub use config::{
-    AppRule, AppRuleAction, AppSettings, MONITOR_PLAYLIST_ALL, MONITOR_PLAYLIST_OFF,
+    AppRule, AppRuleAction, AppSettings, GlobalFraming, MONITOR_PLAYLIST_ALL, MONITOR_PLAYLIST_OFF,
     MonitorPlaylistConfig, MonitorWallpaperAssignment, MusicWallpaperConfig, NamedPlaylist,
     SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
     normalize_wallpaper_key,

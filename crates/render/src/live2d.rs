@@ -377,6 +377,9 @@ pub struct Live2DRenderer {
     /// Cooldown in seconds before gently fading into the next idle gesture.
     idle_cooldown_sec: f32,
     alignment: SceneAlignment,
+    /// Horizontal and vertical position (`0.0..=1.0`) and mirroring.
+    position: [f32; 2],
+    flip: [bool; 2],
     clear_color: [f32; 3],
     bg_image_size: Option<(u32, u32)>,
     model_bounds: ModelBounds,
@@ -973,6 +976,8 @@ impl Live2DRenderer {
             // gently play the first idle gesture after a brief moment.
             idle_cooldown_sec: 1.5,
             alignment: SceneAlignment::Contain,
+            position: [0.5; 2],
+            flip: [false; 2],
             clear_color,
             bg_image_size,
             model_bounds,
@@ -1039,6 +1044,12 @@ impl Live2DRenderer {
     /// Updates the viewport fit/cover alignment mode.
     pub fn set_alignment(&mut self, alignment: SceneAlignment) {
         self.alignment = alignment;
+    }
+
+    /// Places the model: `position` is `0.0` left/top to `1.0` right/bottom on screen.
+    pub fn set_framing(&mut self, position: [f32; 2], flip: [bool; 2]) {
+        self.position = position;
+        self.flip = flip;
     }
 
     /// Updates cursor tracking (`nx`, `ny` normalized in `[0.0, 1.0]`, top-left origin).
@@ -1195,7 +1206,8 @@ impl Live2DRenderer {
         let vh = viewport_height.max(1);
         self.last_viewport = (vw, vh);
 
-        let mvp = compute_model_mvp(self.model_bounds, vw, vh, self.alignment);
+        let mut mvp = compute_model_mvp(self.model_bounds, vw, vh, self.alignment);
+        frame_model_mvp(&mut mvp, self.model_bounds, self.position, self.flip);
         self.last_mvp = mvp;
 
         let device = gpu.device();
@@ -2016,6 +2028,19 @@ pub fn compute_model_mvp(
         0.0, 0.0, 1.0, 0.0, // col 2
         tx, ty, 0.0, 1.0, // col 3
     ]
+}
+
+/// Mirrors a centered model matrix and moves the model along the space left over on each axis.
+fn frame_model_mvp(mvp: &mut [f32; 16], bounds: ModelBounds, position: [f32; 2], flip: [bool; 2]) {
+    for (scale, offset, flipped) in [(0, 12, flip[0]), (5, 13, flip[1])] {
+        if flipped {
+            mvp[scale] = -mvp[scale];
+            mvp[offset] = -mvp[offset];
+        }
+    }
+    // Clip space is 2 units wide and its Y points up.
+    mvp[12] += (position[0] - 0.5) * (2.0 - bounds.width() * mvp[0].abs());
+    mvp[13] += (0.5 - position[1]) * (2.0 - bounds.height() * mvp[5].abs());
 }
 
 /// Parses a Wallpaper Engine `"r g b"` space-separated color property into `[f32; 3]`.

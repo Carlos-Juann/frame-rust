@@ -372,12 +372,30 @@
                     <option value="center" data-i18n="inspector.alignCenter">Center (1:1)</option>
                   </select>
                 </div>
-                <div class="prop-row is-stacked" id="wp-position-x-row">
-                  <div class="prop-label" data-i18n="inspector.positionX">Horizontal position</div>
-                  <div class="prop-slider-wrap">
-                    <input type="range" class="win-slider" id="wp-position-x" min="0" max="100" step="1" value="50" />
-                    <span class="mono-val" id="wp-position-x-val">50%</span>
-                  </div>
+                <div class="prop-row">
+                  <div class="prop-label" data-i18n="inspector.justify">Justify</div>
+                  <select id="wp-justify" class="win-select win-select-sm">
+                    <option value="left" data-i18n="inspector.justifyLeft">Left</option>
+                    <option value="center" data-i18n="inspector.justifyCenter">Center</option>
+                    <option value="right" data-i18n="inspector.justifyRight">Right</option>
+                  </select>
+                </div>
+                <div class="prop-row">
+                  <div class="prop-label" data-i18n="inspector.mirror">Mirror</div>
+                  <select id="wp-mirror" class="win-select win-select-sm">
+                    <option value="none" data-i18n="inspector.mirrorOff">Off</option>
+                    <option value="horizontal" data-i18n="inspector.flipHorizontal">Horizontal</option>
+                    <option value="vertical" data-i18n="inspector.flipVertical">Vertical</option>
+                    <option value="both" data-i18n="inspector.mirrorBoth">Both</option>
+                  </select>
+                </div>
+                <div class="prop-row is-stacked">
+                  <label class="we-check inline-check">
+                    <input type="checkbox" id="wp-framing-all" />
+                    <span data-i18n="inspector.applyAll">ALL</span>
+                  </label>
+                  <div class="setting-desc" data-i18n="inspector.applyAllHint">Use this alignment, justification and mirroring on every wallpaper.</div>
+                  <div class="setting-desc" id="wp-framing-note" hidden></div>
                 </div>
                 <div class="prop-row is-stacked" id="wp-position-y-row">
                   <div class="prop-label" data-i18n="inspector.positionY">Vertical position</div>
@@ -403,19 +421,6 @@
                   <div class="prop-slider-wrap">
                     <input type="range" class="win-slider" id="wp-speed" min="0.25" max="2" step="0.05" value="1" />
                     <span class="mono-val" id="wp-speed-val">1.00×</span>
-                  </div>
-                </div>
-                <div class="prop-row" id="wp-flip-row">
-                  <div class="prop-label" data-i18n="inspector.flip">Flip / Mirror</div>
-                  <div class="wp-flip-checks">
-                    <label class="we-check inline-check">
-                      <input type="checkbox" id="wp-flip-x" />
-                      <span data-i18n="inspector.flipHorizontal">Horizontal</span>
-                    </label>
-                    <label class="we-check inline-check">
-                      <input type="checkbox" id="wp-flip-y" />
-                      <span data-i18n="inspector.flipVertical">Vertical</span>
-                    </label>
                   </div>
                 </div>
               </div>

@@ -876,5 +876,20 @@
   "folders.deleteConfirm": "删除文件夹“{name}”？其中的壁纸仍保留在你的库中。",
   "ctx.folders": "文件夹",
   "library.emptyFolderTitle": "此文件夹中没有可显示的内容",
-  "library.emptyFolderSub": "右键单击壁纸即可添加到这里。"
+  "library.emptyFolderSub": "右键单击壁纸即可添加到这里。",
+  "inspector.justify": "水平对齐",
+  "inspector.justifyLeft": "靠左",
+  "inspector.justifyCenter": "居中",
+  "inspector.justifyRight": "靠右",
+  "inspector.mirror": "镜像",
+  "inspector.mirrorOff": "关闭",
+  "inspector.mirrorBoth": "两者",
+  "inspector.applyAll": "全部",
+  "inspector.applyAllHint": "将此对齐、水平对齐和镜像设置应用于所有壁纸。",
+  "inspector.framingFillsNote": "此类壁纸仅支持镜像，不支持对齐设置。",
+  "inspector.framingNoneNote": "此类壁纸不支持对齐或镜像。",
+  "ctx.addSelected": "将所选的 {count} 项添加到播放列表",
+  "ctx.newPlaylist": "新建播放列表",
+  "toast.addedToPlaylist": "已向 {name} 添加 {count} 项",
+  "playlists.autoName": "播放列表 {n}"
 }

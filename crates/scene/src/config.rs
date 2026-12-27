@@ -154,6 +154,17 @@ impl WallpaperDisplayOverride {
             || (self.gamma - 1.0).abs() > 1e-3
     }
 
+    /// Position for renderers that mirror the picture after placing it (scenes and WebView):
+    /// swapped on a mirrored axis, so that "left" stays on the left of the screen.
+    #[must_use]
+    pub fn position_before_flip(&self) -> (f32, f32) {
+        let at = |value: f32, flipped: bool| if flipped { 1.0 - value } else { value };
+        (
+            at(self.position_x, self.flip_x),
+            at(self.position_y, self.flip_y),
+        )
+    }
+
     /// Builds a CSS `transform` string for Web/Media wallpapers when horizontal or vertical
     /// flipping is enabled, or `None` when unflipped (#93).
     #[must_use]
@@ -365,6 +376,38 @@ fn yes() -> bool {
     true
 }
 
+/// Alignment, mirroring and justification shared by all wallpapers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalFraming {
+    /// `"cover"`, `"contain"`, `"stretch"` or `"center"`.
+    pub alignment: String,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
+    /// Horizontal justification: `0.0` left, `0.5` center, `1.0` right.
+    #[serde(default = "middle")]
+    pub position_x: f32,
+}
+
+fn middle() -> f32 {
+    0.5
+}
+
+impl GlobalFraming {
+    pub fn sanitize(&mut self) {
+        self.alignment = normalize_alignment(&self.alignment);
+        self.position_x = clamp_finite(self.position_x, 0.0, 1.0, 0.5);
+    }
+
+    fn apply_to(&self, shown: &mut WallpaperDisplayOverride) {
+        shown.alignment = self.alignment.clone();
+        shown.flip_x = self.flip_x;
+        shown.flip_y = self.flip_y;
+        shown.position_x = self.position_x;
+    }
+}
+
 /// Top-level persistent `frame-rust` configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -508,6 +551,9 @@ pub struct AppSettings {
     /// Persistent per-wallpaper alignment and playback speed overrides keyed by normalized path.
     #[serde(default)]
     pub wallpaper_display: BTreeMap<String, WallpaperDisplayOverride>,
+    /// Framing applied to every wallpaper, above what each one has saved. `None` when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing_for_all: Option<GlobalFraming>,
     /// Custom user-created named wallpaper playlists.
     #[serde(default)]
     pub playlists: Vec<NamedPlaylist>,
@@ -582,6 +628,7 @@ impl Default for AppSettings {
             wallpaper_properties: BTreeMap::new(),
             wallpaper_audio: BTreeMap::new(),
             wallpaper_display: BTreeMap::new(),
+            framing_for_all: None,
             playlists: Vec::new(),
             library_folders: Vec::new(),
             active_playlist_id: None,
@@ -875,9 +922,20 @@ impl AppSettings {
         (eff_vol, eff_muted)
     }
 
-    /// Returns the saved per-wallpaper alignment & playback speed override (default `cover`, `1.0`).
+    /// What `wallpaper_path` is shown with: its own display override (default `cover`, `1.0`),
+    /// with the framing for all wallpapers on top when that is on.
     #[must_use]
     pub fn display_override_for_path(&self, wallpaper_path: &Path) -> WallpaperDisplayOverride {
+        let mut shown = self.own_display_override_for_path(wallpaper_path);
+        if let Some(framing) = &self.framing_for_all {
+            framing.apply_to(&mut shown);
+        }
+        shown
+    }
+
+    /// Only what was saved for this wallpaper. Use it to edit and save it again.
+    #[must_use]
+    pub fn own_display_override_for_path(&self, wallpaper_path: &Path) -> WallpaperDisplayOverride {
         let key = normalize_wallpaper_key(wallpaper_path);
         self.wallpaper_display
             .get(&key)
@@ -885,14 +943,16 @@ impl AppSettings {
             .unwrap_or_default()
     }
 
-    /// Returns the saved per-wallpaper display override only if the user explicitly configured one.
+    /// Like [`Self::display_override_for_path`], but `None` when the user configured nothing, so
+    /// that the caller can use a default of its own.
     #[must_use]
     pub fn explicit_display_override_for_path(
         &self,
         wallpaper_path: &Path,
     ) -> Option<WallpaperDisplayOverride> {
         let key = normalize_wallpaper_key(wallpaper_path);
-        self.wallpaper_display.get(&key).cloned()
+        (self.framing_for_all.is_some() || self.wallpaper_display.contains_key(&key))
+            .then(|| self.display_override_for_path(wallpaper_path))
     }
 
     /// Saves per-wallpaper alignment (`"cover"|"contain"|"stretch"|"center"`) and playback speed
@@ -1054,6 +1114,9 @@ impl AppSettings {
 
     /// Clamps numeric fields and normalizes quality/shadow strings into valid ranges.
     pub fn sanitize(&mut self) {
+        if let Some(framing) = &mut self.framing_for_all {
+            framing.sanitize();
+        }
         if self.battery_eco_fps != 0 {
             self.battery_eco_fps = self.battery_eco_fps.clamp(5, 60);
         }
@@ -1807,5 +1870,25 @@ mod tests {
         cfg.battery_eco_fps = 0;
         cfg.sanitize();
         assert_eq!(cfg.battery_eco_fps, 0);
+    }
+
+    #[test]
+    fn framing_for_all_covers_each_wallpaper_without_replacing_it() {
+        let mut settings = AppSettings::default();
+        let path = Path::new("C:/wallpapers/a.png");
+        assert!(settings.explicit_display_override_for_path(path).is_none());
+        settings.framing_for_all = Some(GlobalFraming {
+            alignment: "contain".to_string(),
+            flip_x: true,
+            flip_y: false,
+            position_x: 0.0,
+        });
+        let shown = settings.display_override_for_path(path);
+        assert_eq!(shown.alignment, "contain");
+        assert_eq!(shown.position_before_flip(), (1.0, 0.5));
+        assert!(settings.explicit_display_override_for_path(path).is_some());
+        let own = settings.own_display_override_for_path(path);
+        assert_eq!(own.alignment, "cover");
+        assert!(!own.flip_x);
     }
 }

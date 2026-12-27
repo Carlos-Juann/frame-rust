@@ -878,5 +878,20 @@
   "folders.deleteConfirm": "¿Eliminar la carpeta \"{name}\"? Sus fondos siguen en tu biblioteca.",
   "ctx.folders": "Carpetas",
   "library.emptyFolderTitle": "No hay nada que mostrar en esta carpeta",
-  "library.emptyFolderSub": "Haz clic derecho en un fondo para añadirlo aquí."
+  "library.emptyFolderSub": "Haz clic derecho en un fondo para añadirlo aquí.",
+  "inspector.justify": "Justificar",
+  "inspector.justifyLeft": "Izquierda",
+  "inspector.justifyCenter": "Centro",
+  "inspector.justifyRight": "Derecha",
+  "inspector.mirror": "Espejo",
+  "inspector.mirrorOff": "Desactivado",
+  "inspector.mirrorBoth": "Ambos",
+  "inspector.applyAll": "TODOS",
+  "inspector.applyAllHint": "Aplicar esta alineación, justificación y espejo a todos los fondos.",
+  "inspector.framingFillsNote": "Este tipo de fondo solo admite el espejo, no la alineación ni la justificación.",
+  "inspector.framingNoneNote": "Este tipo de fondo no admite alineación, justificación ni espejo.",
+  "ctx.addSelected": "Agregar {count} seleccionados a la lista",
+  "ctx.newPlaylist": "Nueva lista",
+  "toast.addedToPlaylist": "{count} agregados a {name}",
+  "playlists.autoName": "Lista {n}"
 }
