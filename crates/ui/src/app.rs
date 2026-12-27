@@ -171,6 +171,8 @@ struct UiSession {
     last_bounds: (u32, u32),
     opened_at: Instant,
     did_initial_trim: bool,
+    /// Fingerprint of the library the page holds; zero until it has one.
+    library_sent: std::cell::Cell<u64>,
     drag_active: Arc<AtomicBool>,
     drag_dirty: Arc<AtomicBool>,
 }
@@ -208,7 +210,7 @@ const UI_BROWSER_ARGS: &str = "\
 --disable-extensions \
 --renderer-process-limit=1 \
 --num-raster-threads=2 \
---js-flags=--max-old-space-size=128,--optimize-for-size \
+--js-flags=--max-old-space-size=512,--optimize-for-size \
 --force-gpu-mem-available-mb=128 \
 --disk-cache-size=8388608";
 
@@ -357,6 +359,7 @@ impl UiSession {
             last_bounds: (w, h),
             opened_at: Instant::now(),
             did_initial_trim: false,
+            library_sent: std::cell::Cell::new(0),
             drag_active,
             drag_dirty,
         })
@@ -399,10 +402,20 @@ impl UiSession {
     }
 
     fn push_state(&self, snapshot: &UiStateSnapshot) {
-        let Ok(json) = serde_json::to_string(snapshot) else {
+        let Ok(mut value) = serde_json::to_value(snapshot) else {
             return;
         };
-        let script = format!("window.__frameReceiveState && window.__frameReceiveState({json});");
+        // A large library is sent again only when it changed: every wallpaper change pushes
+        // the state, and the copies fill the page's memory.
+        if let Some(fields) = value.as_object_mut()
+            && let Some(library) = fields.get("library")
+        {
+            let fingerprint = fingerprint(&library.to_string());
+            if self.library_sent.replace(fingerprint) == fingerprint {
+                fields.remove("library");
+            }
+        }
+        let script = format!("window.__frameReceiveState && window.__frameReceiveState({value});");
         let _ = self.webview.evaluate_script(&script);
     }
 
@@ -2009,6 +2022,10 @@ impl UiApp {
     fn handle_ipc(&mut self, req: UiRequest) {
         match req {
             UiRequest::Bootstrap => {
+                // A page that has just loaded holds nothing yet.
+                if let Some(session) = &self.session {
+                    session.library_sent.set(0);
+                }
                 let toast = self.startup_toast.take();
                 self.push_state_to_ui(toast);
             }
@@ -2523,6 +2540,11 @@ impl UiApp {
             }
             UiRequest::NextWallpaper => {
                 self.advance_playlist();
+            }
+            UiRequest::PlayPlaylist { id } => {
+                if filled_playlists(&self.settings).any(|p| p.id == id) {
+                    self.play_playlist(Some(id));
+                }
             }
             UiRequest::NextWallpaperForMonitor { monitor_key } => {
                 let target = monitor_key.trim().to_string();
@@ -4049,6 +4071,11 @@ impl UiApp {
             return;
         }
         let next = next_playlist_id(self.settings.active_playlist_id.as_deref(), &ids);
+        self.play_playlist(next);
+    }
+
+    /// Makes `next` the rotation source (`None` = all wallpapers) and shows its first wallpaper.
+    fn play_playlist(&mut self, next: Option<String>) {
         self.settings.active_playlist_id = next.clone();
         self.save_settings();
 
@@ -4284,6 +4311,14 @@ fn record_assignment(
         settings.other_monitors = None;
     }
     settings.assign_wallpaper(monitor_key, path, connected);
+}
+
+/// Tells one version of the library from another; never zero.
+fn fingerprint(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish().max(1)
 }
 
 /// The playlists that have something to show.

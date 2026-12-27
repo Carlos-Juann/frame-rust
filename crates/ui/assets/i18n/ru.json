@@ -900,5 +900,11 @@
   "settings.indexDefault": "Папка по умолчанию",
   "settings.indexPending": "Индексация: осталось {count}",
   "settings.indexDone": "Индекс актуален",
-  "dialog.selectIndexFolder": "Выберите папку индекса и миниатюр"
+  "dialog.selectIndexFolder": "Выберите папку индекса и миниатюр",
+  "playlists.manage": "Управление плейлистами",
+  "playlists.play": "Запустить плейлист",
+  "playlists.remove": "Убрать из плейлиста",
+  "playlists.emptyTitle": "Этот плейлист пуст",
+  "playlists.emptySub": "Щёлкните обои правой кнопкой мыши, чтобы добавить их сюда.",
+  "playlists.noneYet": "Плейлистов пока нет. Создайте его через значок шестерёнки."
 }

@@ -503,6 +503,7 @@
     appRulesDraft: [],
     playlistsDraft: [],
     activePlaylistIdDraft: null,
+    shownPlaylistId: null,
     toastTimer: null,
     appVersion: "1.0.0",
     weInstalled: false,
@@ -715,6 +716,8 @@
 
   window.__frameReceiveState = function (snapshot) {
     applyPlatform(snapshot.settings && snapshot.settings.platform);
+    // The library is left out while it has not changed.
+    if (!snapshot.library) snapshot.library = state.library;
     if (snapshot.accent) applyWindowsAccent(snapshot.accent);
     state.library = snapshot.library || [];
     state.scannedRoots = snapshot.scannedRoots || [];
@@ -2216,9 +2219,16 @@
     const favoritesOnly = state.view === "favorites";
     const folder = state.folders.find((entry) => entry.id === state.activeFolderId);
     const inFolder = folder ? new Set(folder.items) : null;
+    const playlist = shownPlaylist();
+    const inPlaylist = playlist ? new Set(playlist.items) : null;
     const list = state.library.filter((w) => {
-      if (inFolder && !inFolder.has(w.normKey)) return false;
-      if (favoritesOnly && !w.isFavorite) return false;
+      // A playlist shows all it holds, whatever folder or tab was open before.
+      if (inPlaylist) {
+        if (!inPlaylist.has(w.normKey)) return false;
+      } else {
+        if (inFolder && !inFolder.has(w.normKey)) return false;
+        if (favoritesOnly && !w.isFavorite) return false;
+      }
       // Direct Workshop ID / Steam URL search matches by ID or folder path regardless of tag/type filters.
       if (idQ) {
         const hayId = `${w.id || ""} ${w.workshopId || ""} ${w.path || ""} ${w.title || ""}`.toLowerCase();
@@ -2470,6 +2480,20 @@
     });
     card.appendChild(favBtn);
 
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "card-pl-remove";
+    removeBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4H13.5M6 4V2.5H10V4M4 4L4.7 13.5H11.3L12 4M6.6 6.5V11M9.4 6.5V11"/></svg>';
+    removeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const playlist = shownPlaylist();
+      if (!playlist || !card._wpData) return;
+      toggleWallpaperInPlaylist(playlist.id, card._wpData);
+      renderGrid();
+    });
+    removeBtn.addEventListener("dblclick", (e) => e.stopPropagation());
+    card.appendChild(removeBtn);
+
     const footer = document.createElement("div");
     footer.className = "wp-card-footer";
     const livePill = document.createElement("div");
@@ -2542,6 +2566,7 @@
     card._refs = {
       mediaSlot,
       favBtn,
+      removeBtn,
       liveDot,
       titleEl,
       img: null,
@@ -2570,7 +2595,9 @@
 
   function syncWallpaperCard(card, wp) {
     card._wpData = wp;
-    const { mediaSlot, favBtn, liveDot, titleEl } = card._refs;
+    const { mediaSlot, favBtn, removeBtn, liveDot, titleEl } = card._refs;
+    removeBtn.title = t("playlists.remove", "Remove from playlist");
+    removeBtn.setAttribute("aria-label", removeBtn.title);
     card.classList.toggle("is-selected", isCardSelected(wp.key));
 
     const staticUrl = wp.previewThumbUrl || wp.previewUrl || null;
@@ -2752,6 +2779,101 @@
     else chip(`+ ${t("folders.new", "New folder")}`, false, () => startFolderName(""));
   }
 
+  /** The playlist whose wallpapers fill the grid, if one was opened. */
+  function shownPlaylist() {
+    return state.playlistsDraft.find((p) => p.id === state.shownPlaylistId) || null;
+  }
+
+  function showPlaylist(id) {
+    state.shownPlaylistId = id;
+    if (id && state.view !== "installed" && state.view !== "favorites") switchView("installed");
+    state.shownPlaylistId = id;
+    renderGrid();
+    document.getElementById("grid-scroll").scrollTop = 0;
+  }
+
+  function renderPlaylistBar() {
+    const bar = document.getElementById("playlist-bar");
+    const playlist = shownPlaylist();
+    bar.hidden = !playlist;
+    document.getElementById("folder-bar").classList.toggle("is-covered", Boolean(playlist));
+    if (!playlist) {
+      state.shownPlaylistId = null;
+      bar.replaceChildren();
+      return;
+    }
+    const inLibrary = new Set(state.library.map((w) => w.normKey));
+    const count = playlist.items.filter((key) => inLibrary.has(key)).length;
+    // Kept while nothing changed, so that the keyboard focus stays on its button.
+    const signature = JSON.stringify([playlist.id, playlist.name, count, state.settings && state.settings.language]);
+    if (bar.dataset.signature === signature && bar.childElementCount) return;
+    bar.dataset.signature = signature;
+
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "folder-chip";
+    back.textContent = `\u2190 ${t("folders.all", "All")}`;
+    back.addEventListener("click", () => showPlaylist(null));
+    const name = document.createElement("span");
+    name.className = "playlist-bar-name";
+    name.textContent = `${playlist.name}  ${count}`;
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "win-btn-accent";
+    play.textContent = `\u25B6 ${t("playlists.play", "Play playlist")}`;
+    play.disabled = count === 0;
+    play.addEventListener("click", () => post({ cmd: "playPlaylist", id: playlist.id }));
+    bar.replaceChildren(back, name, play);
+  }
+
+  function setPlaylistPickerOpen(open) {
+    const modal = document.getElementById("playlist-picker");
+    if (modal.hidden === !open) return;
+    if (open) {
+      closeContextMenu();
+      renderPlaylistPicker();
+    }
+    modal.hidden = !open;
+    document.getElementById(open ? "btn-playlist-picker-close" : "btn-playlists").focus();
+  }
+
+  function renderPlaylistPicker() {
+    const list = document.getElementById("playlist-picker-list");
+    list.replaceChildren();
+    if (state.playlistsDraft.length === 0) {
+      const li = document.createElement("li");
+      li.className = "playlist-picker-empty";
+      li.textContent = t("playlists.noneYet", "No playlists yet. Use the gear to create one.");
+      list.appendChild(li);
+      return;
+    }
+    const inLibrary = new Set(state.library.map((w) => w.normKey));
+    for (const pl of state.playlistsDraft) {
+      const n = pl.items.filter((key) => inLibrary.has(key)).length;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "playlist-picker-item";
+      const name = document.createElement("span");
+      name.textContent = pl.name;
+      const info = document.createElement("span");
+      info.className = "playlist-picker-count";
+      info.textContent = n === 1
+        ? t("settings.playlists.countOne", "{count} wallpaper", { count: n })
+        : t("settings.playlists.countMany", "{count} wallpapers", { count: n });
+      if (state.activePlaylistIdDraft === pl.id) {
+        info.textContent = `${t("settings.playlists.active", "Active")} \u00B7 ${info.textContent}`;
+      }
+      button.append(name, info);
+      button.addEventListener("click", () => {
+        setPlaylistPickerOpen(false);
+        showPlaylist(pl.id);
+      });
+      const li = document.createElement("li");
+      li.appendChild(button);
+      list.appendChild(li);
+    }
+  }
+
   function renderGrid() {
     const grid = document.getElementById("wallpaper-grid");
     const empty = document.getElementById("empty-state");
@@ -2765,7 +2887,8 @@
     }
     if (multiKeys.size < 2) multiKeys.clear();
 
-    grid.className = `wallpaper-grid is-${state.density}`;
+    renderPlaylistBar();
+    grid.className = `wallpaper-grid is-${state.density}${shownPlaylist() ? " in-playlist" : ""}`;
     empty.hidden = items.length > 0;
     // A library with nothing in it offers the folder picker instead of filter advice.
     document.getElementById("btn-empty-add").hidden = state.library.length > 0;
@@ -2773,7 +2896,10 @@
       if (state.library.length === 0) {
         emptyTitle.textContent = t("library.firstTitle", "Your library is empty");
         emptySub.textContent = t("library.firstSub", "Pick a folder, look through it, and add the wallpapers you like. Your files stay where they are.");
-      } else if (state.activeFolderId) {
+      } else if (shownPlaylist() && shownPlaylist().items.length === 0) {
+        emptyTitle.textContent = t("playlists.emptyTitle", "This playlist is empty");
+        emptySub.textContent = t("playlists.emptySub", "Right-click a wallpaper to add it here.");
+      } else if (state.activeFolderId && !shownPlaylist()) {
         emptyTitle.textContent = t("library.emptyFolderTitle", "Nothing to show in this folder");
         emptySub.textContent = t("library.emptyFolderSub", "Right-click a wallpaper to add it here.");
       } else if (state.view === "favorites") {
@@ -4534,6 +4660,9 @@
   }
 
   function switchView(viewName) {
+    // A tab leaves the opened playlist.
+    const leaving = state.shownPlaylistId !== null;
+    state.shownPlaylistId = null;
     state.view = viewName;
     document.querySelectorAll("[data-view]").forEach((t) => {
       const active = t.dataset.view === viewName;
@@ -4558,6 +4687,7 @@
     } else if (viewName === "displays") {
       requestAnimationFrame(renderDisplays);
     }
+    if (leaving) renderGrid();
   }
 
   function applySelectedWallpaper(saveDefault) {
@@ -5437,7 +5567,15 @@
       });
     });
 
-    document.getElementById("btn-playlists").addEventListener("click", () => setPlaylistsOpen(true));
+    document.getElementById("btn-playlists").addEventListener("click", () => setPlaylistPickerOpen(true));
+    document.getElementById("btn-playlist-picker-close").addEventListener("click", () => setPlaylistPickerOpen(false));
+    document.getElementById("playlist-picker").addEventListener("click", (e) => {
+      if (e.target.id === "playlist-picker") setPlaylistPickerOpen(false);
+    });
+    document.getElementById("btn-playlists-manage").addEventListener("click", () => {
+      setPlaylistPickerOpen(false);
+      setPlaylistsOpen(true);
+    });
     document.getElementById("btn-playlists-close").addEventListener("click", () => setPlaylistsOpen(false));
     document.getElementById("playlists-modal").addEventListener("click", (e) => {
       if (e.target.id === "playlists-modal") setPlaylistsOpen(false);
@@ -5458,6 +5596,7 @@
       const typing = tag === "input" || tag === "textarea" || tag === "select";
       if (e.key === "Escape") {
         setPlaylistsOpen(false);
+        setPlaylistPickerOpen(false);
         closeContextMenu();
         closeImportMenu();
         toggleNetworkMonitor(false);

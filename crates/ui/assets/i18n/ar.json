@@ -899,5 +899,11 @@
   "settings.indexDefault": "استخدام الافتراضي",
   "settings.indexPending": "جارٍ الفهرسة: بقيت {count} صورة",
   "settings.indexDone": "الفهرس محدّث",
-  "dialog.selectIndexFolder": "اختر مجلد الفهرس والصور المصغرة"
+  "dialog.selectIndexFolder": "اختر مجلد الفهرس والصور المصغرة",
+  "playlists.manage": "إدارة قوائم التشغيل",
+  "playlists.play": "تشغيل القائمة",
+  "playlists.remove": "إزالة من القائمة",
+  "playlists.emptyTitle": "هذه القائمة فارغة",
+  "playlists.emptySub": "انقر بزر الماوس الأيمن على خلفية لإضافتها هنا.",
+  "playlists.noneYet": "لا توجد قوائم بعد. استخدم رمز الترس لإنشاء واحدة."
 }

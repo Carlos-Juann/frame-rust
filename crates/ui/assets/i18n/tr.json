@@ -897,5 +897,11 @@
   "settings.indexDefault": "Varsayılanı kullan",
   "settings.indexPending": "Dizine ekleniyor: {count} resim kaldı",
   "settings.indexDone": "Dizin güncel",
-  "dialog.selectIndexFolder": "Dizin ve küçük resim klasörünü seçin"
+  "dialog.selectIndexFolder": "Dizin ve küçük resim klasörünü seçin",
+  "playlists.manage": "Oynatma listelerini yönet",
+  "playlists.play": "Listeyi oynat",
+  "playlists.remove": "Listeden çıkar",
+  "playlists.emptyTitle": "Bu liste boş",
+  "playlists.emptySub": "Buraya eklemek için bir duvar kâğıdına sağ tıklayın.",
+  "playlists.noneYet": "Henüz liste yok. Oluşturmak için dişli simgesini kullanın."
 }

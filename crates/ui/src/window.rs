@@ -38,14 +38,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IsIconic,
-    LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+    GetWindowPlacement, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
+    IsIconic, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
-    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CLOSE,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW,
+    WPF_RESTORETOMAXIMIZED, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -119,6 +120,111 @@ impl Drop for OwnedIcon {
     }
 }
 
+/// Where the window was: its restored rectangle and whether it was maximized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Placement {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    maximized: bool,
+}
+
+impl Placement {
+    fn parse(text: &str) -> Option<Self> {
+        let mut numbers = text.trim().split(',').map(str::parse::<i32>);
+        let mut next = || numbers.next()?.ok();
+        let (left, top, right, bottom) = (next()?, next()?, next()?, next()?);
+        let maximized = next()? != 0;
+        (right > left && bottom > top).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+            maximized,
+        })
+    }
+
+    fn format(self) -> String {
+        let Self {
+            left,
+            top,
+            right,
+            bottom,
+            maximized,
+        } = self;
+        format!("{left},{top},{right},{bottom},{}", i32::from(maximized))
+    }
+}
+
+fn placement_file() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("frame-rust").join("window.txt"))
+}
+
+fn save_placement(hwnd: HWND) {
+    let mut current = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a live window and `current` declares its own size.
+    if unsafe { GetWindowPlacement(hwnd, &mut current) }.is_err() {
+        return;
+    }
+    let shown = current.showCmd;
+    // A window closed while minimized comes back the way it was before that.
+    let maximized = shown == SW_SHOWMAXIMIZED.0 as u32
+        || (shown == SW_SHOWMINIMIZED.0 as u32 && current.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0);
+    let rect = current.rcNormalPosition;
+    let placement = Placement {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        maximized,
+    };
+    if let Some(file) = placement_file() {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(err) = std::fs::write(&file, placement.format()) {
+            tracing::warn!("window position was not saved: {err}");
+        }
+    }
+}
+
+/// Puts the window where it was closed. Windows brings it back into view when that display is gone.
+fn restore_placement(hwnd: HWND) {
+    let Some(saved) = placement_file()
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|text| Placement::parse(&text))
+    else {
+        return;
+    };
+    let show = if saved.maximized {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_SHOWNORMAL
+    };
+    let placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: show.0 as u32,
+        rcNormalPosition: RECT {
+            left: saved.left,
+            top: saved.top,
+            right: saved.right,
+            bottom: saved.bottom,
+        },
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a live window and `placement` declares its own size. The second call
+    // keeps the saved size after a move to a display with another scaling resized the window.
+    unsafe {
+        let _ = SetWindowPlacement(hwnd, &placement);
+        let _ = SetWindowPlacement(hwnd, &placement);
+    }
+}
+
 /// Top-level native Windows window hosting the `frame-ui` WebView2 interface.
 pub struct UiWindow {
     hwnd: HWND,
@@ -188,7 +294,7 @@ impl UiWindow {
                 WINDOW_EX_STYLE(0),
                 PCWSTR::from_raw(class_name_wide.as_ptr()),
                 PCWSTR::from_raw(title_wide.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 width.max(MIN_WINDOW_WIDTH),
@@ -217,6 +323,7 @@ impl UiWindow {
         apply_windows11_frame_styling(hwnd);
         // Only now is it known which display Windows picked, and so which scaling applies.
         fit_window_to_display(hwnd, width, height);
+        restore_placement(hwnd);
 
         // Attach high-DPI custom logo icons to both titlebar (`ICON_SMALL`) and taskbar/Alt-Tab (`ICON_BIG`).
         if let Some(ref big) = icon_big {
@@ -657,6 +764,7 @@ impl HasWindowHandle for UiWindow {
 
 impl Drop for UiWindow {
     fn drop(&mut self) {
+        save_placement(self.hwnd);
         // SAFETY: Clear `GWLP_USERDATA` before destroying the window so `ui_wnd_proc` never
         // dereferences `self.state` during teardown, then destroy the window and class.
         unsafe {
@@ -725,6 +833,7 @@ unsafe extern "system" fn ui_wnd_proc(
         let state = unsafe { &*ptr };
         match msg {
             WM_CLOSE => {
+                save_placement(hwnd);
                 state.close_requested.set(true);
                 return LRESULT(0);
             }
@@ -754,6 +863,9 @@ unsafe extern "system" fn ui_wnd_proc(
                 }
             }
             WM_SETFOCUS | WM_EXITSIZEMOVE => {
+                if msg == WM_EXITSIZEMOVE {
+                    save_placement(hwnd);
+                }
                 if !state.minimized.get() {
                     state.needs_sync.set(true);
                 }
@@ -929,5 +1041,24 @@ mod tests {
         assert_eq!(inside, area(-1900, 20, -540, 880));
         let outside = place_in_work_area(area(-300, 700, 0, 900), (1360, 860), work);
         assert_eq!(outside, area(-1360, 180, 0, 1040));
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::Placement;
+
+    #[test]
+    fn a_saved_position_reads_back_and_damage_is_ignored() {
+        let placement = Placement {
+            left: -1920,
+            top: 10,
+            right: -560,
+            bottom: 870,
+            maximized: true,
+        };
+        assert_eq!(Placement::parse(&placement.format()), Some(placement));
+        assert_eq!(Placement::parse("1,2,3"), None);
+        assert_eq!(Placement::parse("10,10,10,10,0"), None);
     }
 }

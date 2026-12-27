@@ -899,5 +899,11 @@
   "settings.indexDefault": "Usar la predeterminada",
   "settings.indexPending": "Indexando: faltan {count} imágenes",
   "settings.indexDone": "Índice al día",
-  "dialog.selectIndexFolder": "Elegir la carpeta de índice y miniaturas"
+  "dialog.selectIndexFolder": "Elegir la carpeta de índice y miniaturas",
+  "playlists.manage": "Gestionar listas",
+  "playlists.play": "Ejecutar lista",
+  "playlists.remove": "Quitar de la lista",
+  "playlists.emptyTitle": "Esta lista está vacía",
+  "playlists.emptySub": "Haz clic derecho en un fondo para añadirlo aquí.",
+  "playlists.noneYet": "Todavía no hay listas. Usa el engranaje para crear una."
 }

@@ -2703,3 +2703,15 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 /* Shift+click picks a range of cards instead of highlighting text. */
 .wp-card { user-select: none; -webkit-user-select: none; }
 .ctx-menu.is-selection > :not(#ctx-playlists-wrap) { display: none; }
+
+/* Playlist picker and opened playlist */
+.playlist-picker-tools { display: flex; align-items: center; gap: 4px; }
+.playlist-picker-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.playlist-picker-item { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 14px; background: var(--control-fill); border: 1px solid transparent; border-radius: 8px; color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; }
+.playlist-picker-item:hover { background: var(--control-hover); }
+.playlist-picker-count, .playlist-picker-empty { color: var(--text-secondary); font-size: 12px; }
+.playlist-bar-name { align-self: center; font-weight: 600; color: var(--text-primary); }
+.folder-bar.is-covered { display: none; }
+.card-pl-remove { position: absolute; z-index: 1; top: 7px; left: 7px; width: 26px; height: 26px; display: none; align-items: center; justify-content: center; background: rgba(18, 20, 24, 0.84); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; color: var(--text-secondary); cursor: pointer; }
+.card-pl-remove:hover { color: #ff8a80; border-color: rgba(255, 138, 128, 0.5); }
+.wallpaper-grid.in-playlist .card-pl-remove { display: inline-flex; }

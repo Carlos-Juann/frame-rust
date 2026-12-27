@@ -182,6 +182,11 @@ pub enum UiRequest {
     },
     /// Advance to the next wallpaper in the active playlist or library immediately.
     NextWallpaper,
+    /// Make a playlist the rotation source and show its first wallpaper now.
+    PlayPlaylist {
+        /// Playlist identifier.
+        id: String,
+    },
     /// Advance only a single display to the next wallpaper from its assigned playlist (#78).
     NextWallpaperForMonitor {
         /// Display device name (e.g. `\\.\DISPLAY1`) or `"default"`.

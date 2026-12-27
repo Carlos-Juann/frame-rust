@@ -897,5 +897,11 @@
   "settings.indexDefault": "使用默认位置",
   "settings.indexPending": "正在建立索引：剩余 {count} 张",
   "settings.indexDone": "索引已是最新",
-  "dialog.selectIndexFolder": "选择索引和缩略图文件夹"
+  "dialog.selectIndexFolder": "选择索引和缩略图文件夹",
+  "playlists.manage": "管理播放列表",
+  "playlists.play": "播放此列表",
+  "playlists.remove": "从播放列表中移除",
+  "playlists.emptyTitle": "此播放列表为空",
+  "playlists.emptySub": "右键单击壁纸即可添加到这里。",
+  "playlists.noneYet": "还没有播放列表。点击齿轮图标创建。"
 }
