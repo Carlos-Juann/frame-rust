@@ -391,7 +391,8 @@ pub(crate) fn cmd_run_shader(args: &[String]) -> Result<(), String> {
             let Some(ms) = bundle.surfaces.get(dev) else {
                 continue;
             };
-            let (w, h) = ms.size();
+            let w = win.monitor().bounds.width().max(1);
+            let h = win.monitor().bounds.height().max(1);
             let resolution = [w as f32, h as f32];
 
             let on_this_monitor = cursor.as_ref().filter(|c| c.monitor_device == *dev);
