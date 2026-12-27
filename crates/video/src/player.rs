@@ -296,7 +296,7 @@ pub fn shrink_factor(video: (u32, u32), display: (u32, u32), mode: VideoScaleMod
     let down = f64::from(display.1) / f64::from(video.1);
     let factor = match mode {
         VideoScaleMode::Fill | VideoScaleMode::Stretch => across.max(down),
-        VideoScaleMode::Fit => across.min(down),
+        VideoScaleMode::Fit | VideoScaleMode::BestFit => across.min(down),
         // Shown pixel for pixel.
         VideoScaleMode::Center => return None,
     };
@@ -318,8 +318,8 @@ pub fn picture_size(video: (u32, u32), display: (u32, u32), mode: VideoScaleMode
         VideoScaleMode::Fill => across.max(down),
         // Stretched unevenly, the side enlarged least decides, so that no detail is lost.
         VideoScaleMode::Fit | VideoScaleMode::Stretch => across.min(down),
-        // Shown pixel for pixel.
-        VideoScaleMode::Center => return display,
+        // Shown pixel for pixel, and never enlarged.
+        VideoScaleMode::Center | VideoScaleMode::BestFit => return display,
     };
     if enlarged <= 1.0 {
         return display;
@@ -577,6 +577,14 @@ impl VideoPlayer {
             }
         }
         handle.set_option_string("video-unscaled", scale_opts.video_unscaled)?;
+        if config.scale_mode == VideoScaleMode::BestFit {
+            // Reducing is the only scaling this mode does, so it gets the best filter.
+            for (option, value) in [("dscale", "lanczos"), ("correct-downscaling", "yes")] {
+                if let Err(err) = handle.set_option_string(option, value) {
+                    tracing::debug!(option, error = %err, "scaling option not applied");
+                }
+            }
+        }
 
         handle.initialize()?;
 

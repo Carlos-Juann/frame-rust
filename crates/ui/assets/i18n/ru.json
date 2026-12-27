@@ -894,5 +894,15 @@
   "ctx.addSelected": "Добавить выбранные ({count}) в плейлист",
   "ctx.newPlaylist": "Новый плейлист",
   "toast.addedToPlaylist": "Добавлено в {name}: {count}",
-  "playlists.autoName": "Плейлист {n}"
+  "playlists.autoName": "Плейлист {n}",
+  "inspector.alignBestFit": "BEST FIT",
+  "inspector.resolutionPending": "Чтение разрешения…",
+  "sort.resolution": "Разрешение",
+  "sort.size": "Размер файла",
+  "settings.indexFolder": "Папка индекса и миниатюр",
+  "settings.indexDesc": "Хранит данные каждого изображения, чтобы не анализировать файлы повторно.",
+  "settings.indexDefault": "Папка по умолчанию",
+  "settings.indexPending": "Индексация: осталось {count}",
+  "settings.indexDone": "Индекс актуален",
+  "dialog.selectIndexFolder": "Выберите папку индекса и миниатюр"
 }

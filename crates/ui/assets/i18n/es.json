@@ -893,5 +893,15 @@
   "ctx.addSelected": "Agregar {count} seleccionados a la lista",
   "ctx.newPlaylist": "Nueva lista",
   "toast.addedToPlaylist": "{count} agregados a {name}",
-  "playlists.autoName": "Lista {n}"
+  "playlists.autoName": "Lista {n}",
+  "inspector.alignBestFit": "BEST FIT",
+  "inspector.resolutionPending": "Leyendo resolución…",
+  "sort.resolution": "Resolución",
+  "sort.size": "Tamaño de archivo",
+  "settings.indexFolder": "Carpeta de índice y miniaturas",
+  "settings.indexDesc": "Guarda los datos de cada imagen para no volver a analizar los archivos.",
+  "settings.indexDefault": "Usar la predeterminada",
+  "settings.indexPending": "Indexando: faltan {count} imágenes",
+  "settings.indexDone": "Índice al día",
+  "dialog.selectIndexFolder": "Elegir la carpeta de índice y miniaturas"
 }

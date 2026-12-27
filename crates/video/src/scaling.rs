@@ -13,6 +13,8 @@ pub enum VideoScaleMode {
     Stretch,
     /// Render at native 1:1 pixel dimensions centered on the monitor (no scaling).
     Center,
+    /// Native pixels while the picture fits, reduced to fit entirely when it is larger.
+    BestFit,
 }
 
 impl VideoScaleMode {
@@ -24,6 +26,7 @@ impl VideoScaleMode {
             "fit" | "contain" => Some(Self::Fit),
             "stretch" => Some(Self::Stretch),
             "center" | "unscaled" => Some(Self::Center),
+            "best_fit" | "bestfit" => Some(Self::BestFit),
             _ => None,
         }
     }
@@ -53,6 +56,11 @@ impl VideoScaleMode {
                 panscan: "0.0",
                 video_unscaled: "yes",
             },
+            Self::BestFit => MpvScalingOptions {
+                keepaspect: "yes",
+                panscan: "0.0",
+                video_unscaled: "downscale-big",
+            },
         }
     }
 
@@ -78,6 +86,10 @@ impl VideoScaleMode {
         let (out_w, out_h) = match self {
             Self::Stretch => (dw, dh),
             Self::Center => (vw, vh),
+            Self::BestFit => {
+                let scale = (dw / vw).min(dh / vh).min(1.0);
+                (vw * scale, vh * scale)
+            }
             Self::Fit => {
                 let scale = (dw / vw).min(dh / vh);
                 (vw * scale, vh * scale)

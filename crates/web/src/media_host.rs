@@ -150,6 +150,7 @@ pub fn is_gif_media_path(path: &Path) -> bool {
 fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperConfig) -> String {
     let fit = match cfg.object_fit.as_str() {
         "contain" | "fill" | "none" => cfg.object_fit.as_str(),
+        "best-fit" => "contain",
         _ => "cover",
     };
     let vol = cfg.volume.clamp(0.0, 1.0);
@@ -183,6 +184,46 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
         .filter(|s| !s.is_empty())
         .map(|t| format!(" transform: {t}; transform-origin: center center;"))
         .unwrap_or_default();
+    // Best fit shows a small picture at one screen pixel per image pixel, whatever the Windows
+    // scaling is. The flip then goes on the page, so that it mirrors the position too.
+    let best_fit = cfg.object_fit == "best-fit";
+    let (body_css, transform_css) = if best_fit {
+        (transform_css, String::new())
+    } else {
+        (String::new(), transform_css)
+    };
+    let best_fit_script = if best_fit {
+        format!(
+            r#"
+  <script>
+    (function () {{
+      const m = document.getElementById("m") || document.getElementById("v");
+      function place() {{
+        const w = m.naturalWidth || m.videoWidth;
+        const h = m.naturalHeight || m.videoHeight;
+        if (!w || !h) return;
+        const d = window.devicePixelRatio || 1;
+        const small = w <= Math.round(innerWidth * d) && h <= Math.round(innerHeight * d);
+        const at = (room, part) => Math.round(room * part * d) / d + "px";
+        m.style.position = small ? "absolute" : "static";
+        m.style.width = small ? w / d + "px" : "100%";
+        m.style.height = small ? h / d + "px" : "100%";
+        m.style.objectFit = small ? "fill" : "contain";
+        m.style.left = small ? at(innerWidth - w / d, {:.3}) : "";
+        m.style.top = small ? at(innerHeight - h / d, {:.3}) : "";
+      }}
+      place();
+      m.addEventListener("load", place);
+      m.addEventListener("loadedmetadata", place);
+      window.addEventListener("resize", place);
+    }})();
+  </script>"#,
+            cfg.position.0.clamp(0.0, 1.0),
+            cfg.position.1.clamp(0.0, 1.0)
+        )
+    } else {
+        String::new()
+    };
 
     if is_image {
         // Upscaled low-resolution GIFs (especially pixel-art animations) become blurry under
@@ -241,11 +282,12 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
+  body {{{body_css} }}
   #m {{ width: 100%; height: 100%; object-fit: {fit}; object-position: {position}; display: block; user-select: none; -webkit-user-drag: none;{filter_css}{transform_css} }}
 </style>
 </head>
 <body>
-  <img id="m" src="https://{MEDIA_PROTOCOL_SCHEME}.localhost/media" alt="" />{gif_script}{ready_script}
+  <img id="m" src="https://{MEDIA_PROTOCOL_SCHEME}.localhost/media" alt="" />{gif_script}{best_fit_script}{ready_script}
 </body>
 </html>"#
         )
@@ -257,6 +299,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
 <meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }}
+  body {{{body_css} }}
   #v {{ width: 100%; height: 100%; object-fit: {fit}; object-position: {position}; display: block; background: #000;{filter_css}{transform_css} }}
 </style>
 </head>
@@ -304,7 +347,7 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
         v.muted = Boolean(muted);
       }};
     }})();
-  </script>
+  </script>{best_fit_script}
 </body>
 </html>"#
         )
@@ -470,6 +513,16 @@ impl MediaWallpaperView {
         let is_gif = is_gif_media_path(&config.media_path);
         let html = build_media_player_html(is_image, is_gif, &config);
         let media_path = config.media_path.clone();
+        // A picture larger than the screen is reduced here once, better than the page would.
+        let reduced = (config.object_fit == "best-fit" && is_image && !is_gif)
+            .then(|| {
+                frame_scene::media_index::downscaled_to_fit(
+                    &media_path,
+                    config.width,
+                    config.height,
+                )
+            })
+            .flatten();
 
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -495,9 +548,18 @@ impl MediaWallpaperView {
                     ready_sink.store(true, Ordering::Release);
                 }
             })
-            .with_custom_protocol(MEDIA_PROTOCOL_SCHEME.to_string(), move |_id, req| {
-                serve_media_request(&media_path, &html, &req)
-            })
+            .with_custom_protocol(
+                MEDIA_PROTOCOL_SCHEME.to_string(),
+                move |_id, req| match &reduced {
+                    Some(png) if req.uri().path() == "/media" => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/png")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Cow::Owned(png.clone()))
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice()))),
+                    _ => serve_media_request(&media_path, &html, &req),
+                },
+            )
             .with_navigation_handler(|url| {
                 crate::protocol::is_local_origin_url(&url, MEDIA_PROTOCOL_SCHEME)
             })

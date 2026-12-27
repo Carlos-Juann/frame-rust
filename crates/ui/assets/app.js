@@ -2251,6 +2251,9 @@
       if (state.sortBy === "source") return a.source.localeCompare(b.source) || a.title.localeCompare(b.title);
       if (state.sortBy === "added") return b.addedAt - a.addedAt || a.title.localeCompare(b.title);
       if (state.sortBy === "updated") return b.updatedAt - a.updatedAt || a.title.localeCompare(b.title);
+      // Largest first; what has no known size goes last.
+      if (state.sortBy === "resolution") return b.width * b.height - a.width * a.height || a.title.localeCompare(b.title);
+      if (state.sortBy === "size") return b.fileSize - a.fileSize || a.title.localeCompare(b.title);
       return a.title.localeCompare(b.title);
     };
     list.sort((a, b) => direction * compare(a, b));
@@ -3221,6 +3224,44 @@
     sel.value = hasDesired ? desiredValue : (hasDef ? defKey : "default");
   }
 
+  /** For a picture: its resolution, and the file name with its extension. */
+  function renderInspectorNames(wp) {
+    const isPicture = /\.(gif|png|jpe?g|webp|bmp)$/i.test(wp.path || "");
+    let title = wp.title;
+    if (isPicture) {
+      title = wp.width && wp.height
+        ? `${wp.width} × ${wp.height}`
+        : t("inspector.resolutionPending", "Reading resolution…");
+    }
+    document.getElementById("insp-title").textContent = title;
+    document.getElementById("insp-id").textContent = isPicture ? wp.path.split(/[\\/]/).pop() : wp.id;
+  }
+
+  let indexResort = null;
+
+  window.__frameReceiveIndex = function (update) {
+    if (update.items.length > 0) {
+      const sizes = new Map(update.items.map(([key, width, height]) => [key, { width, height }]));
+      for (const wp of state.library) {
+        if (sizes.has(wp.key)) Object.assign(wp, sizes.get(wp.key));
+      }
+      const selected = selectedWallpaper();
+      if (selected && sizes.has(selected.key)) renderInspectorNames(selected);
+      // Sorting again on every batch would keep the grid moving under the pointer.
+      if (state.sortBy === "resolution" && !indexResort) {
+        indexResort = setTimeout(() => {
+          indexResort = null;
+          renderGrid();
+        }, 1500);
+      }
+    }
+    document.getElementById("index-folder").textContent = update.folder;
+    document.getElementById("btn-index-default").hidden = !update.custom;
+    document.getElementById("index-status").textContent = update.pending > 0
+      ? t("settings.indexPending", "Indexing: {count} pictures left", { count: update.pending })
+      : t("settings.indexDone", "Index up to date");
+  };
+
   function renderInspector() {
     const empty = document.getElementById("inspector-empty");
     const body = document.getElementById("inspector-body");
@@ -3261,10 +3302,9 @@
     }
 
     document.getElementById("btn-insp-fav").classList.toggle("is-fav", Boolean(wp.isFavorite));
-    document.getElementById("insp-title").textContent = wp.title;
     document.getElementById("insp-type").textContent = typeLabel(wp.wallpaperType);
     document.getElementById("insp-source").textContent = sourceLabel(wp.source);
-    document.getElementById("insp-id").textContent = wp.id;
+    renderInspectorNames(wp);
     const weWarn = document.getElementById("wp-we-assets-warn");
     if (weWarn) {
       weWarn.hidden = !(wp.wallpaperType === "Scene" && !state.weInstalled);
@@ -5327,6 +5367,8 @@
       });
     }
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
+    document.getElementById("btn-browse-index").addEventListener("click", () => post({ cmd: "browseFolder", target: "indexDir" }));
+    document.getElementById("btn-index-default").addEventListener("click", () => post({ cmd: "browseFolder", target: "indexDirDefault" }));
     const restoreHiddenBtn = document.getElementById("btn-restore-hidden");
     if (restoreHiddenBtn) {
       restoreHiddenBtn.addEventListener("click", () => post({ cmd: "restoreHiddenWallpapers" }));

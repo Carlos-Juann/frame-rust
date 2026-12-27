@@ -34,16 +34,18 @@ use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
 use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::i18n::{tr_fmt, tr_or};
+#[cfg(target_os = "linux")]
+use crate::indexer::Indexer;
 use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiTrial, UiWallpaperItem,
     build_library_items, build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
-#[cfg(target_os = "linux")]
 use crate::protocol::is_trusted_ui_url;
 #[cfg(windows)]
 use crate::protocol::serve_ui_request;
 use crate::protocol::{PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME};
+use crate::protocol::{index_folder, set_index_dir};
 use crate::sources::{
     ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_with_progress,
     fetch_external_source_page,
@@ -300,7 +302,12 @@ impl UiSession {
                     .map_or_else(|| "en".to_string(), |guard| guard.clone());
                 // A folder preview can read hundreds of megabytes or build a video thumbnail;
                 // the window must not wait for that.
-                if req.uri().path().starts_with("/browse/") {
+                if req.uri().path().starts_with("/preview/") {
+                    let previews = previews.clone();
+                    crate::preview_pool::run(move || {
+                        responder.respond(serve_ui_request(&previews, &code, &req));
+                    });
+                } else if req.uri().path().starts_with("/browse/") {
                     let previews = previews.clone();
                     std::thread::spawn(move || {
                         responder.respond(serve_ui_request(&previews, &code, &req));
@@ -416,6 +423,11 @@ impl UiSession {
                 "window.__frameReceiveSetup && window.__frameReceiveSetup({state:'vulkanOutdated'});",
             );
         }
+    }
+
+    fn push_index(&self, update: &serde_json::Value) {
+        let script = format!("window.__frameReceiveIndex && window.__frameReceiveIndex({update});");
+        let _ = self.webview.evaluate_script(&script);
     }
 
     fn push_trial(&self, trial: Option<&UiTrial>) {
@@ -569,6 +581,7 @@ pub struct UiApp {
     rotation_check: Instant,
     language: Arc<RwLock<String>>,
     library: Vec<UiWallpaperItem>,
+    indexer: Indexer,
     scanned_roots: Vec<String>,
     previews: PreviewRegistry,
     supervisor: WallpaperSupervisor,
@@ -784,6 +797,7 @@ impl UiApp {
             rotation_check: Instant::now(),
             language,
             library: Vec::new(),
+            indexer: Indexer::default(),
             scanned_roots: Vec::new(),
             previews,
             supervisor,
@@ -1021,6 +1035,11 @@ impl UiApp {
             }
 
             // 4. Drain completed background Steam Workshop, external free sources, update check, and MSI download results.
+            let indexed = self.indexer.drain(&mut self.library);
+            if !indexed.is_empty() {
+                self.push_index(&indexed);
+            }
+
             while let Ok(page_res) = self.workshop_rx.try_recv() {
                 if let Some(ref err) = page_res.error {
                     tracing::warn!("steam workshop fetch failed: {err}");
@@ -1768,6 +1787,20 @@ impl UiApp {
         let (items, preview_map) = build_library_items(&scan, &self.settings);
         self.previews.replace_all(preview_map);
         self.library = items;
+        set_index_dir(self.settings.index_dir.clone());
+        self.indexer.refresh(&index_folder(), &mut self.library);
+    }
+
+    /// How far the picture index is, and where it is kept.
+    fn push_index(&self, items: &[(String, u32, u32)]) {
+        if let Some(session) = &self.session {
+            session.push_index(&serde_json::json!({
+                "items": items,
+                "pending": self.indexer.pending(),
+                "folder": index_folder().to_string_lossy(),
+                "custom": self.settings.index_dir.is_some(),
+            }));
+        }
     }
 
     fn find_title_for_path(&self, path: &std::path::Path) -> Option<String> {
@@ -1874,6 +1907,7 @@ impl UiApp {
             toast,
         };
         session.push_state(&snapshot);
+        self.push_index(&[]);
         self.push_trial();
         #[cfg(windows)]
         session.push_vulkan_notice();
@@ -3398,6 +3432,12 @@ impl UiApp {
                     },
                 }));
             }
+            UiRequest::BrowseFolder { target } if target == "indexDirDefault" => {
+                self.settings.index_dir = None;
+                self.save_settings();
+                self.rescan_library();
+                self.push_state_to_ui(None);
+            }
             UiRequest::BrowseFolder { target } => {
                 let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
                 let language = self.settings.language.clone();
@@ -3406,6 +3446,12 @@ impl UiApp {
                         &language,
                         "dialog.selectWeAssets",
                         "Select Wallpaper Engine assets folder",
+                    )
+                } else if target == "indexDir" {
+                    tr_or(
+                        &language,
+                        "dialog.selectIndexFolder",
+                        "Select the index and thumbnail folder",
                     )
                 } else {
                     tr_or(
@@ -3419,6 +3465,8 @@ impl UiApp {
                 {
                     if target == "weAssets" {
                         self.settings.we_assets_override = Some(chosen.clone());
+                    } else if target == "indexDir" {
+                        self.settings.index_dir = Some(chosen.clone());
                     } else if !self.settings.extra_library_dirs.contains(&chosen) {
                         self.settings.extra_library_dirs.push(chosen.clone());
                     }

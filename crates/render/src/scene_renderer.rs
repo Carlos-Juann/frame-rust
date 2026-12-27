@@ -68,6 +68,8 @@ pub enum SceneAlignment {
     Stretch,
     /// Render at native 1:1 orthographic units centered on the monitor.
     Center,
+    /// `Center` while the scene fits the monitor, `Contain` when it is larger.
+    BestFit,
 }
 
 impl SceneAlignment {
@@ -78,6 +80,7 @@ impl SceneAlignment {
             "contain" | "fit" => Self::Contain,
             "stretch" => Self::Stretch,
             "center" | "unscaled" => Self::Center,
+            "best_fit" | "bestfit" => Self::BestFit,
             _ => Self::Cover,
         }
     }
@@ -7294,7 +7297,14 @@ impl SceneRenderer {
         // `scene_rt` onto any monitor (landscape, portrait, or ultrawide) preserves user intent.
         let scene_aspect = self.ortho_width / self.ortho_height;
         let view_aspect = (viewport_width.max(1) as f32) / (viewport_height.max(1) as f32);
-        let (mut vis_w, mut vis_h) = match self.alignment {
+        let fits = self.ortho_width <= viewport_width as f32
+            && self.ortho_height <= viewport_height as f32;
+        let alignment = match self.alignment {
+            SceneAlignment::BestFit if fits => SceneAlignment::Center,
+            SceneAlignment::BestFit => SceneAlignment::Contain,
+            other => other,
+        };
+        let (mut vis_w, mut vis_h) = match alignment {
             SceneAlignment::Cover => {
                 if view_aspect > scene_aspect {
                     (self.ortho_width, self.ortho_width / view_aspect)
@@ -7310,7 +7320,9 @@ impl SceneRenderer {
                 }
             }
             SceneAlignment::Stretch => (self.ortho_width, self.ortho_height),
-            SceneAlignment::Center => (viewport_width.max(1) as f32, viewport_height.max(1) as f32),
+            SceneAlignment::Center | SceneAlignment::BestFit => {
+                (viewport_width.max(1) as f32, viewport_height.max(1) as f32)
+            }
         };
         // Where the view goes along the space that the fit leaves over: the part `Cover` cuts
         // off, or the empty bands of `Contain` and `Center`. The scene's Y points up.

@@ -2008,7 +2008,7 @@ pub fn compute_model_mvp(
                 (sy / vp_aspect, sy)
             }
         }
-        SceneAlignment::Contain | SceneAlignment::Center => {
+        SceneAlignment::Contain | SceneAlignment::Center | SceneAlignment::BestFit => {
             if vp_aspect >= model_aspect {
                 let sy = 2.0 / model_h;
                 (sy / vp_aspect, sy)

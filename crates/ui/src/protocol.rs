@@ -219,9 +219,35 @@ pub fn serve_ui_request(
     }
 }
 
+/// Folder the user chose for the picture index and thumbnails.
+static INDEX_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_index_dir(dir: Option<PathBuf>) {
+    if let Ok(mut current) = INDEX_DIR.write() {
+        *current = dir;
+    }
+}
+
+fn chosen_index_dir() -> Option<PathBuf> {
+    INDEX_DIR.read().ok().and_then(|dir| dir.clone())
+}
+
+/// Folder of the picture index: the chosen one, else the parent of the default thumbnails.
+pub(crate) fn index_folder() -> PathBuf {
+    chosen_index_dir().unwrap_or_else(|| {
+        let mut dir = default_thumbnail_dir();
+        dir.pop();
+        dir
+    })
+}
+
+fn thumbnail_cache_dir() -> PathBuf {
+    chosen_index_dir().map_or_else(default_thumbnail_dir, |dir| dir.join("thumbs"))
+}
+
 /// Directory storing on-disk static JPEG grid thumbnails (`%LOCALAPPDATA%\frame-rust\thumbs`).
 #[cfg(windows)]
-fn thumbnail_cache_dir() -> PathBuf {
+fn default_thumbnail_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -232,7 +258,7 @@ fn thumbnail_cache_dir() -> PathBuf {
 ///
 /// Linux sibling: the XDG base directory.
 #[cfg(target_os = "linux")]
-fn thumbnail_cache_dir() -> PathBuf {
+fn default_thumbnail_dir() -> PathBuf {
     // Tests must never touch the user's cache: they inject a private folder.
     #[cfg(test)]
     return test_env::cache_dir();
@@ -775,12 +801,7 @@ pub fn build_static_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
     if ext == "svg" {
         return None;
     }
-    let decoded: DynamicImage = ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?;
+    let (decoded, _) = frame_scene::media_index::decode_upright(path)?;
     let thumb = if decoded.width() > 384 || decoded.height() > 216 {
         decoded.thumbnail(384, 216)
     } else {
@@ -898,7 +919,7 @@ fn build_unless_known_broken(cache_file: &Path, path: &Path) -> Option<Vec<u8>> 
 pub(crate) fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
     let stamp = file_stamp(path)?;
     let cache_dir = thumbnail_cache_dir();
-    let cache_file = cache_dir.join(format!("{key}_{stamp}.jpg"));
+    let cache_file = cache_dir.join(format!("{key}_{stamp}_o.jpg"));
     if let Ok(cached) = fs::read(&cache_file)
         && !cached.is_empty()
     {
@@ -910,7 +931,9 @@ pub(crate) fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>>
     {
         let jpeg = build_static_thumbnail_jpeg(path)?;
         if fs::create_dir_all(&cache_dir).is_ok() {
-            let tmp = cache_dir.join(format!("{key}_{stamp}.{}.tmp", std::process::id()));
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = cache_dir.join(format!("{key}_{stamp}.{}.{seq}.tmp", std::process::id()));
             if fs::write(&tmp, &jpeg).is_ok() {
                 let _ = fs::rename(&tmp, &cache_file);
             }

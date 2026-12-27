@@ -19,12 +19,16 @@ pub mod i18n;
 #[cfg(windows)]
 mod icons;
 #[cfg(any(windows, target_os = "linux"))]
+mod indexer;
+#[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "linux/instance.rs")]
 pub mod instance;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod preview_pool;
 pub mod protocol;
 pub mod sources;
 #[cfg(any(windows, target_os = "linux"))]

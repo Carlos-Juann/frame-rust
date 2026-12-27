@@ -206,6 +206,8 @@
               <option value="source" data-i18n="sort.source">Source</option>
               <option value="added" data-i18n="sort.added">Recently added</option>
               <option value="updated" data-i18n="sort.updated">Recently updated</option>
+              <option value="resolution" data-i18n="sort.resolution">Resolution</option>
+              <option value="size" data-i18n="sort.size">File size</option>
             </select>
             <button class="win-icon-btn" id="btn-sort-reverse" type="button" aria-pressed="false" title="Reverse order" aria-label="Reverse order" data-i18n-title="library.reverseSort" data-i18n-aria-label="library.reverseSort">↓</button>
 
@@ -370,6 +372,7 @@
                     <option value="contain" data-i18n="inspector.alignContain">Contain (Fit)</option>
                     <option value="stretch" data-i18n="inspector.alignStretch">Stretch</option>
                     <option value="center" data-i18n="inspector.alignCenter">Center (1:1)</option>
+                    <option value="best_fit" data-i18n="inspector.alignBestFit">BEST FIT</option>
                   </select>
                 </div>
                 <div class="prop-row">
@@ -1533,6 +1536,21 @@
                 <button class="win-btn" id="btn-browse-dir" data-i18n="settings.addFolder">Add Folder…</button>
               </div>
               <ul class="dir-list" id="dir-list"></ul>
+            </div>
+
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title" data-i18n="settings.indexFolder">Index and thumbnail folder</div>
+                  <div class="setting-desc" data-i18n="settings.indexDesc">Keeps the data of each picture so that files are not analyzed again.</div>
+                </div>
+                <div>
+                  <button class="win-btn" id="btn-index-default" hidden data-i18n="settings.indexDefault">Use default</button>
+                  <button class="win-btn" id="btn-browse-index" data-i18n="settings.browse">Browse…</button>
+                </div>
+              </div>
+              <div class="setting-desc mono-val" id="index-folder"></div>
+              <div class="setting-desc" id="index-status"></div>
             </div>
 
             <div class="win-setting-card" id="hidden-wallpapers-card" hidden>

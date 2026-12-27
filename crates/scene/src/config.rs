@@ -554,6 +554,9 @@ pub struct AppSettings {
     /// Framing applied to every wallpaper, above what each one has saved. `None` when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing_for_all: Option<GlobalFraming>,
+    /// Folder of the picture index and thumbnails. `None` uses the app data folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_dir: Option<PathBuf>,
     /// Custom user-created named wallpaper playlists.
     #[serde(default)]
     pub playlists: Vec<NamedPlaylist>,
@@ -629,6 +632,7 @@ impl Default for AppSettings {
             wallpaper_audio: BTreeMap::new(),
             wallpaper_display: BTreeMap::new(),
             framing_for_all: None,
+            index_dir: None,
             playlists: Vec::new(),
             library_folders: Vec::new(),
             active_playlist_id: None,
@@ -1240,6 +1244,7 @@ impl AppSettings {
 fn normalize_alignment(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "contain" | "fit" => "contain".to_string(),
+        "best_fit" | "bestfit" => "best_fit".to_string(),
         "stretch" => "stretch".to_string(),
         "center" | "unscaled" => "center".to_string(),
         _ => "cover".to_string(),

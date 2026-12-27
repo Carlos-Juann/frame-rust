@@ -1219,7 +1219,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         && !span_all
         && clone_show::can_share(
             &clone_show::display_sizes(&host),
-            scale_mode == VideoScaleMode::Center,
+            matches!(scale_mode, VideoScaleMode::Center | VideoScaleMode::BestFit),
         ))
     .then(|| clone_show::CloneShow::new(&host));
     #[cfg(windows)]
@@ -1677,6 +1677,7 @@ fn run_media_with_builtin_webview(
         VideoScaleMode::Fit => "contain",
         VideoScaleMode::Stretch => "fill",
         VideoScaleMode::Center => "none",
+        VideoScaleMode::BestFit => "best-fit",
     };
     let vol_norm = (volume / 100.0).clamp(0.0, 1.0);
     let mut views: HashMap<String, frame_web::MediaWallpaperView> = HashMap::new();

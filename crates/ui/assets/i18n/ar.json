@@ -893,5 +893,15 @@
   "ctx.addSelected": "إضافة {count} من العناصر المحددة إلى قائمة التشغيل",
   "ctx.newPlaylist": "قائمة تشغيل جديدة",
   "toast.addedToPlaylist": "تمت إضافة {count} إلى {name}",
-  "playlists.autoName": "قائمة التشغيل {n}"
+  "playlists.autoName": "قائمة التشغيل {n}",
+  "inspector.alignBestFit": "BEST FIT",
+  "inspector.resolutionPending": "جارٍ قراءة الدقة…",
+  "sort.resolution": "الدقة",
+  "sort.size": "حجم الملف",
+  "settings.indexFolder": "مجلد الفهرس والصور المصغرة",
+  "settings.indexDesc": "يحفظ بيانات كل صورة حتى لا تُحلل الملفات مرة أخرى.",
+  "settings.indexDefault": "استخدام الافتراضي",
+  "settings.indexPending": "جارٍ الفهرسة: بقيت {count} صورة",
+  "settings.indexDone": "الفهرس محدّث",
+  "dialog.selectIndexFolder": "اختر مجلد الفهرس والصور المصغرة"
 }

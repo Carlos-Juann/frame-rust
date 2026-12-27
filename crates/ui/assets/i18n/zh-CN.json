@@ -891,5 +891,15 @@
   "ctx.addSelected": "将所选的 {count} 项添加到播放列表",
   "ctx.newPlaylist": "新建播放列表",
   "toast.addedToPlaylist": "已向 {name} 添加 {count} 项",
-  "playlists.autoName": "播放列表 {n}"
+  "playlists.autoName": "播放列表 {n}",
+  "inspector.alignBestFit": "BEST FIT",
+  "inspector.resolutionPending": "正在读取分辨率…",
+  "sort.resolution": "分辨率",
+  "sort.size": "文件大小",
+  "settings.indexFolder": "索引和缩略图文件夹",
+  "settings.indexDesc": "保存每张图片的信息，避免重复分析文件。",
+  "settings.indexDefault": "使用默认位置",
+  "settings.indexPending": "正在建立索引：剩余 {count} 张",
+  "settings.indexDone": "索引已是最新",
+  "dialog.selectIndexFolder": "选择索引和缩略图文件夹"
 }

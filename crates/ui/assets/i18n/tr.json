@@ -891,5 +891,15 @@
   "ctx.addSelected": "Seçilen {count} öğeyi oynatma listesine ekle",
   "ctx.newPlaylist": "Yeni oynatma listesi",
   "toast.addedToPlaylist": "{name} listesine {count} öğe eklendi",
-  "playlists.autoName": "Oynatma listesi {n}"
+  "playlists.autoName": "Oynatma listesi {n}",
+  "inspector.alignBestFit": "BEST FIT",
+  "inspector.resolutionPending": "Çözünürlük okunuyor…",
+  "sort.resolution": "Çözünürlük",
+  "sort.size": "Dosya boyutu",
+  "settings.indexFolder": "Dizin ve küçük resim klasörü",
+  "settings.indexDesc": "Dosyalar yeniden incelenmesin diye her resmin bilgisini saklar.",
+  "settings.indexDefault": "Varsayılanı kullan",
+  "settings.indexPending": "Dizine ekleniyor: {count} resim kaldı",
+  "settings.indexDone": "Dizin güncel",
+  "dialog.selectIndexFolder": "Dizin ve küçük resim klasörünü seçin"
 }

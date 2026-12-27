@@ -329,7 +329,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         && !span_all
         && crate::clone_show::can_share(
             &crate::clone_show::display_sizes(&host),
-            scale_mode == VideoScaleMode::Center,
+            matches!(scale_mode, VideoScaleMode::Center | VideoScaleMode::BestFit),
         ))
     .then(|| crate::clone_show::CloneShow::new(&host));
     #[cfg(windows)]
