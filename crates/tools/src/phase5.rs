@@ -28,6 +28,8 @@ use frame_scene::{WallpaperProject, WallpaperType};
 #[cfg(windows)]
 use crate::install_ctrlc_flag;
 use crate::parse_str_flag;
+#[cfg(windows)]
+use crate::shader;
 #[cfg(any(windows, target_os = "linux"))]
 use crate::{cmd_run_video, has_flag, live2d, parse_opt_u64_flag, phase3, phase4b};
 
@@ -504,6 +506,31 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             forward_common_flags(flag_args, &mut fwd);
             run_application(&fwd)
         }
+        WallpaperType::Shader => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            shader::cmd_run_shader(&fwd)
+        }
+        #[cfg(windows)]
+        WallpaperType::Shader => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            shader::cmd_run_shader(&fwd)
+        }
+        #[cfg(not(windows))]
+        WallpaperType::Shader => Err("shader wallpapers are only available on Windows".to_string()),
         WallpaperType::Live2D => {
             fwd.push("--fps".into());
             fwd.push(fps.to_string());
@@ -795,6 +822,7 @@ fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
         e if frame_scene::VIDEO_EXTENSIONS.contains(&e) => Ok(WallpaperType::Video),
         "html" | "htm" => Ok(WallpaperType::Web),
         "exe" => Ok(WallpaperType::Application),
+        "glsl" | "frag" => Ok(WallpaperType::Shader),
         _ => Err(format!(
             "cannot infer wallpaper type from file extension `{}`",
             path.display()

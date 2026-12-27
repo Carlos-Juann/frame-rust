@@ -605,6 +605,7 @@
   "type.application": "应用",
   "type.image": "图片",
   "type.live2d": "Live2D",
+  "type.shader": "Shader",
   "type.media": "媒体",
   "type.scene": "场景",
   "type.video": "视频",

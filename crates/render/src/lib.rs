@@ -21,6 +21,8 @@ mod music_text;
 pub mod particles;
 pub mod puppet;
 pub mod scene_renderer;
+pub mod shadertoy;
+pub mod shadertoy_glsl;
 #[cfg(windows)]
 pub mod shared_present;
 mod spritesheet;
@@ -56,6 +58,11 @@ pub use particles::ParticleLayer;
 pub use scene_renderer::{
     ColorAdjustments, SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig,
     SceneRenderer,
+};
+pub use shadertoy::ShadertoyRenderer;
+pub use shadertoy_glsl::{
+    MouseTracker, ShadertoyError, ShadertoyInputs, compile_to_wgsl as compile_shadertoy_to_wgsl,
+    date_vec4,
 };
 pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;

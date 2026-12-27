@@ -1,0 +1,12 @@
+{
+  "title": "Aurora (shader example)",
+  "type": "shader",
+  "file": "shader.glsl",
+  "preview": "preview.jpg",
+  "description": "Noise ribbons over a night sky; a faint glow follows the cursor.",
+  "tags": [
+    "Shader",
+    "Nature"
+  ],
+  "contentrating": "Everyone"
+}

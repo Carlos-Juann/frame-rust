@@ -768,6 +768,7 @@
   "type.application": "Приложение",
   "type.image": "Изображение",
   "type.live2d": "Live2D",
+  "type.shader": "Shader",
   "type.media": "Медиа",
   "type.scene": "Сцена",
   "type.video": "Видео",

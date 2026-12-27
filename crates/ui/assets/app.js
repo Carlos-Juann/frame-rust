@@ -23,6 +23,7 @@
     Web: "type.web",
     Application: "type.application",
     Live2D: "type.live2d",
+    Shader: "type.shader",
     Image: "type.image",
     Media: "type.media",
   };
@@ -93,7 +94,7 @@
   // English wording that differs on Linux. Other languages use `linux.<key>` catalog entries.
   const LINUX_TEXT_EN = {
     "drop.subtitle": "Supports MP4, MKV, WebM, GIF, PNG, JPG, HTML, and wallpaper project folders",
-    "header.importTitle": "Add local video, image, web, scene, or Live2D (.model3.json) wallpapers",
+    "header.importTitle": "Add local video, image, web, scene, Live2D (.model3.json), or shader (.glsl/.frag) wallpapers",
     "inspector.openFolderTitle": "Open in File Manager",
     "settings.startWindows": "Start at login",
     "ob.startWindows": "Start at login",
@@ -315,7 +316,7 @@
   const WE_TYPES = ["Scene", "Video", "Web", "Application"];
   // Still images and loose GIF files are library types of their own; without them they are counted
   // but filtered out.
-  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D", "GIF", "Image"];
+  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D", "Shader", "GIF", "Image"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   // Steam's own tag names: a search for anything else finds nothing.
   const WE_RESOLUTIONS = [
@@ -2507,6 +2508,7 @@
   const TYPE_ICONS = Object.fromEntries(Object.entries({
     Scene: '<path d="M8 1.8L14 5L8 8.2L2 5L8 1.8Z"/><path d="M2 8L8 11.2L14 8"/><path d="M2 11L8 14.2L14 11"/>',
     Web: '<circle cx="8" cy="8" r="6"/><path d="M2 8H14M8 2C10.4 4.4 10.4 11.6 8 14C5.6 11.6 5.6 4.4 8 2Z"/>',
+    Shader: '<path d="M5.5 4.5L2 8L5.5 11.5M10.5 4.5L14 8L10.5 11.5M9.2 3L6.8 13"/>',
     Live2D: '<circle cx="8" cy="5.4" r="2.9"/><path d="M2.8 14C3.4 11 5.4 9.8 8 9.8C10.6 9.8 12.6 11 13.2 14"/>',
   }).map(([type, body]) => [type, `<svg width="26" height="26" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`]));
 
@@ -3244,6 +3246,7 @@
         wp.wallpaperType === "Video" ||
         wp.wallpaperType === "Web" ||
         wp.wallpaperType === "Live2D" ||
+        wp.wallpaperType === "Shader" ||
         wp.wallpaperType === "Preset";
       card.hidden = !supportsDisplay;
       if (supportsDisplay) {
@@ -3257,12 +3260,17 @@
         const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
         alignSel.value = align;
+        // A shader always fills the screen, so there is no alignment or position to choose.
+        const isShader = wp.wallpaperType === "Shader";
+        const alignRow = alignSel.closest(".prop-row");
+        if (alignRow) alignRow.hidden = isShader;
         speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
         speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
         updateSliderFill(speedInp);
         if (flipRow) flipRow.hidden = wp.wallpaperType === "Live2D";
         // Only a picture that Cover cuts has a part to choose; web pages lay themselves out.
-        const canPosition = align === "cover" && wp.wallpaperType !== "Web" && wp.wallpaperType !== "Live2D";
+        const canPosition =
+          !isShader && align === "cover" && wp.wallpaperType !== "Web" && wp.wallpaperType !== "Live2D";
         for (const axis of ["x", "y"]) {
           const row = document.getElementById(`wp-position-${axis}-row`);
           const inp = document.getElementById(`wp-position-${axis}`);

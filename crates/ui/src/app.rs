@@ -4150,7 +4150,18 @@ fn is_importable_file(path: &std::path::Path) -> bool {
         || frame_scene::VIDEO_EXTENSIONS.contains(&ext.as_str())
         || matches!(
             ext.as_str(),
-            "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "html" | "htm" | "exe" | "pkg"
+            "gif"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "bmp"
+                | "html"
+                | "htm"
+                | "exe"
+                | "pkg"
+                | "glsl"
+                | "frag"
         )
 }
 

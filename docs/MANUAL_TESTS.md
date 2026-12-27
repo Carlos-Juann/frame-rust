@@ -470,3 +470,7 @@ Needs two displays of the same aspect ratio.
 
 - [ ] Music tab: choose a picture, move blur, brightness and opacity; the wallpaper follows each change. Choosing a backdrop style removes the picture.
 - [ ] With two displays in per-display mode, apply Music to one of them only; Stop leaves other wallpapers running.
+
+## Shader wallpapers
+
+Import each folder in `docs/examples/shader-wallpapers`, apply it, and check: it animates on every monitor, Mirror and Speed work, clicks move the ripples, it pauses behind a fullscreen app and resumes where it stopped, and a broken `.glsl` reports the line number.

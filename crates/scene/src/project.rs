@@ -79,6 +79,8 @@ pub enum WallpaperType {
     Live2D,
     /// Native low-power Now Playing / Music wallpaper reacting to OS media sessions (SMTC).
     Music,
+    /// Single-file Shadertoy-style GLSL wallpaper (`*.glsl` / `*.frag`) defining `mainImage`.
+    Shader,
     /// Unrecognized `type` value preserved for forward compatibility.
     Other(String),
 }
@@ -95,6 +97,7 @@ impl WallpaperType {
             "preset" => Self::Preset,
             "live2d" => Self::Live2D,
             "music" => Self::Music,
+            "shader" => Self::Shader,
             _ => Self::Other(raw.to_string()),
         }
     }
@@ -227,6 +230,7 @@ impl WallpaperProject {
                 "gif" => WallpaperType::Video,
                 e if crate::VIDEO_EXTENSIONS.contains(&e) => WallpaperType::Video,
                 "exe" => WallpaperType::Application,
+                "glsl" | "frag" => WallpaperType::Shader,
                 _ => parsed,
             };
         }
@@ -351,6 +355,26 @@ pub struct ComboOption {
     pub value: Value,
 }
 
+/// Picks the entry file of a shader wallpaper folder: `shader.glsl`, `image.glsl`, `main.glsl`
+/// and `shader.frag` win, otherwise the first `*.glsl` / `*.frag` file in name order.
+fn pick_shader_entry(entries: &[String]) -> Option<String> {
+    const PREFERRED: [&str; 4] = ["shader.glsl", "image.glsl", "main.glsl", "shader.frag"];
+    for want in PREFERRED {
+        if let Some(found) = entries.iter().find(|n| n.eq_ignore_ascii_case(want)) {
+            return Some(found.clone());
+        }
+    }
+    let mut candidates: Vec<&String> = entries
+        .iter()
+        .filter(|n| {
+            let low = n.to_ascii_lowercase();
+            low.ends_with(".glsl") || low.ends_with(".frag")
+        })
+        .collect();
+    candidates.sort();
+    candidates.first().map(|s| (*s).clone())
+}
+
 /// Inspects a wallpaper directory when `project.json` is missing/broken or omits `"file"`,
 /// returning `(type_str, entry_filename)`.
 fn infer_dir_entry(dir: &Path) -> Option<(&'static str, String)> {
@@ -395,6 +419,9 @@ fn infer_dir_entry(dir: &Path) -> Option<(&'static str, String)> {
     {
         return Some(("web", html.clone()));
     }
+    if let Some(shader) = pick_shader_entry(&entries) {
+        return Some(("shader", shader));
+    }
     if let Some(vid) = entries.iter().find(|n| {
         let low = n.to_ascii_lowercase();
         !low.starts_with("preview.")
@@ -419,6 +446,88 @@ fn infer_dir_entry(dir: &Path) -> Option<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_type_is_parsed_and_inferred_from_extension() {
+        assert_eq!(WallpaperType::parse("Shader"), WallpaperType::Shader);
+        assert_eq!(WallpaperType::parse(" shader "), WallpaperType::Shader);
+
+        let explicit = WallpaperProject::parse_str(
+            r#"{ "title": "Plasma", "type": "shader", "file": "plasma.glsl" }"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.wallpaper_type(), WallpaperType::Shader);
+
+        // `type` omitted: the extension decides.
+        for file in ["a.glsl", "A.FRAG"] {
+            let inferred =
+                WallpaperProject::parse_str(&format!(r#"{{ "title": "x", "file": "{file}" }}"#))
+                    .unwrap();
+            assert_eq!(inferred.wallpaper_type(), WallpaperType::Shader, "{file}");
+        }
+    }
+
+    #[test]
+    fn shader_folder_is_detected_without_project_json_and_before_preview_images() {
+        let dir =
+            std::env::temp_dir().join(format!("frame_rust_shader_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("zzz.glsl"),
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }",
+        )
+        .unwrap();
+        fs::write(dir.join("thumbnail.png"), b"png").unwrap();
+
+        let proj = WallpaperProject::load_or_infer_from_dir(&dir).expect("shader folder");
+        assert_eq!(proj.wallpaper_type(), WallpaperType::Shader);
+        assert_eq!(proj.file, "zzz.glsl");
+
+        // A preferred name wins over alphabetical order.
+        fs::write(
+            dir.join("shader.glsl"),
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.0); }",
+        )
+        .unwrap();
+        let proj = WallpaperProject::load_or_infer_from_dir(&dir).expect("shader folder");
+        assert_eq!(proj.file, "shader.glsl");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_shader_examples_are_valid_shader_projects() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/shader-wallpapers");
+        let mut seen = 0;
+        for entry in fs::read_dir(&root).expect("examples folder").flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let proj = WallpaperProject::load_from_dir(&dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            assert_eq!(
+                proj.wallpaper_type(),
+                WallpaperType::Shader,
+                "{}",
+                dir.display()
+            );
+            let entry_file = proj.resolve_entry_path(&dir).unwrap();
+            assert!(entry_file.is_file(), "missing {}", entry_file.display());
+            let preview = proj.preview.as_deref().expect("preview declared");
+            assert!(
+                dir.join(preview).is_file(),
+                "missing preview in {}",
+                dir.display()
+            );
+            seen += 1;
+        }
+        assert!(
+            seen >= 3,
+            "expected at least 3 bundled shader examples, found {seen}"
+        );
+    }
 
     #[test]
     fn parses_video_project_json_case_insensitively() {

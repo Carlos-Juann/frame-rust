@@ -625,6 +625,7 @@
   "type.application": "Aplicación",
   "type.image": "Imagen",
   "type.live2d": "Live2D",
+  "type.shader": "Shader",
   "type.media": "Multimedia",
   "type.scene": "Escena",
   "type.video": "Vídeo",

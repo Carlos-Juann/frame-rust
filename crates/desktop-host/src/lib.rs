@@ -4,6 +4,8 @@
 #[cfg(windows)]
 pub mod app_embed;
 #[cfg(windows)]
+pub mod clock;
+#[cfg(windows)]
 pub mod embed;
 #[cfg_attr(
     all(not(windows), not(target_os = "linux")),
@@ -40,6 +42,8 @@ mod linux;
 
 #[cfg(windows)]
 pub use app_embed::{EmbeddedAppWallpaper, KillOnCloseJob, reparent_window_into_host};
+#[cfg(windows)]
+pub use clock::local_date_parts;
 #[cfg(windows)]
 pub use embed::{
     DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, attach_window_to_desktop,

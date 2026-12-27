@@ -21,6 +21,8 @@ mod phase5;
 mod play_limit;
 mod present_stall;
 #[cfg(windows)]
+mod shader;
+#[cfg(windows)]
 mod stall_watch;
 #[cfg(target_os = "linux")]
 mod still_picture;
@@ -153,6 +155,8 @@ fn main() -> ExitCode {
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
+        #[cfg(windows)]
+        "run-shader" => shader::cmd_run_shader(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-music" => music::cmd_run_music(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
@@ -2004,6 +2008,12 @@ fn print_help() {
              --fps N                   Target FPS (default: 30)\n    \
              --seconds N               Auto-exit after N seconds\n    \
              --we-assets <path>        Override Steam WE assets directory\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           run-shader <path> [options] Run a Shadertoy-style shader wallpaper (.glsl/.frag with mainImage)\n    \
+             --fps N                   Target FPS (default: 30)\n    \
+             --speed 0..4              Time multiplier for iTime (default: 1.0)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --high-perf               Use the high-performance GPU\n    \
              --synthetic               Use synthetic 24H2 host window\n  \
            run-web <path> [options]    Run Phase 3 WebView2 web wallpaper (WE folder or .html)\n    \
              --fps N                   Target FPS reported via applyGeneralProperties (default: 60)\n    \

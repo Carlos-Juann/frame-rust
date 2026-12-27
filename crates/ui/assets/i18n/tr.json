@@ -605,6 +605,7 @@
   "type.application": "Uygulama",
   "type.image": "Görsel",
   "type.live2d": "Live2D",
+  "type.shader": "Shader",
   "type.media": "Medya",
   "type.scene": "Sahne",
   "type.video": "Video",

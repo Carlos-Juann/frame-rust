@@ -441,7 +441,7 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>, language: &str) -> Option
         "All Supported Wallpapers",
     ));
     let f_all_s = encode_wide(
-        "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.m4v;*.wmv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json;*.zip;*.7z",
+        "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.m4v;*.wmv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.html;*.htm;*.exe;*.pkg;*.json;*.glsl;*.frag;*.zip;*.7z",
     );
     let f_vid_n = encode_wide(tr_or(
         language,
@@ -473,6 +473,8 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>, language: &str) -> Option
         "Live2D Cubism Model (*.model3.json)",
     ));
     let f_l2d_s = encode_wide("*.model3.json");
+    let f_shd_n = encode_wide("Shadertoy-style Shader (*.glsl, *.frag)");
+    let f_shd_s = encode_wide("*.glsl;*.frag");
     let f_arc_n = encode_wide(tr_or(
         language,
         "dialog.filter.archives",
@@ -504,6 +506,10 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>, language: &str) -> Option
         COMDLG_FILTERSPEC {
             pszName: PCWSTR::from_raw(f_l2d_n.as_ptr()),
             pszSpec: PCWSTR::from_raw(f_l2d_s.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR::from_raw(f_shd_n.as_ptr()),
+            pszSpec: PCWSTR::from_raw(f_shd_s.as_ptr()),
         },
         COMDLG_FILTERSPEC {
             pszName: PCWSTR::from_raw(f_arc_n.as_ptr()),
