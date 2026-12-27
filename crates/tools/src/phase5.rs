@@ -506,17 +506,6 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             forward_common_flags(flag_args, &mut fwd);
             run_application(&fwd)
         }
-        WallpaperType::Shader => {
-            fwd.push("--fps".into());
-            fwd.push(fps.to_string());
-            fwd.push("--speed".into());
-            fwd.push(format!("{:.2}", display_ov.playback_speed));
-            if high_perf {
-                fwd.push("--high-perf".into());
-            }
-            forward_common_flags(flag_args, &mut fwd);
-            shader::cmd_run_shader(&fwd)
-        }
         #[cfg(windows)]
         WallpaperType::Shader => {
             fwd.push("--fps".into());
