@@ -3350,7 +3350,10 @@
 
         alignSel.value = align;
         const at = Number.isFinite(Number(wp.positionX)) ? Number(wp.positionX) : 0.5;
-        document.getElementById("wp-justify").value = at < 0.25 ? "left" : at > 0.75 ? "right" : "center";
+        const xInp = document.getElementById("wp-position-x");
+        xInp.value = String(Math.round(at * 100));
+        document.getElementById("wp-position-x-val").textContent = `${xInp.value}%`;
+        updateSliderFill(xInp);
         document.getElementById("wp-mirror").value =
           wp.flipX && wp.flipY ? "both" : wp.flipX ? "horizontal" : wp.flipY ? "vertical" : "none";
         document.getElementById("wp-framing-all").checked =
@@ -3362,9 +3365,9 @@
         const note = document.getElementById("wp-framing-note");
         note.hidden = !fillsScreen && !noFraming;
         note.textContent = fillsScreen
-          ? t("inspector.framingFillsNote", "This type of wallpaper only honors mirroring, not alignment or justification.")
+          ? t("inspector.framingFillsNote", "This type of wallpaper only honors mirroring, not alignment or horizontal position.")
           : noFraming
-            ? t("inspector.framingNoneNote", "This type of wallpaper does not honor alignment, justification or mirroring.")
+            ? t("inspector.framingNoneNote", "This type of wallpaper does not honor alignment, horizontal position or mirroring.")
             : "";
 
         const isStill = type === "Image" || type === "GIF" || /\.(gif|png|jpe?g|webp|bmp)$/i.test(wp.path || "");
@@ -5011,7 +5014,6 @@
     const wpBriInp = document.getElementById("wp-brightness");
     const wpConInp = document.getElementById("wp-contrast");
     const wpGamInp = document.getElementById("wp-gamma");
-    const wpJustifySel = document.getElementById("wp-justify");
     const wpMirrorSel = document.getElementById("wp-mirror");
     const wpAllInp = document.getElementById("wp-framing-all");
     function pushWallpaperDisplay() {
@@ -5034,7 +5036,7 @@
         gamma: Number.isFinite(gam) ? gam : 1.0,
         flip_x: wpMirrorSel.value === "horizontal" || wpMirrorSel.value === "both",
         flip_y: wpMirrorSel.value === "vertical" || wpMirrorSel.value === "both",
-        position_x: { left: 0, right: 1 }[wpJustifySel.value] ?? 0.5,
+        position_x: Number(document.getElementById("wp-position-x").value) / 100,
         position_y: Number(document.getElementById("wp-position-y").value) / 100,
         stop_after: Number(document.getElementById("wp-stop-after").value),
         apply_to_all: wpAllInp.checked,
@@ -5042,7 +5044,7 @@
       });
     }
     wpAlignSel.addEventListener("change", pushWallpaperDisplay);
-    for (const control of [wpJustifySel, wpMirrorSel, wpAllInp]) {
+    for (const control of [wpMirrorSel, wpAllInp]) {
       control.addEventListener("change", pushWallpaperDisplay);
     }
     wpSpeedInp.addEventListener("input", () => {
@@ -5055,12 +5057,14 @@
         Number(event.target.value) < 0 || document.documentElement.dataset.platform === "linux";
       pushWallpaperDisplay();
     });
-    const wpPositionY = document.getElementById("wp-position-y");
-    wpPositionY.addEventListener("input", () => {
-      document.getElementById("wp-position-y-val").textContent = `${wpPositionY.value}%`;
-      updateSliderFill(wpPositionY);
-    });
-    wpPositionY.addEventListener("change", pushWallpaperDisplay);
+    for (const axis of ["x", "y"]) {
+      const inp = document.getElementById(`wp-position-${axis}`);
+      inp.addEventListener("input", () => {
+        document.getElementById(`wp-position-${axis}-val`).textContent = `${inp.value}%`;
+        updateSliderFill(inp);
+      });
+      inp.addEventListener("change", pushWallpaperDisplay);
+    }
 
     [
       [wpSatInp, "wp-saturation-val", (v) => `${Math.round(v * 100)}%`],

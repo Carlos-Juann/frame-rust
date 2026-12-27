@@ -375,13 +375,12 @@
                     <option value="best_fit" data-i18n="inspector.alignBestFit">BEST FIT</option>
                   </select>
                 </div>
-                <div class="prop-row">
-                  <div class="prop-label" data-i18n="inspector.justify">Justify</div>
-                  <select id="wp-justify" class="win-select win-select-sm">
-                    <option value="left" data-i18n="inspector.justifyLeft">Left</option>
-                    <option value="center" data-i18n="inspector.justifyCenter">Center</option>
-                    <option value="right" data-i18n="inspector.justifyRight">Right</option>
-                  </select>
+                <div class="prop-row is-stacked" id="wp-position-x-row">
+                  <div class="prop-label" data-i18n="inspector.positionX">Horizontal position</div>
+                  <div class="prop-slider-wrap">
+                    <input type="range" class="win-slider" id="wp-position-x" min="0" max="100" step="1" value="50" />
+                    <span class="mono-val" id="wp-position-x-val">50%</span>
+                  </div>
                 </div>
                 <div class="prop-row">
                   <div class="prop-label" data-i18n="inspector.mirror">Mirror</div>
@@ -397,7 +396,7 @@
                     <input type="checkbox" id="wp-framing-all" />
                     <span data-i18n="inspector.applyAll">ALL</span>
                   </label>
-                  <div class="setting-desc" data-i18n="inspector.applyAllHint">Use this alignment, justification and mirroring on every wallpaper, replacing what each one had saved.</div>
+                  <div class="setting-desc" data-i18n="inspector.applyAllHint">Use this alignment, horizontal position and mirroring on every wallpaper, replacing what each one had saved.</div>
                   <div class="setting-desc" id="wp-framing-note" hidden></div>
                 </div>
                 <div class="prop-row is-stacked" id="wp-position-y-row">
