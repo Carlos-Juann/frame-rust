@@ -888,7 +888,7 @@
   "inspector.mirrorOff": "Выкл.",
   "inspector.mirrorBoth": "Оба",
   "inspector.applyAll": "ВСЕ",
-  "inspector.applyAllHint": "Применять это выравнивание и отражение ко всем обоям.",
+  "inspector.applyAllHint": "Применять это выравнивание и отражение ко всем обоям, заменяя сохранённые настройки каждых.",
   "inspector.framingFillsNote": "Для этого типа обоев действует только отражение, без выравнивания.",
   "inspector.framingNoneNote": "Этот тип обоев не поддерживает выравнивание и отражение.",
   "ctx.addSelected": "Добавить выбранные ({count}) в плейлист",

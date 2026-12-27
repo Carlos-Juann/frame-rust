@@ -922,6 +922,25 @@ impl AppSettings {
         (eff_vol, eff_muted)
     }
 
+    /// Turns on the framing for all wallpapers and writes it over what each one had saved, so
+    /// that they keep it after it is turned off. `library` covers those with nothing saved yet.
+    pub fn set_framing_for_all<'a>(
+        &mut self,
+        mut framing: GlobalFraming,
+        library: impl IntoIterator<Item = &'a Path>,
+    ) {
+        framing.sanitize();
+        for path in library {
+            self.wallpaper_display
+                .entry(normalize_wallpaper_key(path))
+                .or_default();
+        }
+        for saved in self.wallpaper_display.values_mut() {
+            framing.apply_to(saved);
+        }
+        self.framing_for_all = Some(framing);
+    }
+
     /// What `wallpaper_path` is shown with: its own display override (default `cover`, `1.0`),
     /// with the framing for all wallpapers on top when that is on.
     #[must_use]
@@ -1873,22 +1892,31 @@ mod tests {
     }
 
     #[test]
-    fn framing_for_all_covers_each_wallpaper_without_replacing_it() {
+    fn framing_for_all_replaces_what_each_wallpaper_had() {
         let mut settings = AppSettings::default();
-        let path = Path::new("C:/wallpapers/a.png");
-        assert!(settings.explicit_display_override_for_path(path).is_none());
-        settings.framing_for_all = Some(GlobalFraming {
+        let saved = Path::new("C:/wallpapers/a.png");
+        let listed = Path::new("C:/wallpapers/b.png");
+        let later = Path::new("C:/wallpapers/c.png");
+        settings.set_display_override_for_path(saved, "stretch", 1.5);
+        let framing = GlobalFraming {
             alignment: "contain".to_string(),
             flip_x: true,
             flip_y: false,
             position_x: 0.0,
-        });
-        let shown = settings.display_override_for_path(path);
+        };
+        settings.set_framing_for_all(framing, [saved, listed]);
+        let shown = settings.display_override_for_path(later);
         assert_eq!(shown.alignment, "contain");
         assert_eq!(shown.position_before_flip(), (1.0, 0.5));
-        assert!(settings.explicit_display_override_for_path(path).is_some());
-        let own = settings.own_display_override_for_path(path);
-        assert_eq!(own.alignment, "cover");
-        assert!(!own.flip_x);
+        assert!(settings.explicit_display_override_for_path(later).is_some());
+
+        // Turned off, each keeps what was applied and the rest of its settings.
+        settings.framing_for_all = None;
+        for path in [saved, listed] {
+            let kept = settings.display_override_for_path(path);
+            assert_eq!(kept.alignment, "contain");
+            assert!(kept.flip_x);
+        }
+        assert!((settings.display_override_for_path(saved).playback_speed - 1.5).abs() < 1e-6);
     }
 }

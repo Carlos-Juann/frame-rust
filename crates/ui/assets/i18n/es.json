@@ -887,7 +887,7 @@
   "inspector.mirrorOff": "Desactivado",
   "inspector.mirrorBoth": "Ambos",
   "inspector.applyAll": "TODOS",
-  "inspector.applyAllHint": "Aplicar esta alineación, justificación y espejo a todos los fondos.",
+  "inspector.applyAllHint": "Aplicar esta alineación, justificación y espejo a todos los fondos, reemplazando lo que cada uno tenía guardado.",
   "inspector.framingFillsNote": "Este tipo de fondo solo admite el espejo, no la alineación ni la justificación.",
   "inspector.framingNoneNote": "Este tipo de fondo no admite alineación, justificación ni espejo.",
   "ctx.addSelected": "Agregar {count} seleccionados a la lista",

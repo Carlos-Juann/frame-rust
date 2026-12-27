@@ -6,8 +6,8 @@ Sobre 3.4.0.1.
 
 La tarjeta de pantalla del inspector aparece ahora en todos los tipos de fondo, con las listas
 Alineación, Justificar (izquierda, centro, derecha) y Espejo (desactivado, horizontal, vertical,
-ambos). La casilla **TODOS** aplica esas tres elecciones a todos los fondos. Al destildarla, cada
-fondo recupera lo que tenía guardado.
+ambos). La casilla **TODOS** aplica esas tres elecciones a todos los fondos y reemplaza lo que
+cada uno tenía guardado. Al destildarla, conservan lo aplicado y vuelven a editarse por separado.
 
 | Tipo | Alineación y justificar | Espejo |
 |---|---|---|

@@ -887,7 +887,7 @@
   "inspector.mirrorOff": "إيقاف",
   "inspector.mirrorBoth": "كلاهما",
   "inspector.applyAll": "الكل",
-  "inspector.applyAllHint": "تطبيق هذه المحاذاة والعكس على جميع الخلفيات.",
+  "inspector.applyAllHint": "تطبيق هذه المحاذاة والعكس على جميع الخلفيات مع استبدال ما حُفظ لكل منها.",
   "inspector.framingFillsNote": "هذا النوع من الخلفيات يدعم العكس فقط دون المحاذاة.",
   "inspector.framingNoneNote": "هذا النوع من الخلفيات لا يدعم المحاذاة أو العكس.",
   "ctx.addSelected": "إضافة {count} من العناصر المحددة إلى قائمة التشغيل",

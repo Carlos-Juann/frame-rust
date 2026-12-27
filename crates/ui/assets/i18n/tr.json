@@ -885,7 +885,7 @@
   "inspector.mirrorOff": "Kapalı",
   "inspector.mirrorBoth": "İkisi de",
   "inspector.applyAll": "TÜMÜ",
-  "inspector.applyAllHint": "Bu hizalamayı, yaslamayı ve aynalamayı tüm duvar kağıtlarına uygula.",
+  "inspector.applyAllHint": "Bu hizalamayı, yaslamayı ve aynalamayı tüm duvar kağıtlarına uygula; her birinin kayıtlı ayarı değiştirilir.",
   "inspector.framingFillsNote": "Bu duvar kağıdı türü yalnızca aynalamayı destekler; hizalama ve yaslama etki etmez.",
   "inspector.framingNoneNote": "Bu duvar kağıdı türü hizalama, yaslama veya aynalamayı desteklemez.",
   "ctx.addSelected": "Seçilen {count} öğeyi oynatma listesine ekle",

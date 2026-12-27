@@ -2220,19 +2220,26 @@ impl UiApp {
                 let wp_path = PathBuf::from(&path);
                 let before = self.settings.framing_for_all.clone();
                 let shown = self.settings.display_override_for_path(&wp_path);
-                let mut disp = self.settings.own_display_override_for_path(&wp_path);
                 let framing = frame_scene::GlobalFraming {
                     alignment,
                     flip_x: flip_x.unwrap_or(shown.flip_x),
                     flip_y: flip_y.unwrap_or(shown.flip_y),
                     position_x: position_x.unwrap_or(shown.position_x),
                 };
-                if apply_to_all.unwrap_or(before.is_some()) {
-                    self.settings.framing_for_all = Some(framing);
-                } else if before.is_some() {
-                    // Switching it off gives each wallpaper back what it had saved.
-                    self.settings.framing_for_all = None;
+                let for_all = apply_to_all.unwrap_or(before.is_some());
+                if for_all {
+                    self.settings.set_framing_for_all(
+                        framing.clone(),
+                        self.library
+                            .iter()
+                            .map(|item| std::path::Path::new(&item.path)),
+                    );
                 } else {
+                    self.settings.framing_for_all = None;
+                }
+                // Read after the framing for all was written over it.
+                let mut disp = self.settings.own_display_override_for_path(&wp_path);
+                if !for_all {
                     disp.alignment = framing.alignment;
                     disp.flip_x = framing.flip_x;
                     disp.flip_y = framing.flip_y;

@@ -885,7 +885,7 @@
   "inspector.mirrorOff": "关闭",
   "inspector.mirrorBoth": "两者",
   "inspector.applyAll": "全部",
-  "inspector.applyAllHint": "将此对齐、水平对齐和镜像设置应用于所有壁纸。",
+  "inspector.applyAllHint": "将此对齐、水平对齐和镜像设置应用于所有壁纸，并覆盖各壁纸已保存的设置。",
   "inspector.framingFillsNote": "此类壁纸仅支持镜像，不支持对齐设置。",
   "inspector.framingNoneNote": "此类壁纸不支持对齐或镜像。",
   "ctx.addSelected": "将所选的 {count} 项添加到播放列表",
