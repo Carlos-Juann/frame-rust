@@ -893,6 +893,7 @@ impl UiApp {
         crate::linux::monitors::watch();
 
         if app.config.auto_resume {
+            app.step_playlist_on_startup();
             let had_assignments = !app.settings.monitors.is_empty();
             let resumed_ok = app.try_auto_resume();
             tracing::info!(
@@ -4083,15 +4084,12 @@ impl UiApp {
         }));
     }
 
-    /// Moves each display in `targets` to the next wallpaper from its own effective playlist (#78).
-    /// Displays sharing the same playlist still rotate independently and avoid showing duplicates
-    /// across monitors whenever the pool has enough wallpapers.
-    fn advance_playlist_for_targets(&mut self, targets: &[String], manual_single: bool) {
-        if targets.is_empty() || self.library.is_empty() {
-            return;
-        }
-        // "Next wallpaper" moves on from what was there before the trial.
-        self.end_trial();
+    /// Chooses the next wallpaper of each display in `targets`, without showing it.
+    fn pick_playlist_wallpapers(
+        &mut self,
+        targets: &[String],
+        manual_single: bool,
+    ) -> Vec<(String, PathBuf, String)> {
         // Track currently displayed wallpaper keys across monitors so independent displays sharing
         // the same playlist prefer distinct wallpapers whenever possible.
         let mut occupied_by_monitor: BTreeMap<String, String> = self
@@ -4151,9 +4149,7 @@ impl UiApp {
                     .map_or(1u64, |d| (d.as_nanos() / 100) as u64);
                 shuffle_start_index(ticks_100ns, self.shuffle_nonce)
             } else {
-                self.playlist_cursors
-                    .get(target)
-                    .map_or(1, |c| c.wrapping_add(1))
+                ordered_start(self.playlist_cursors.get(target).copied(), &keys, &current)
             };
             let Some(pos) = pick_next(&keys, start, &current, &used) else {
                 continue;
@@ -4169,6 +4165,44 @@ impl UiApp {
                 item.title.clone(),
             ));
         }
+        picks
+    }
+
+    /// Without shuffle, each start of the program shows the wallpaper that follows the last one,
+    /// so a session shorter than the interval does not repeat the same picture forever.
+    fn step_playlist_on_startup(&mut self) {
+        if self.settings.playlist_shuffle
+            || self.settings.wallpapers_stopped
+            || self.settings.monitors.is_empty()
+            || self.library.is_empty()
+        {
+            return;
+        }
+        let connected = enumerate_monitors()
+            .ok()
+            .map(|ms| ms.into_iter().map(|m| m.device_name).collect());
+        let mut targets = rotation_targets(&self.settings, connected.as_ref());
+        targets.retain(|t| effective_monitor_interval_minutes(&self.settings, t) > 0);
+        let picks = self.pick_playlist_wallpapers(&targets, false);
+        if picks.is_empty() {
+            return;
+        }
+        for (target, path, _) in picks {
+            self.assign_wallpaper(&target, path);
+        }
+        self.save_settings();
+    }
+
+    /// Moves each display in `targets` to the next wallpaper from its own effective playlist (#78).
+    /// Displays sharing the same playlist still rotate independently and avoid showing duplicates
+    /// across monitors whenever the pool has enough wallpapers.
+    fn advance_playlist_for_targets(&mut self, targets: &[String], manual_single: bool) {
+        if targets.is_empty() || self.library.is_empty() {
+            return;
+        }
+        // "Next wallpaper" moves on from what was there before the trial.
+        self.end_trial();
+        let picks = self.pick_playlist_wallpapers(targets, manual_single);
         if picks.is_empty() {
             return;
         }
@@ -4408,6 +4442,14 @@ fn pick_next(keys: &[&str], start: usize, current: &str, used: &[usize]) -> Opti
         .or_else(|| order().next())
 }
 
+/// Where the search for the next wallpaper in order begins. The cursor lives only while the
+/// program runs; after a restart the position of the wallpaper on screen takes its place.
+fn ordered_start(cursor: Option<usize>, keys: &[&str], current: &str) -> usize {
+    cursor
+        .or_else(|| keys.iter().position(|k| *k == current))
+        .map_or(0, |c| c.wrapping_add(1))
+}
+
 /// Mixes 100-nanosecond timestamp ticks and a monotonic counter via SplitMix64 so Windows
 /// `FILETIME` 100 ns granularity never collapses `start % pool.len()` onto a tiny subset of slots.
 fn shuffle_start_index(ticks_100ns: u64, nonce: u64) -> usize {
@@ -4432,6 +4474,22 @@ fn toast_with_save_error(toast: Option<UiToast>, save_error: Option<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarting_goes_through_every_wallpaper_and_starts_over() {
+        let keys = ["a", "b", "c"];
+        let mut shown = "a";
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            // No cursor: each pass is a new run of the program.
+            let pos = pick_next(&keys, ordered_start(None, &keys, shown), shown, &[]).unwrap();
+            shown = keys[pos];
+            seen.push(shown);
+        }
+        assert_eq!(seen, ["b", "c", "a", "b"]);
+        assert_eq!(ordered_start(None, &keys, "not in the list"), 0);
+        assert_eq!(ordered_start(Some(2), &keys, "a"), 3);
+    }
 
     #[test]
     fn a_wallpaper_is_downloaded_once_at_a_time() {
