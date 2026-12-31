@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -12,7 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use crate::desktop::{self, Picture, Wall};
-use crate::model::{self, Align, Framing, Library, TIMER_CHOICES};
+use crate::model::{self, Align, Framing, Library, Pending, Playlist, TIMER_CHOICES};
+use crate::shared::{Document, Store};
 use crate::shell::Menu;
 use crate::ui::{self, *};
 use crate::util::*;
@@ -54,13 +55,48 @@ fn load(path: &PathBuf) -> Library {
     })
 }
 
+const FULL_IS_OPEN: &str = "frame-rust (la versión completa) está abierta y guardaría encima de este cambio.\nCerrala desde la bandeja del sistema y probá de nuevo.";
+const UNREADABLE: &str = "No se puede leer el settings.json de frame-rust, así que no se modifica.";
+
+/// Whether the full version's window process is running; it rewrites its settings from memory.
+fn full_version_running() -> bool {
+    // SAFETY: the handle is closed right away.
+    unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            w!("Local\\frame-rust-ui-single-instance-v1"),
+        )
+        .map(|h| {
+            let _ = CloseHandle(h);
+        })
+        .is_ok()
+    }
+}
+
+/// The settings file of the full version.
+fn shared_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+    base.join("frame-rust").join("settings.json")
+}
+
+/// A new playlist id in the shape frame-rust uses.
+fn new_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!("pl_{millis:x}_{:x}", std::process::id())
+}
+
 struct App {
     window: HWND,
     library: Library,
     path: PathBuf,
     dirty: bool,
     /// Playlist listed in the window.
-    view: u32,
+    view: String,
+    store: Store,
+    unreadable: bool,
     walls: Vec<Wall>,
     /// Previous windows, kept until the new video shows its first frame.
     retiring: Vec<Wall>,
@@ -95,7 +131,7 @@ impl App {
 
     fn len(&self) -> usize {
         self.library
-            .playlist(self.library.active)
+            .playlist(&self.library.active)
             .map_or(0, |p| p.files.len())
     }
 
@@ -180,7 +216,7 @@ impl App {
     }
 
     fn step(&mut self, delta: isize) {
-        if self.library.playlist(self.library.active).is_none() {
+        if self.library.playlist(&self.library.active).is_none() {
             self.activate_view();
         }
         if !self.library.playing {
@@ -194,15 +230,15 @@ impl App {
 
     /// Makes the listed playlist the one playing.
     fn activate_view(&mut self) {
-        if self.library.active != self.view && self.library.playlist(self.view).is_some() {
-            self.library.active = self.view;
+        if self.library.active != self.view && self.library.playlist(&self.view).is_some() {
+            self.library.active = self.view.clone();
             self.library.index = 0;
         }
     }
 
     fn play(&mut self) {
         let switching =
-            self.library.active != self.view && self.library.playlist(self.view).is_some();
+            self.library.active != self.view && self.library.playlist(&self.view).is_some();
         if switching || !self.library.playing {
             self.activate_view();
             self.library.playing = true;
@@ -218,8 +254,12 @@ impl App {
     }
 
     fn refresh_playlists(&mut self) {
-        if self.library.playlist(self.view).is_none() {
-            self.view = self.library.playlists.first().map_or(0, |p| p.id);
+        if self.library.playlist(&self.view).is_none() {
+            self.view = self
+                .library
+                .playlists
+                .first()
+                .map_or_else(String::new, |p| p.id.clone());
         }
         let w = self.window;
         ui::fill_list(
@@ -239,7 +279,7 @@ impl App {
     }
 
     fn refresh_files(&self) {
-        let files = self.library.playlist(self.view).map(|p| &p.files);
+        let files = self.library.playlist(&self.view).map(|p| &p.files);
         ui::fill_list(
             self.window,
             ID_FILES,
@@ -264,7 +304,7 @@ impl App {
 
     /// Files the framing controls act on: the selection, or else the one on screen.
     fn targets(&self) -> Vec<String> {
-        let files = self.library.playlist(self.view).map(|p| &p.files);
+        let files = self.library.playlist(&self.view).map(|p| &p.files);
         let chosen: Vec<String> = ui::selected(self.window, ID_FILES)
             .into_iter()
             .filter_map(|i| files.and_then(|f| f.get(i).cloned()))
@@ -300,10 +340,14 @@ impl App {
         ui::send(w, ID_TIMER, CB_SETCURSEL, timer.unwrap_or(0), 0);
         let editable = self.library.all.is_some() || !targets.is_empty();
         ui::enable(w, &[ID_ALIGN, ID_MIRROR, ID_X, ID_Y], editable);
-        let has_list = self.library.playlist(self.view).is_some();
+        let has_list = self.library.playlist(&self.view).is_some();
         ui::enable(w, &[ID_RENAME, ID_DELETE, ID_REMOVE], has_list);
 
-        let status = match (&self.showing, self.library.playlist(self.library.active)) {
+        let status = match (&self.showing, self.library.playlist(&self.library.active)) {
+            _ if self.unreadable => UNREADABLE.to_string(),
+            _ if !self.library.pending.is_empty() => {
+                "Hay archivos en espera: se agregan al cerrar frame-rust".to_string()
+            }
             _ if self.paused() && self.library.playing => {
                 "En pausa: ahorro de energía, pantalla apagada o sesión bloqueada".to_string()
             }
@@ -377,21 +421,152 @@ impl App {
         }
     }
 
+    /// The playlists or the menu option changed: refresh the menu and the window.
     fn playlists_changed(&mut self) {
         self.dirty = true;
-        self.save();
-        self.menu.update(&self.library);
+        self.menu.update(&mut self.library);
         self.refresh_playlists();
+        self.save();
     }
 
-    fn add_files(&mut self, id: u32, files: &[String]) {
-        let was_empty = self.showing.is_none();
-        self.library.add(id, files);
+    /// Takes a new version of the shared file and keeps the desktop in step with it.
+    fn take(&mut self, document: &Document) {
+        self.unreadable = false;
+        let playlists = document.playlists();
+        // The full version saves often; most saves do not touch the playlists.
+        if self.library.playlists == playlists {
+            self.refresh_controls();
+            return;
+        }
+        let menu_entries = |l: &[Playlist]| -> Vec<(String, String)> {
+            l.iter().map(|p| (p.id.clone(), p.name.clone())).collect()
+        };
+        let menu_changed = menu_entries(&self.library.playlists) != menu_entries(&playlists);
+        let before = self.showing.clone();
+        self.library.set_playlists(playlists);
+        if menu_changed {
+            self.menu.update(&mut self.library);
+        }
         self.dirty = true;
-        self.view = id;
         self.refresh_playlists();
+        if self.library.playing && self.library.current() != before.as_deref() {
+            self.show_current(1);
+            self.select_shown();
+        }
+    }
+
+    fn reload(&mut self) {
+        match self.store.read() {
+            Some(document) => self.take(&document),
+            None => {
+                self.unreadable = true;
+                self.refresh_controls();
+            }
+        }
+    }
+
+    /// Writes a change to the shared file, or says why it cannot.
+    fn edit(&mut self, change: impl FnOnce(&mut Document)) -> bool {
+        if full_version_running() {
+            ui::inform(self.window, FULL_IS_OPEN);
+            self.refresh_playlists();
+            return false;
+        }
+        match self.store.edit(change) {
+            Some(document) => {
+                self.take(&document);
+                true
+            }
+            None => {
+                ui::inform(self.window, UNREADABLE);
+                false
+            }
+        }
+    }
+
+    /// Writes the files added while the full version was open, once it is closed.
+    fn flush_pending(&mut self) {
+        if self.library.pending.is_empty() && self.library.legacy.is_empty() {
+            return;
+        }
+        if full_version_running() {
+            return;
+        }
+        let mut waiting = self.library.pending.clone();
+        // Lists made by 3.4.0.7 move to the shared file.
+        waiting.extend(self.library.legacy.iter().map(|l| Pending {
+            id: model::legacy_id(l.id.into()),
+            name: l.name.clone(),
+            files: l.files.clone(),
+        }));
+        let mut moved = Vec::new();
+        let written = self.store.edit(|document| {
+            for p in &waiting {
+                let exists = document.playlists().iter().any(|x| x.id == p.id);
+                let id = match document.has_name(&p.name) {
+                    Some(id) if !exists => id,
+                    _ => p.id.clone(),
+                };
+                if !exists && id == p.id {
+                    document.create(&id, &p.name);
+                }
+                document.add(&id, &p.files);
+                moved.push((p.id.clone(), id));
+            }
+        });
+        if let Some(document) = written {
+            if let Some((_, to)) = moved.iter().find(|(from, _)| *from == self.library.active) {
+                self.library.active = to.clone();
+            }
+            self.library.pending.clear();
+            self.library.legacy.clear();
+            self.take(&document);
+        }
+    }
+
+    /// Files chosen in Explorer. An empty `id` asks for a new playlist.
+    fn add_files(&mut self, id: String, files: Vec<String>) {
+        let new = id.is_empty();
+        let (id, name) = if new {
+            let names: Vec<&str> = self
+                .library
+                .playlists
+                .iter()
+                .map(|p| p.name.as_str())
+                .chain(self.library.pending.iter().map(|p| p.name.as_str()))
+                .collect();
+            let name = (1..)
+                .map(|n| format!("Lista {n}"))
+                .find(|n| !names.contains(&n.as_str()))
+                .unwrap_or_default();
+            (new_id(), name)
+        } else {
+            let name = self
+                .library
+                .playlist(&id)
+                .map_or_else(|| "Lista".to_string(), |p| p.name.clone());
+            (id, name)
+        };
+        let was_empty = self.showing.is_none();
+        self.library.pending.push(Pending {
+            id: id.clone(),
+            name: name.clone(),
+            files,
+        });
+        self.dirty = true;
+        self.view = id.clone();
+        self.flush_pending();
+        if !self.library.pending.is_empty() {
+            self.save();
+            self.refresh_controls();
+            return;
+        }
         if self.library.playing && self.library.active == id && was_empty {
             self.show_current(1);
+        }
+        if new {
+            ui::show(self.window);
+            ui::prompt(self.window, "Nombre de la playlist", &name, Some(id));
         }
     }
 
@@ -405,7 +580,7 @@ impl App {
                     .ok()
                     .and_then(|i| self.library.playlists.get(i))
                 {
-                    self.view = p.id;
+                    self.view = p.id.clone();
                     if code == LBN_DBLCLK {
                         self.play();
                     } else {
@@ -427,41 +602,35 @@ impl App {
             }
             ID_NEW => ui::prompt(w, "Nueva playlist", "", None),
             ID_RENAME => {
-                if let Some(p) = self.library.playlist(self.view) {
-                    ui::prompt(w, "Renombrar playlist", &p.name, Some(p.id));
+                if let Some(p) = self.library.playlist(&self.view) {
+                    ui::prompt(w, "Renombrar playlist", &p.name, Some(p.id.clone()));
                 }
             }
             ID_DELETE => {
-                let id = self.view;
-                if let Some(name) = self.library.playlist(id).map(|p| p.name.clone())
+                let id = self.view.clone();
+                if let Some(name) = self.library.playlist(&id).map(|p| p.name.clone())
                     && ui::confirm(
                         w,
-                        &format!("¿Borrar la playlist «{name}»?\nLos archivos no se borran."),
+                        &format!(
+                            "¿Borrar la playlist «{name}»?\nTambién se borra en frame-rust. Los archivos no se borran."
+                        ),
                     )
                 {
-                    let playing = self.library.active == id;
-                    self.library.delete(id);
-                    if playing {
-                        self.clear();
-                    }
-                    self.playlists_changed();
+                    self.edit(|document| document.delete(&id));
                 }
             }
             ID_REMOVE => {
-                let positions = ui::selected(w, ID_FILES);
-                if positions.is_empty() {
+                let id = self.view.clone();
+                let Some(list) = self.library.playlist(&id) else {
                     return;
+                };
+                let stored: Vec<usize> = ui::selected(w, ID_FILES)
+                    .into_iter()
+                    .filter_map(|i| list.at.get(i).copied())
+                    .collect();
+                if !stored.is_empty() {
+                    self.edit(|document| document.remove(&id, &stored));
                 }
-                let before = self.library.current().map(str::to_string);
-                self.library.remove(self.view, &positions);
-                self.dirty = true;
-                if self.library.active == self.view
-                    && self.library.playing
-                    && self.library.current() != before.as_deref()
-                {
-                    self.show_current(1);
-                }
-                self.refresh_files();
             }
             ID_PREV => self.step(-1),
             ID_NEXT => self.step(1),
@@ -544,26 +713,18 @@ impl App {
                     self.refresh_controls();
                 }
             }
-            Event::ShellAdd(0, files) => {
-                let id = self.library.create("");
-                self.library.add(id, &files);
-                self.view = id;
-                self.playlists_changed();
-                ui::show(self.window);
-                let name = self
-                    .library
-                    .playlist(id)
-                    .map_or(String::new(), |p| p.name.clone());
-                ui::prompt(self.window, "Nombre de la playlist", &name, Some(id));
-            }
-            Event::ShellAdd(id, files) => self.add_files(id, &files),
+            Event::ShellAdd(id, files) => self.add_files(id, files),
             Event::Named(Some(id), name) => {
-                self.library.rename(id, &name);
-                self.playlists_changed();
+                self.edit(|document| document.rename(&id, &name));
             }
             Event::Named(None, name) => {
-                self.view = self.library.create(&name);
-                self.playlists_changed();
+                let id = new_id();
+                let name = match name.trim() {
+                    "" => "Lista".to_string(),
+                    n => n.to_string(),
+                };
+                self.view = id.clone();
+                self.edit(|document| document.create(&id, &name));
             }
             Event::Show => ui::show(self.window),
             Event::DesktopChanged => self.rebuild(),
@@ -609,6 +770,11 @@ impl App {
 
     fn tick(&mut self) {
         self.save();
+        self.flush_pending();
+        // The full version saved its file.
+        if self.store.changed() {
+            self.reload();
+        }
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks.is_multiple_of(5) {
             desktop::keep_behind_icons(&self.walls);
@@ -664,7 +830,9 @@ pub fn run() {
     ui::add_tray(window);
     let mut app = App {
         window,
-        view: library.active,
+        view: library.active.clone(),
+        store: Store::new(shared_path()),
+        unreadable: false,
         library,
         path,
         dirty: false,
@@ -679,7 +847,15 @@ pub fn run() {
         ticks: 0,
         menu: Menu::default(),
     };
-    app.menu.update(&app.library);
+    // The playlists are read before anything is shown; `reload` must not start playback here.
+    let playing = std::mem::take(&mut app.library.playing);
+    app.flush_pending();
+    app.reload();
+    // Explorer may have started this process to use the menu, so it is registered even when
+    // nothing changed.
+    app.menu.update(&mut app.library);
+    app.dirty = true;
+    app.library.playing = playing;
     power::register(window);
     if app.library.playing {
         // Each start shows the wallpaper after the last one.

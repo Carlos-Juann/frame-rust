@@ -22,14 +22,14 @@ pub enum Event {
     Slider,
     Tick,
     Pause(PauseReason, bool),
-    ShellAdd(u32, Vec<String>),
+    ShellAdd(String, Vec<String>),
     Show,
     DesktopChanged,
     ExplorerRestarted,
     VideoReady(usize),
     VideoError(usize),
     TrayMenu,
-    Named(Option<u32>, String),
+    Named(Option<String>, String),
     Quit,
 }
 

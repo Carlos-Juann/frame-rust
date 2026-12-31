@@ -104,20 +104,57 @@ pub fn place(iw: u32, ih: u32, sw: u32, sh: u32, framing: Framing) -> Rect {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A playlist as shown here; the stored form is in `shared`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub files: Vec<String>,
+    /// Position of each file in the stored list, which may hold kinds not shown here.
+    pub at: Vec<usize>,
+}
+
+/// Files waiting to be written to the shared settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pending {
+    pub id: String,
+    pub name: String,
+    pub files: Vec<String>,
+}
+
+/// A playlist as 3.4.0.7 kept it, in this program's own file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Legacy {
     pub id: u32,
     pub name: String,
     pub files: Vec<String>,
 }
 
+pub fn legacy_id(id: u64) -> String {
+    format!("pl_lite_{id}")
+}
+
+/// 3.4.0.7 stored the active playlist as a number.
+fn id_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(match value.as_u64() {
+        Some(n) => legacy_id(n),
+        None => value.as_str().unwrap_or_default().to_string(),
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
+    #[serde(skip)]
     pub playlists: Vec<Playlist>,
-    pub next_id: u32,
+    #[serde(rename = "playlists", skip_serializing_if = "Vec::is_empty")]
+    pub legacy: Vec<Legacy>,
+    pub pending: Vec<Pending>,
     /// Playlist being shown, and the position inside it.
-    pub active: u32,
+    #[serde(deserialize_with = "id_or_number")]
+    pub active: String,
     pub index: usize,
     pub playing: bool,
     pub muted: bool,
@@ -126,14 +163,17 @@ pub struct Library {
     /// Set while the ALL box is ticked: one framing for every file.
     pub all: Option<Framing>,
     pub context_menu: bool,
+    /// Menu classes written to the registry, to remove them later.
+    pub menu_classes: Vec<u32>,
 }
 
 impl Default for Library {
     fn default() -> Self {
         Self {
             playlists: Vec::new(),
-            next_id: 1,
-            active: 0,
+            legacy: Vec::new(),
+            pending: Vec::new(),
+            active: String::new(),
             index: 0,
             playing: false,
             muted: true,
@@ -141,91 +181,29 @@ impl Default for Library {
             framing: BTreeMap::new(),
             all: None,
             context_menu: true,
+            menu_classes: Vec::new(),
         }
     }
 }
 
 impl Library {
-    pub fn playlist(&self, id: u32) -> Option<&Playlist> {
+    pub fn playlist(&self, id: &str) -> Option<&Playlist> {
         self.playlists.iter().find(|p| p.id == id)
     }
 
-    fn playlist_mut(&mut self, id: u32) -> Option<&mut Playlist> {
-        self.playlists.iter_mut().find(|p| p.id == id)
-    }
-
-    /// Creates a playlist and returns its id. A blank name gets a numbered one.
-    pub fn create(&mut self, name: &str) -> u32 {
-        let id = self.next_id.max(1);
-        self.next_id = id + 1;
-        let name = match name.trim() {
-            "" => format!("Lista {id}"),
-            n => n.to_string(),
-        };
-        self.playlists.push(Playlist {
-            id,
-            name,
-            files: Vec::new(),
-        });
-        id
-    }
-
-    pub fn rename(&mut self, id: u32, name: &str) {
-        let name = name.trim();
-        if !name.is_empty()
-            && let Some(p) = self.playlist_mut(id)
-        {
-            p.name = name.to_string();
-        }
-    }
-
-    pub fn delete(&mut self, id: u32) {
-        self.playlists.retain(|p| p.id != id);
-        if self.active == id {
-            self.active = 0;
-            self.index = 0;
-            self.playing = false;
-        }
-    }
-
-    /// Adds the supported files that are not in the list yet; returns how many went in.
-    pub fn add(&mut self, id: u32, files: &[String]) -> usize {
-        let Some(p) = self.playlist_mut(id) else {
-            return 0;
-        };
-        let mut added = 0;
-        for f in files {
-            let lower = f.to_lowercase();
-            if is_supported(f) && !p.files.iter().any(|x| x.to_lowercase() == lower) {
-                p.files.push(f.clone());
-                added += 1;
-            }
-        }
-        added
-    }
-
-    /// Removes entries by position. The file shown stays current if it survives.
-    pub fn remove(&mut self, id: u32, positions: &[usize]) {
-        let index = self.index;
-        let active = self.active == id;
-        let Some(p) = self.playlist_mut(id) else {
+    /// Takes the playlists as they are now, keeping the same file current if it survives.
+    pub fn set_playlists(&mut self, playlists: Vec<Playlist>) {
+        let before = self.current().map(str::to_string);
+        self.playlists = playlists;
+        let Some(list) = self.playlist(&self.active) else {
             return;
         };
-        let mut i = 0;
-        p.files.retain(|_| {
-            let keep = !positions.contains(&i);
-            i += 1;
-            keep
-        });
-        if active {
-            let before = positions.iter().filter(|&&x| x < index).count();
-            let len = p.files.len();
-            self.index = index.saturating_sub(before).min(len.saturating_sub(1));
-        }
+        let found = before.and_then(|b| list.files.iter().position(|f| *f == b));
+        self.index = found.unwrap_or_else(|| self.index.min(list.files.len().saturating_sub(1)));
     }
 
     pub fn current(&self) -> Option<&str> {
-        self.playlist(self.active)?
+        self.playlist(&self.active)?
             .files
             .get(self.index)
             .map(String::as_str)
@@ -233,7 +211,7 @@ impl Library {
 
     /// Moves `delta` places, wrapping around.
     pub fn step(&mut self, delta: isize) {
-        let len = self.playlist(self.active).map_or(0, |p| p.files.len());
+        let len = self.playlist(&self.active).map_or(0, |p| p.files.len());
         if len > 0 {
             let pos = (self.index.min(len - 1) as isize + delta).rem_euclid(len as isize);
             self.index = pos as usize;
@@ -280,54 +258,47 @@ mod tests {
         names.iter().map(ToString::to_string).collect()
     }
 
-    #[test]
-    fn add_skips_duplicates_and_unsupported_files() {
+    fn one(files_: &[&str]) -> Library {
         let mut lib = Library::default();
-        let id = lib.create("  ");
-        assert_eq!(lib.playlist(id).unwrap().name, "Lista 1");
-        let n = lib.add(
-            id,
-            &files(&["C:\\a.JPG", "c:\\A.jpg", "b.mp4", "c.txt", "d"]),
-        );
-        assert_eq!(n, 2);
+        lib.set_playlists(vec![Playlist {
+            id: "a".into(),
+            files: files(files_),
+            ..Playlist::default()
+        }]);
+        lib.active = "a".into();
+        lib
     }
 
     #[test]
-    fn removing_keeps_the_file_shown() {
-        let mut lib = Library::default();
-        let id = lib.create("x");
-        lib.add(id, &files(&["a.png", "b.png", "c.png"]));
-        lib.active = id;
+    fn reloading_keeps_the_file_shown() {
+        let mut lib = one(&["a.png", "b.png", "c.png"]);
         lib.index = 2;
-        lib.remove(id, &[0]);
+        lib.set_playlists(one(&["b.png", "c.png"]).playlists);
         assert_eq!(lib.current(), Some("c.png"));
-        lib.remove(id, &[1]);
+        lib.set_playlists(one(&["b.png"]).playlists);
         assert_eq!(lib.current(), Some("b.png"));
-        lib.remove(id, &[0]);
-        assert_eq!(lib.current(), None);
     }
 
     #[test]
-    fn step_wraps_both_ways_and_delete_stops() {
-        let mut lib = Library::default();
-        let id = lib.create("x");
-        lib.add(id, &files(&["a.png", "b.png"]));
-        lib.active = id;
-        lib.playing = true;
+    fn step_wraps_both_ways() {
+        let mut lib = one(&["a.png", "b.png"]);
         lib.step(-1);
         assert_eq!(lib.index, 1);
         lib.step(1);
         assert_eq!(lib.index, 0);
-        lib.delete(id);
-        assert!(!lib.playing);
-        assert_eq!(lib.create("y"), id + 1);
+    }
+
+    #[test]
+    fn reads_the_file_of_3_4_0_7() {
+        let old = r#"{"playlists":[{"id":1,"name":"x","files":["a.png"]}],"active":1,"next_id":2}"#;
+        let lib: Library = serde_json::from_str(old).unwrap();
+        assert_eq!(lib.active, "pl_lite_1");
+        assert_eq!(lib.legacy.len(), 1);
     }
 
     #[test]
     fn all_replaces_saved_framing_and_stays_after_unticking() {
-        let mut lib = Library::default();
-        let id = lib.create("x");
-        lib.add(id, &files(&["a.png", "b.png"]));
+        let mut lib = one(&["a.png", "b.png"]);
         let mirrored = Framing {
             flip_x: true,
             ..Framing::default()

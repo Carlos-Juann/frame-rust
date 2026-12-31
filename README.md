@@ -1,4 +1,4 @@
-# frame-rust lite 3.4.0.7
+# frame-rust lite 3.4.0.8
 
 Imágenes y videos MP4 como fondo de escritorio de Windows, con el menor consumo de memoria posible.
 Versión reducida de [frame-rust](https://github.com/aliumutidiz/frame-rust), escrita en Rust sobre
@@ -26,9 +26,20 @@ Cerrar la ventana la deja en la bandeja del sistema. Para salir: clic derecho en
   pantalla apagada, suspensión o sesión bloqueada.
 - Cada vez que arranca muestra el fondo siguiente al último.
 
+## Playlists compartidas con frame-rust
+
+Las playlists se guardan en `%APPDATA%\frame-rust\settings.json`, el archivo de la versión completa:
+lo que se crea en una aparece en la otra. La lite solo cambia las playlists y, para que la versión
+completa pueda mostrar los archivos, los registra en su biblioteca. Antes del primer cambio de cada
+sesión deja una copia en `settings.json.lite-backup`.
+
+Con la versión completa abierta (también en la bandeja), la lite no escribe: lo que se agregue con clic
+derecho queda en espera hasta que se cierre, y para renombrar, borrar o quitar hay que cerrarla.
+La lite muestra solo imágenes y mp4; el resto de cada lista se conserva.
+
 ## Portable
 
-Los datos se guardan en `frame-rust-lite.json`, junto al ejecutable (si la carpeta es de solo lectura,
+Los demás ajustes se guardan en `frame-rust-lite.json`, junto al ejecutable (si la carpeta es de solo lectura,
 en `%LOCALAPPDATA%\frame-rust-lite`). El menú contextual se registra solo para el usuario actual, sin
 permisos de administrador. Antes de borrar el programa, destildar **Agregar al menú contextual** para
 quitarlo del registro.

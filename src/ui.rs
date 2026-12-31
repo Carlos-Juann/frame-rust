@@ -1,6 +1,6 @@
 //! The control window, the name prompt and the tray icon, all plain Win32 controls.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -55,8 +55,10 @@ const TBM_SETRANGE: u32 = WM_USER + 6;
 thread_local! {
     static FONT: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    /// The open name prompt and the playlist it renames (`u32::MAX` for a new one).
-    static PROMPT: Cell<(isize, u32)> = const { Cell::new((0, u32::MAX)) };
+    /// The open name prompt.
+    static PROMPT: Cell<isize> = const { Cell::new(0) };
+    /// The playlist it renames; `None` for a new one.
+    static RENAMING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn instance() -> windows::Win32::Foundation::HINSTANCE {
@@ -220,6 +222,19 @@ pub fn confirm(owner: HWND, question: &str) -> bool {
     }
 }
 
+pub fn inform(owner: HWND, message: &str) {
+    let message = wide(message);
+    // SAFETY: strings are NUL-terminated.
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(message.as_ptr()),
+            w!("frame-rust lite"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 fn register(class: PCWSTR, procedure: WNDPROC) {
     let class = WNDCLASSW {
         lpfnWndProc: procedure,
@@ -377,7 +392,7 @@ pub fn show(hwnd: HWND) {
 }
 
 /// Opens the name prompt; the answer arrives as `Event::Named`.
-pub fn prompt(owner: HWND, title: &str, current: &str, playlist: Option<u32>) {
+pub fn prompt(owner: HWND, title: &str, current: &str, playlist: Option<String>) {
     close_prompt();
     let w = frame_window(PROMPT_CLASS, title, 320, 90, Some(owner));
     let edit_style = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
@@ -401,7 +416,8 @@ pub fn prompt(owner: HWND, title: &str, current: &str, playlist: Option<u32>) {
         (130, 50, 86, 28),
     );
     button(w, "Cancelar", IDCANCEL.0 as u16, (222, 50, 86, 28));
-    PROMPT.set((w.0 as isize, playlist.unwrap_or(u32::MAX)));
+    PROMPT.set(w.0 as isize);
+    RENAMING.set(playlist);
     send(w, 10, windows::Win32::UI::Controls::EM_SETSEL, 0, -1);
     show(w);
     // SAFETY: the edit box was just created.
@@ -411,7 +427,7 @@ pub fn prompt(owner: HWND, title: &str, current: &str, playlist: Option<u32>) {
 }
 
 fn close_prompt() {
-    let (hwnd, _) = PROMPT.replace((0, u32::MAX));
+    let hwnd = PROMPT.replace(0);
     if hwnd != 0 {
         // SAFETY: the prompt is a window of this thread.
         unsafe {
@@ -422,7 +438,7 @@ fn close_prompt() {
 
 /// Window that should get dialog keyboard handling (Tab, Enter, Esc) for this message.
 pub fn dialog_for(main: HWND, message: &MSG) -> HWND {
-    let prompt = HWND(PROMPT.get().0 as *mut _);
+    let prompt = HWND(PROMPT.get() as *mut _);
     // SAFETY: both handles are checked by the calls.
     unsafe {
         if !prompt.is_invalid()
@@ -449,8 +465,7 @@ unsafe extern "system" fn prompt_proc(
                 // SAFETY: the buffer is writable.
                 let len = unsafe { GetWindowTextW(item(hwnd, 10), &mut text) };
                 let name = String::from_utf16_lossy(&text[..len.max(0) as usize]);
-                let target = PROMPT.get().1;
-                push(Event::Named((target != u32::MAX).then_some(target), name));
+                push(Event::Named(RENAMING.take(), name));
                 close_prompt();
             } else if id == IDCANCEL.0 {
                 close_prompt();

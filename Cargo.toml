@@ -1,6 +1,6 @@
 [package]
 name = "frame-rust-lite"
-version = "3.4.0+7"
+version = "3.4.0+8"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false

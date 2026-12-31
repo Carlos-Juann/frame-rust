@@ -4,6 +4,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod model;
+mod shared;
 
 #[cfg(windows)]
 mod app;

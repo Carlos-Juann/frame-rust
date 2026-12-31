@@ -26,14 +26,22 @@ const VERB: &str = "FrameRustLite";
 const MENU_KEY: &str = "Software\\Classes\\FrameRustLite.Menu";
 
 /// Class of the menu entry of one playlist; 0 is "new playlist".
-fn class_id(playlist: u32) -> GUID {
-    let id = playlist.to_be_bytes();
+fn class_id(class: u32) -> GUID {
+    let id = class.to_be_bytes();
     GUID::from_values(
         0x7c1f_4a2e,
         0x5b3d,
         0x4e8a,
-        [0x9a, 0x61, 0x66, 0x6c, id[0], id[1], id[2], id[3]],
+        [0x9a, 0x61, 0x66, 0x6d, id[0], id[1], id[2], id[3]],
     )
+}
+
+/// Stable number for a playlist id (FNV-1a), so that the menu still points to the right list
+/// when the order changes.
+fn class_of(id: &str) -> u32 {
+    id.bytes().fold(0x811c_9dc5, |h: u32, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
 }
 
 fn braced(guid: GUID) -> String {
@@ -42,7 +50,8 @@ fn braced(guid: GUID) -> String {
 
 #[implement(IExecuteCommand, IObjectWithSelection)]
 struct Command {
-    playlist: u32,
+    /// Empty for "new playlist".
+    playlist: String,
     selection: RefCell<Option<IShellItemArray>>,
 }
 
@@ -102,14 +111,14 @@ impl IExecuteCommand_Impl for Command_Impl {
                 }
             }
         }
-        push(Event::ShellAdd(self.playlist, files));
+        push(Event::ShellAdd(self.playlist.clone(), files));
         Ok(())
     }
 }
 
 #[implement(IClassFactory)]
 struct Factory {
-    playlist: u32,
+    playlist: String,
 }
 
 impl IClassFactory_Impl for Factory_Impl {
@@ -123,7 +132,7 @@ impl IClassFactory_Impl for Factory_Impl {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
         let command: IExecuteCommand = Command {
-            playlist: self.playlist,
+            playlist: self.playlist.clone(),
             selection: RefCell::new(None),
         }
         .into();
@@ -199,9 +208,9 @@ fn verb_keys() -> impl Iterator<Item = String> {
         .map(|e| format!("Software\\Classes\\SystemFileAssociations\\.{e}\\shell\\{VERB}"))
 }
 
-fn entry(exe: &str, key: &str, label: &str, playlist: u32) {
+fn entry(exe: &str, key: &str, label: &str, class: u32) {
     let key = format!("{MENU_KEY}\\shell\\{key}");
-    let class = braced(class_id(playlist));
+    let class = braced(class_id(class));
     // `&` would be read as a keyboard shortcut marker.
     set(&key, "MUIVerb", &label.replace('&', "&&"));
     set(&key, "MultiSelectModel", "Player");
@@ -213,10 +222,10 @@ fn entry(exe: &str, key: &str, label: &str, playlist: u32) {
 fn remove_keys(library: &Library) {
     verb_keys().for_each(|k| delete(&k));
     delete(MENU_KEY);
-    for id in 0..library.next_id {
+    for &class in library.menu_classes.iter().chain(&[0]) {
         delete(&format!(
             "Software\\Classes\\CLSID\\{}",
-            braced(class_id(id))
+            braced(class_id(class))
         ));
     }
 }
@@ -229,7 +238,7 @@ pub struct Menu {
 
 impl Menu {
     /// Rewrites the menu to match the playlists, or removes it when turned off.
-    pub fn update(&mut self, library: &Library) {
+    pub fn update(&mut self, library: &mut Library) {
         for cookie in self.cookies.drain(..) {
             // SAFETY: cookie returned by CoRegisterClassObject.
             unsafe {
@@ -237,6 +246,7 @@ impl Menu {
             }
         }
         remove_keys(library);
+        library.menu_classes.clear();
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -248,23 +258,28 @@ impl Menu {
                 set(&key, "ExtendedSubCommandsKey", "FrameRustLite.Menu");
             }
             for (i, playlist) in library.playlists.iter().enumerate() {
-                entry(&exe, &format!("p{i:04}"), &playlist.name, playlist.id);
-                self.register(playlist.id);
+                let class = class_of(&playlist.id);
+                entry(&exe, &format!("p{i:04}"), &playlist.name, class);
+                self.register(class, &playlist.id);
+                library.menu_classes.push(class);
             }
             entry(&exe, "z_new", "Nueva lista…", 0);
             set_number(&format!("{MENU_KEY}\\shell\\z_new"), "CommandFlags", 0x20);
-            self.register(0);
+            self.register(0, "");
         }
         // SAFETY: no item pointers are passed for this event.
         unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
     }
 
-    fn register(&mut self, playlist: u32) {
-        let factory: IClassFactory = Factory { playlist }.into();
+    fn register(&mut self, class: u32, playlist: &str) {
+        let factory: IClassFactory = Factory {
+            playlist: playlist.to_string(),
+        }
+        .into();
         // SAFETY: COM keeps its own reference to the factory until revoked.
         if let Ok(cookie) = unsafe {
             CoRegisterClassObject(
-                &class_id(playlist),
+                &class_id(class),
                 &factory,
                 CLSCTX_LOCAL_SERVER,
                 REGCLS_MULTIPLEUSE,

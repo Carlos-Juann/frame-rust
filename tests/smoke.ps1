@@ -23,13 +23,30 @@ $mp4 = Join-Path $dir "test.mp4"
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress | Out-Null }
 ffmpeg -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -t 3 -pix_fmt yuv420p -c:v libx264 $mp4
 
+# The playlists are shared with the full version, in its settings file.
+$env:APPDATA = Join-Path $dir "appdata"
+New-Item -ItemType Directory -Force -Path (Join-Path $env:APPDATA "frame-rust") | Out-Null
+$settings = Join-Path $env:APPDATA "frame-rust\settings.json"
+function Key($path) { $path.Replace("\", "/").ToLowerInvariant() }
+function WriteJson($value, $path) { $value | ConvertTo-Json -Depth 5 | Set-Content $path -Encoding utf8NoBOM }
+function ReadSettings { Get-Content $settings -Raw | ConvertFrom-Json }
+WriteJson @{
+    favorites = @("keep me")
+    playlists = @(@{ id = "pl_smoke"; name = "smoke"; items = @(Key $png) })
+} $settings
+$common = @{ index = 0; playing = $true; muted = $true; timer_secs = 0 }
+
 Write-Host "Explorer running: $([bool](Get-Process explorer -ErrorAction SilentlyContinue))"
 foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $mp4 })) {
-    $data = @{
-        playlists = @(@{ id = 1; name = "smoke"; files = @($case.file) })
-        next_id = 2; active = 1; index = 0; playing = $true; muted = $true; timer_secs = 0
+    $data = $common.Clone()
+    if ($case.name -eq "image") {
+        $data.active = "pl_smoke"
+    } else {
+        # A list as 3.4.0.7 stored it; it has to move to the shared file.
+        $data.active = 1
+        $data.playlists = @(@{ id = 1; name = "old"; files = @($case.file) })
     }
-    $data | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir "frame-rust-lite.json") -Encoding utf8NoBOM
+    WriteJson $data (Join-Path $dir "frame-rust-lite.json")
     $p = Start-Process (Join-Path $dir "frame-rust-lite.exe") -PassThru
     Start-Sleep -Seconds 8
     (New-Object -ComObject Shell.Application).MinimizeAll()
@@ -59,6 +76,27 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     if ($case.name -eq "image" -and ($samples -notcontains "255,0,0")) { throw "the picture is not on the desktop" }
     Start-Sleep -Seconds 2
 }
+
+$shared = ReadSettings
+if ($shared.favorites[0] -ne "keep me") { throw "a setting of the full version was lost" }
+if (($shared.playlists.name -join ",") -ne "smoke,old") { throw "playlists: $($shared.playlists.name)" }
+if ($shared.playlists[1].items[0] -ne (Key $mp4)) { throw "item: $($shared.playlists[1].items)" }
+"shared file: ok"
+
+# With the full version open, nothing may be written.
+$full = New-Object System.Threading.Mutex($false, "Local\frame-rust-ui-single-instance-v1")
+$before = Get-Content $settings -Raw
+$data = $common.Clone()
+$data.playlists = @(@{ id = 2; name = "waiting"; files = @($png) })
+WriteJson $data (Join-Path $dir "frame-rust-lite.json")
+$p = Start-Process (Join-Path $dir "frame-rust-lite.exe") -PassThru
+Start-Sleep -Seconds 5
+if ((Get-Content $settings -Raw) -ne $before) { throw "written while the full version was open" }
+$full.Dispose()
+Start-Sleep -Seconds 4
+if ((ReadSettings).playlists.name -notcontains "waiting") { throw "not written after the full version closed" }
+Stop-Process -Id $p.Id -Force
+"full version open: ok"
 
 $key = "HKCU:\Software\Classes\SystemFileAssociations\.jpg\shell\FrameRustLite"
 if (-not (Test-Path $key)) { throw "the context menu was not registered" }
