@@ -228,7 +228,7 @@ pub fn push(hwnd: HWND, width: i32, height: i32, picture: Option<&Picture>) {
                 AlphaFormat: AC_SRC_ALPHA as u8,
                 ..Default::default()
             };
-            let _ = UpdateLayeredWindow(
+            let pushed = UpdateLayeredWindow(
                 hwnd,
                 None,
                 None,
@@ -239,6 +239,18 @@ pub fn push(hwnd: HWND, width: i32, height: i32, picture: Option<&Picture>) {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("frl.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "push {hwnd:?} {width}x{height} {pushed:?} mid {:?}",
+                    &screen[(height as usize / 2 * width as usize + width as usize / 2) * 4..][..4]
+                );
+            }
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
         }
