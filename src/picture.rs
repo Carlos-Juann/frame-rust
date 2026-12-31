@@ -1,9 +1,17 @@
-//! Still pictures: decoded with WIC only while painting, so nothing stays in memory.
+//! Still pictures: decoded with WIC only while drawing, so no copy stays in this process.
 
-use windows::Win32::Foundation::{GENERIC_READ, RECT};
-use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, DIB_RGB_COLORS, ExcludeClipRect, FillRect,
-    GetStockObject, HBRUSH, HDC, SetDIBitsToDevice,
+use windows::Win32::Foundation::{GENERIC_READ, HMODULE, HWND};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -72,7 +80,6 @@ struct Pixels {
     x: i32,
     y: i32,
     w: i32,
-    h: i32,
     data: Vec<u8>,
 }
 
@@ -166,49 +173,117 @@ fn render(path: &str, framing: Framing, sw: i32, sh: i32) -> Result<Option<Pixel
             x: left,
             y: top,
             w,
-            h,
             data,
         }))
     }
 }
 
-/// Paints the picture over a black background.
-pub fn paint(dc: HDC, client: RECT, picture: Option<&Picture>) {
-    let pixels = picture.and_then(|p| {
-        render(&p.path, p.framing, client.right, client.bottom)
-            .ok()
-            .flatten()
-    });
-    // SAFETY: `dc` belongs to the running WM_PAINT; the DIB header matches `data`.
-    unsafe {
-        if let Some(px) = &pixels {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: px.w,
-                    biHeight: -px.h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            SetDIBitsToDevice(
-                dc,
-                px.x,
-                px.y,
-                px.w as u32,
-                px.h as u32,
-                0,
-                0,
-                0,
-                px.h as u32,
-                px.data.as_ptr().cast(),
-                &info,
-                DIB_RGB_COLORS,
-            );
-            ExcludeClipRect(dc, px.x, px.y, px.x + px.w, px.y + px.h);
+/// The whole screen: the picture over black, 32-bit BGRA.
+fn compose(width: u32, height: u32, picture: &Picture) -> Vec<u8> {
+    let mut screen = vec![0u8; width as usize * height as usize * 4];
+    let (pixels, _) = screen.as_chunks_mut::<4>();
+    pixels.fill([0, 0, 0, 255]);
+    if let Ok(Some(px)) = render(&picture.path, picture.framing, width as i32, height as i32) {
+        for (y, line) in px.data.chunks_exact(px.w as usize * 4).enumerate() {
+            let start = (px.y as usize + y) * width as usize + px.x as usize;
+            let (line, _) = line.as_chunks::<4>();
+            for (to, from) in pixels[start..start + line.len()].iter_mut().zip(line) {
+                // Premultiplied colours over black are the colours themselves.
+                *to = [from[0], from[1], from[2], 255];
+            }
         }
-        FillRect(dc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    }
+    screen
+}
+
+/// The swap chain of one wallpaper window. Windows keeps showing its last frame.
+pub struct Surface {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    chain: IDXGISwapChain1,
+}
+
+fn device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut error = windows::core::Error::empty();
+    // WARP, Windows' software renderer, covers machines without a usable GPU.
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        let (mut device, mut context) = (None, None);
+        // SAFETY: the out pointers are valid.
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_SINGLETHREADED,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        match (created, device, context) {
+            (Ok(()), Some(device), Some(context)) => return Ok((device, context)),
+            (Err(e), ..) => error = e,
+            _ => {}
+        }
+    }
+    Err(error)
+}
+
+fn surface(hwnd: HWND, width: u32, height: u32) -> Result<Surface> {
+    let (device, context) = device()?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a window of this thread and `desc` is complete.
+    let chain = unsafe {
+        let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+        factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?
+    };
+    Ok(Surface {
+        device,
+        context,
+        chain,
+    })
+}
+
+/// Puts the picture on the window, creating its swap chain the first time.
+pub fn show(hwnd: HWND, width: u32, height: u32, picture: &Picture, slot: &mut Option<Surface>) {
+    if slot.is_none() {
+        *slot = surface(hwnd, width, height).ok();
+    }
+    let Some(s) = slot else { return };
+    let screen = compose(width, height, picture);
+    // SAFETY: `screen` holds exactly `height` rows of `width * 4` bytes, like the back buffer.
+    let shown = unsafe {
+        s.chain.GetBuffer::<ID3D11Texture2D>(0).and_then(|buffer| {
+            s.context
+                .UpdateSubresource(&buffer, 0, None, screen.as_ptr().cast(), width * 4, 0);
+            s.chain.Present(0, DXGI_PRESENT(0)).ok()
+        })
+    };
+    // SAFETY: releases what the driver cached for this upload.
+    unsafe {
+        s.context.ClearState();
+        s.context.Flush();
+        if let Ok(dxgi) = s.device.cast::<IDXGIDevice3>() {
+            dxgi.Trim();
+        }
+    }
+    // A lost device is replaced on the next picture.
+    if shown.is_err() {
+        *slot = None;
     }
 }

@@ -166,6 +166,7 @@ impl App {
             if after_video || self.walls.is_empty() {
                 let old = std::mem::take(&mut self.walls);
                 self.walls = desktop::create(Some(&next));
+                desktop::flush(&self.walls);
                 let mut old = old;
                 desktop::destroy(&mut old);
                 desktop::destroy(&mut self.retiring);
@@ -704,6 +705,10 @@ pub fn run() {
                 if !app.handle(event) {
                     break 'run;
                 }
+            }
+            let mut waiting = MSG::default();
+            if !PeekMessageW(&mut waiting, None, 0, 0, PM_NOREMOVE).as_bool() {
+                desktop::flush(&app.walls);
             }
         }
     }

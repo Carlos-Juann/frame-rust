@@ -4,32 +4,37 @@
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, EnumDisplayMonitors, HDC, HMONITOR, MapWindowPoints, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow,
-};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MapWindowPoints};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW,
-    FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
-    LWA_ALPHA, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetLayeredWindowAttributes,
-    SetParent, SetWindowLongPtrW, SetWindowPos, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-    WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetWindowLongPtrW, LWA_ALPHA,
+    RegisterClassW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent,
+    SetWindowLongPtrW, SetWindowPos, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::model::Framing;
-use crate::picture;
+use crate::picture::{self, Surface};
 
 const CLASS: PCWSTR = w!("FrameRustLiteWall");
 
-/// What a wallpaper window paints with GDI. `None` leaves it black (video draws over it).
+/// A still picture and how to place it. Windows without one are drawn by the video thread.
 #[derive(Clone)]
 pub struct Picture {
     pub path: String,
     pub framing: Framing,
+}
+
+/// What each wallpaper window remembers.
+struct State {
+    picture: Option<Picture>,
+    dirty: bool,
+    width: u32,
+    height: u32,
+    surface: Option<Surface>,
 }
 
 struct Target {
@@ -167,7 +172,13 @@ pub fn create(picture: Option<&Picture>) -> Vec<Wall> {
 
 fn create_one(target: &Target, monitor: RECT, picture: Option<Picture>) -> Option<Wall> {
     let (width, height) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
-    let data = Box::into_raw(Box::new(picture));
+    let data = Box::into_raw(Box::new(State {
+        dirty: picture.is_some(),
+        picture,
+        width: width as u32,
+        height: height as u32,
+        surface: None,
+    }));
     // SAFETY: the class is registered; `data` is taken over by the window in WM_NCCREATE.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -231,20 +242,43 @@ fn create_one(target: &Target, monitor: RECT, picture: Option<Picture>) -> Optio
     })
 }
 
-/// Changes the picture a window shows; it is repainted once the queue is idle.
+fn state(hwnd: HWND) -> Option<&'static mut State> {
+    // SAFETY: the pointer is the box stored at creation, freed in WM_NCDESTROY; wallpaper
+    // windows are only touched by the UI thread.
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State).as_mut() }
+}
+
+/// Changes the picture a window shows; it is drawn once the queue is idle.
 pub fn set_picture(wall: &Wall, picture: Picture) {
-    // SAFETY: the pointer was stored by `wall_proc` and only this thread touches it.
-    unsafe {
-        let data = GetWindowLongPtrW(wall.hwnd, GWLP_USERDATA) as *mut Option<Picture>;
-        if !data.is_null() {
-            *data = Some(picture);
-            let _ = RedrawWindow(
-                Some(wall.hwnd),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-            );
+    if let Some(state) = state(wall.hwnd) {
+        state.picture = Some(picture);
+        state.dirty = true;
+    }
+}
+
+/// Draws the pictures that changed. Called when no input is waiting, so that dragging a
+/// slider does not decode the picture once per step.
+pub fn flush(walls: &[Wall]) {
+    let mut drawn = false;
+    for wall in walls {
+        if let Some(state) = state(wall.hwnd)
+            && state.dirty
+        {
+            state.dirty = false;
+            if let Some(picture) = &state.picture {
+                picture::show(
+                    wall.hwnd,
+                    state.width,
+                    state.height,
+                    picture,
+                    &mut state.surface,
+                );
+                drawn = true;
+            }
         }
+    }
+    if drawn {
+        crate::util::trim_memory();
     }
 }
 
@@ -291,25 +325,14 @@ unsafe extern "system" fn wall_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
             }
             WM_NCDESTROY => {
-                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Option<Picture>;
+                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
                 if !data.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(data));
                 }
             }
+            // Everything on screen comes from a swap chain.
             WM_ERASEBKGND => return LRESULT(1),
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let dc = BeginPaint(hwnd, &mut paint);
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Option<Picture>;
-                let picture = data.as_ref().and_then(Option::as_ref);
-                picture::paint(dc, client, picture);
-                let _ = EndPaint(hwnd, &paint);
-                crate::util::trim_memory();
-                return LRESULT(0);
-            }
             _ => {}
         }
         DefWindowProcW(hwnd, message, wparam, lparam)

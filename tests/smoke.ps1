@@ -56,6 +56,7 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     }
     "{0}: screen {1}x{2}, pixels {3}" -f $case.name, $b.Width, $b.Height, ($samples -join " | ")
     Stop-Process -Id $p.Id -Force
+    if ($case.name -eq "image" -and ($samples -notcontains "255,0,0")) { throw "the picture is not on the desktop" }
     Start-Sleep -Seconds 2
 }
 
