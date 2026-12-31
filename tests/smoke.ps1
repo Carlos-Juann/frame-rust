@@ -25,7 +25,9 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     }
     $data | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir "frame-rust-lite.json") -Encoding utf8NoBOM
     $p = Start-Process (Join-Path $dir "frame-rust-lite.exe") -PassThru
-    Start-Sleep -Seconds 12
+    Start-Sleep -Seconds 8
+    (New-Object -ComObject Shell.Application).MinimizeAll()
+    Start-Sleep -Seconds 4
     if ($p.HasExited) { throw "$($case.name): the program exited with code $($p.ExitCode)" }
     $p.Refresh()
     "{0}: private {1:N1} MB, working set {2:N1} MB, handles {3}" -f $case.name,
