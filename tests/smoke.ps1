@@ -39,9 +39,9 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     Start-Sleep -Seconds 8
     (New-Object -ComObject Shell.Application).MinimizeAll()
     Start-Sleep -Seconds 4
-    $progman = [Native.Screen]::FindWindowW("Progman", $null)
+    $progman = [Native.Screen]::FindWindowW("Progman", [NullString]::Value)
     $child = [IntPtr]::Zero
-    while (($child = [Native.Screen]::FindWindowExW($progman, $child, $null, $null)) -ne [IntPtr]::Zero) {
+    while (($child = [Native.Screen]::FindWindowExW($progman, $child, [NullString]::Value, [NullString]::Value)) -ne [IntPtr]::Zero) {
         $class = [System.Text.StringBuilder]::new(64)
         [void][Native.Screen]::GetClassNameW($child, $class, 64)
         "TREE {0}: {1} {2:x} visible={3} style={4:x} ex={5:x}" -f $case.name, $class, [int64]$child,
