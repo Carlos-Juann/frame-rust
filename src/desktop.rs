@@ -37,6 +37,17 @@ struct Target {
     behind: Option<HWND>,
 }
 
+/// What each wallpaper window remembers.
+struct State {
+    picture: Option<Picture>,
+    /// Picture windows of the raised desktop are fed with `UpdateLayeredWindow`: Windows 11 24H2
+    /// does not show what GDI draws in them.
+    pushed: bool,
+    dirty: bool,
+    width: i32,
+    height: i32,
+}
+
 /// One wallpaper window and its monitor size in pixels.
 #[derive(Clone, Copy)]
 pub struct Wall {
@@ -167,7 +178,14 @@ pub fn create(picture: Option<&Picture>) -> Vec<Wall> {
 
 fn create_one(target: &Target, monitor: RECT, picture: Option<Picture>) -> Option<Wall> {
     let (width, height) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
-    let data = Box::into_raw(Box::new(picture));
+    let pushed = target.behind.is_some() && picture.is_some();
+    let data = Box::into_raw(Box::new(State {
+        picture,
+        pushed,
+        dirty: pushed,
+        width,
+        height,
+    }));
     // SAFETY: the class is registered; `data` is taken over by the window in WM_NCCREATE.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -198,7 +216,9 @@ fn create_one(target: &Target, monitor: RECT, picture: Option<Picture>) -> Optio
             // Raised desktop: a child of Progman only shows when it is layered.
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            if !pushed {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
         }
         if SetParent(hwnd, Some(target.parent)).is_err() {
             let _ = DestroyWindow(hwnd);
@@ -231,13 +251,23 @@ fn create_one(target: &Target, monitor: RECT, picture: Option<Picture>) -> Optio
     })
 }
 
-/// Changes the picture a window shows; it is repainted once the queue is idle.
+fn state(hwnd: HWND) -> Option<&'static mut State> {
+    // SAFETY: the pointer is the box stored at creation, freed in WM_NCDESTROY; wallpaper
+    // windows are only touched by the UI thread.
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State).as_mut() }
+}
+
+/// Changes the picture a window shows; it is drawn once the queue is idle.
 pub fn set_picture(wall: &Wall, picture: Picture) {
-    // SAFETY: the pointer was stored by `wall_proc` and only this thread touches it.
-    unsafe {
-        let data = GetWindowLongPtrW(wall.hwnd, GWLP_USERDATA) as *mut Option<Picture>;
-        if !data.is_null() {
-            *data = Some(picture);
+    let Some(state) = state(wall.hwnd) else {
+        return;
+    };
+    state.picture = Some(picture);
+    if state.pushed {
+        state.dirty = true;
+    } else {
+        // SAFETY: a stale handle only makes the call fail.
+        unsafe {
             let _ = RedrawWindow(
                 Some(wall.hwnd),
                 None,
@@ -245,6 +275,24 @@ pub fn set_picture(wall: &Wall, picture: Picture) {
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
             );
         }
+    }
+}
+
+/// Draws the pictures that changed. Called when no input is waiting, so that dragging a
+/// slider does not decode the picture once per step.
+pub fn flush(walls: &[Wall]) {
+    let mut drawn = false;
+    for wall in walls {
+        if let Some(state) = state(wall.hwnd)
+            && state.dirty
+        {
+            state.dirty = false;
+            picture::push(wall.hwnd, state.width, state.height, state.picture.as_ref());
+            drawn = true;
+        }
+    }
+    if drawn {
+        crate::util::trim_memory();
     }
 }
 
@@ -291,7 +339,7 @@ unsafe extern "system" fn wall_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
             }
             WM_NCDESTROY => {
-                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Option<Picture>;
+                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
                 if !data.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(data));
@@ -303,8 +351,7 @@ unsafe extern "system" fn wall_proc(
                 let dc = BeginPaint(hwnd, &mut paint);
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Option<Picture>;
-                let picture = data.as_ref().and_then(Option::as_ref);
+                let picture = state(hwnd).and_then(|s| s.picture.as_ref());
                 picture::paint(dc, client, picture);
                 let _ = EndPaint(hwnd, &paint);
                 crate::util::trim_memory();

@@ -1,9 +1,10 @@
 //! Still pictures: decoded with WIC only while painting, so nothing stays in memory.
 
-use windows::Win32::Foundation::{GENERIC_READ, RECT};
+use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, DIB_RGB_COLORS, ExcludeClipRect, FillRect,
-    GetStockObject, HBRUSH, HDC, SetDIBitsToDevice,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, ExcludeClipRect,
+    FillRect, GetStockObject, HBRUSH, HDC, SelectObject, SetDIBitsToDevice,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -14,6 +15,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToUInt32};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{PCWSTR, Result, w};
 use windows_core::Interface;
 
@@ -169,6 +171,78 @@ fn render(path: &str, framing: Framing, sw: i32, sh: i32) -> Result<Option<Pixel
             h,
             data,
         }))
+    }
+}
+
+/// Hands a whole screen image to the compositor of a layered window.
+pub fn push(hwnd: HWND, width: i32, height: i32, picture: Option<&Picture>) {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the DIB section is `width * height` 32-bit pixels, and every object created here
+    // is released before returning.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        if let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let screen = std::slice::from_raw_parts_mut(
+                bits.cast::<u8>(),
+                width as usize * height as usize * 4,
+            );
+            // Opaque black, then the picture over it.
+            for pixel in screen.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[0, 0, 0, 255]);
+            }
+            if let Some(px) =
+                picture.and_then(|p| render(&p.path, p.framing, width, height).ok().flatten())
+            {
+                let row = px.w as usize * 4;
+                for (y, line) in px.data.chunks_exact(row).enumerate() {
+                    let start = ((px.y as usize + y) * width as usize + px.x as usize) * 4;
+                    for (to, from) in screen[start..start + row]
+                        .chunks_exact_mut(4)
+                        .zip(line.chunks_exact(4))
+                    {
+                        // Premultiplied colours over black are the colours themselves.
+                        to[..3].copy_from_slice(&from[..3]);
+                    }
+                }
+            }
+            let old = SelectObject(dc, bitmap.into());
+            let size = SIZE {
+                cx: width,
+                cy: height,
+            };
+            let origin = POINT::default();
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(dc),
+                Some(&origin),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+        }
+        let _ = DeleteDC(dc);
     }
 }
 
