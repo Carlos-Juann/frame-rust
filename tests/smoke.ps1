@@ -3,6 +3,12 @@ param([string]$Exe = "target/release/frame-rust-lite.exe")
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 
+Add-Type -Namespace Native -Name Screen -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+[DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+[DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+'@
+
 $dir = Join-Path $env:RUNNER_TEMP "smoke"
 New-Item -ItemType Directory -Force -Path $dir, smoke-out | Out-Null
 Copy-Item $Exe $dir
@@ -35,7 +41,14 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
 
     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-    [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    # CopyFromScreen leaves layered windows out; BitBlt with CAPTUREBLT includes them.
+    $canvas = [System.Drawing.Graphics]::FromImage($shot)
+    $to = $canvas.GetHdc()
+    $from = [Native.Screen]::GetDC([IntPtr]::Zero)
+    [void][Native.Screen]::BitBlt($to, 0, 0, $b.Width, $b.Height, $from, $b.X, $b.Y, 0x40CC0020)
+    [void][Native.Screen]::ReleaseDC([IntPtr]::Zero, $from)
+    $canvas.ReleaseHdc($to)
+    $canvas.Dispose()
     $shot.Save("smoke-out/$($case.name).png")
     $samples = foreach ($at in @(@(0.5, 0.5), @(0.8, 0.2), @(0.8, 0.8), @(0.3, 0.7), @(0.95, 0.5))) {
         $c = $shot.GetPixel([int]($b.Width * $at[0]), [int]($b.Height * $at[1]))
