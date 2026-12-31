@@ -5,6 +5,11 @@ Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 
 Add-Type -Namespace Native -Name Screen -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetLong(IntPtr h, int i);
 [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
 [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
 '@
@@ -24,7 +29,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffm
 ffmpeg -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -t 3 -pix_fmt yuv420p -c:v libx264 $mp4
 
 Write-Host "Explorer running: $([bool](Get-Process explorer -ErrorAction SilentlyContinue))"
-foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $mp4 })) {
+foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $mp4 }, @{name = "image-again"; file = $png })) {
     $data = @{
         playlists = @(@{ id = 1; name = "smoke"; files = @($case.file) })
         next_id = 2; active = 1; index = 0; playing = $true; muted = $true; timer_secs = 0
@@ -34,6 +39,14 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     Start-Sleep -Seconds 8
     (New-Object -ComObject Shell.Application).MinimizeAll()
     Start-Sleep -Seconds 4
+    $progman = [Native.Screen]::FindWindowW("Progman", $null)
+    $child = [IntPtr]::Zero
+    while (($child = [Native.Screen]::FindWindowExW($progman, $child, $null, $null)) -ne [IntPtr]::Zero) {
+        $class = [System.Text.StringBuilder]::new(64)
+        [void][Native.Screen]::GetClassNameW($child, $class, 64)
+        "TREE {0}: {1} {2:x} visible={3} style={4:x} ex={5:x}" -f $case.name, $class, [int64]$child,
+            [Native.Screen]::IsWindowVisible($child), [int64][Native.Screen]::GetLong($child, -16), [int64][Native.Screen]::GetLong($child, -20)
+    }
     if ($p.HasExited) { throw "$($case.name): the program exited with code $($p.ExitCode)" }
     $p.Refresh()
     "{0}: private {1:N1} MB, working set {2:N1} MB, handles {3}" -f $case.name,
