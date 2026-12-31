@@ -156,9 +156,16 @@ fn monitors() -> Vec<RECT> {
 
 /// Creates one window per monitor behind the icons, all painting `picture`.
 pub fn create(picture: Option<&Picture>) -> Vec<Wall> {
-    let Some(target) = target() else {
+    let Some(mut target) = target() else {
         return Vec::new();
     };
+    let mode = std::env::var("FRL_MODE").unwrap_or_default();
+    if mode.starts_with("worker") && picture.is_some() {
+        if let Some(worker) = find_child(Some(target.parent), None, w!("WorkerW")) {
+            target.parent = worker;
+            target.behind = None;
+        }
+    }
     monitors()
         .into_iter()
         .filter_map(|m| create_one(&target, m, picture.cloned()))
@@ -194,7 +201,12 @@ fn create_one(target: &Target, monitor: RECT, picture: Option<Picture>) -> Optio
             GWL_STYLE,
             ((style & !WS_POPUP.0) | WS_CHILD.0) as isize,
         );
-        if target.behind.is_some() {
+        let mode = std::env::var("FRL_MODE").unwrap_or_default();
+        if mode.ends_with("noclip") {
+            let s = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (s & !0x0400_0000) as isize);
+        }
+        if target.behind.is_some() || mode == "worker-layered" {
             // Raised desktop: a child of Progman only shows when it is layered.
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);

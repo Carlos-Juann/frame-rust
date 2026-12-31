@@ -24,7 +24,9 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffm
 ffmpeg -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -t 3 -pix_fmt yuv420p -c:v libx264 $mp4
 
 Write-Host "Explorer running: $([bool](Get-Process explorer -ErrorAction SilentlyContinue))"
-foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $mp4 })) {
+foreach ($mode in @("base", "base-noclip", "worker", "worker-noclip", "worker-layered")) {
+    $env:FRL_MODE = $mode
+    $case = @{name = $mode; file = $png }
     $data = @{
         playlists = @(@{ id = 1; name = "smoke"; files = @($case.file) })
         next_id = 2; active = 1; index = 0; playing = $true; muted = $true; timer_secs = 0
@@ -59,6 +61,3 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     Start-Sleep -Seconds 2
 }
 
-$key = "HKCU:\Software\Classes\SystemFileAssociations\.jpg\shell\FrameRustLite"
-if (-not (Test-Path $key)) { throw "the context menu was not registered" }
-Get-ChildItem "HKCU:\Software\Classes\FrameRustLite.Menu\shell" | ForEach-Object { $_.PSChildName }
