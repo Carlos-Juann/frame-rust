@@ -1,16 +1,11 @@
 name: Release
 
-# Windows portable ZIP only. Run by hand; a `v*` tag pushed on purpose also publishes a Release.
+# Windows portable ZIP only. Run by hand.
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,88 +15,28 @@ jobs:
     name: Build Windows Portable ZIP
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build release binaries
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --locked -p frame-ui -p frame-tools
-
-      - name: Fetch pinned LGPL-2.1 libmpv-2.dll (zhongfly/mpv-winbuild)
-        shell: pwsh
-        run: |
-          $mpvTag = "2026-12-19-af46702b05"
-          $mpvAsset = "mpv-dev-lgpl-x86_64-20261219-git-af46702b05.7z"
-          $expectedArchiveSha256 = "af91fbd64da407caa519c5df7ac045e7306bba08fe71e839b154d835d08012c3"
-          $expectedDllSha256 = "cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069"
-          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/$mpvTag/$mpvAsset"
-
-          New-Item -ItemType Directory -Force -Path third_party/mpv | Out-Null
-          $archive = "third_party/mpv/$mpvAsset"
-          Invoke-WebRequest -Uri $url -OutFile $archive
-
-          $actualArchiveSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-          if ($actualArchiveSha256 -ne $expectedArchiveSha256) {
-            throw "libmpv archive SHA-256 mismatch: expected $expectedArchiveSha256, got $actualArchiveSha256"
-          }
-
-          7z e $archive "libmpv-2.dll" -o"third_party/mpv" -y
-          if (-not (Test-Path "third_party/mpv/libmpv-2.dll")) { throw "Failed to extract libmpv-2.dll" }
-
-          $actualDllSha256 = (Get-FileHash "third_party/mpv/libmpv-2.dll" -Algorithm SHA256).Hash.ToLower()
-          if ($actualDllSha256 -ne $expectedDllSha256) {
-            throw "libmpv-2.dll SHA-256 mismatch: expected $expectedDllSha256, got $actualDllSha256"
-          }
-
-      - name: Stage files and package the portable ZIP
+      - name: Package the portable ZIP
         shell: pwsh
         run: |
           $line = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
           $version = $line.Matches[0].Groups[1].Value.Replace("+", ".")
-          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
-            throw "tag $env:GITHUB_REF_NAME does not match version $version"
-          }
-
-          New-Item -ItemType Directory -Force -Path dist/stage/bin | Out-Null
-          Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
-          Copy-Item target/release/frame-tools.exe dist/stage/bin/frame-tools.exe
-          Copy-Item third_party/mpv/libmpv-2.dll dist/stage/bin/libmpv-2.dll
-          Copy-Item LICENSE dist/stage/LICENSE
-          Copy-Item THIRD_PARTY_NOTICES.txt dist/stage/THIRD_PARTY_NOTICES.txt
-
-          $zip = "dist/frame-rust-v$version-win64-portable.zip"
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/frame-rust-lite.exe, LICENSE, README.md dist/stage/
+          $zip = "dist/frame-rust-lite-v$version-win64-portable.zip"
           Compress-Archive -Path dist/stage/* -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path dist/SHA256SUMS.txt -Value "$hash  $(Split-Path $zip -Leaf)" -Encoding UTF8
-          "FORK_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LITE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+      - uses: actions/upload-artifact@v4
         with:
-          subject-path: dist/frame-rust-*-win64-portable.zip
-
-      - name: Upload the ZIP as a workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: frame-rust-v${{ env.FORK_VERSION }}-win64-portable
+          name: frame-rust-lite-v${{ env.LITE_VERSION }}-win64-portable
           path: |
-            dist/frame-rust-*-win64-portable.zip
+            dist/frame-rust-lite-*-win64-portable.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
-
-      - name: Publish the GitHub Release (tags only)
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          name: frame-rust ${{ github.ref_name }}
-          files: |
-            dist/frame-rust-*-win64-portable.zip
-            dist/SHA256SUMS.txt
-          generate_release_notes: true

@@ -1,43 +1,60 @@
-[workspace]
-resolver = "3"
-members = [
-    "crates/desktop-host",
-    "crates/pkg",
-    "crates/scene",
-    "crates/render",
-    "crates/script",
-    "crates/web",
-    "crates/video",
-    "crates/audio",
-    "crates/ui",
-    "crates/tools",
-    "xtask",
-]
-
-[workspace.package]
-version = "3.4.0+6"
+[package]
+name = "frame-rust-lite"
+version = "3.4.0+7"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
+build = "build.rs"
 
-[workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
-[workspace.lints.clippy]
-undocumented_unsafe_blocks = "deny"
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows-numerics = "0.3"
 
-[profile.dev]
-# Keep debug info lightweight on Windows MSVC so `target/` stays ~1.5-2.5 GB instead of ballooning
-# to tens of gigabytes of PDBs and incremental caches.
-debug = "line-tables-only"
-incremental = false
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
 
-[profile.dev.package."*"]
-debug = false
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
