@@ -45,6 +45,7 @@ pub const ID_X_VALUE: u16 = 119;
 pub const ID_Y_VALUE: u16 = 120;
 pub const ID_OPEN: u16 = 121;
 pub const ID_EXIT: u16 = 122;
+pub const ID_SHUFFLE: u16 = 123;
 
 const MAIN_CLASS: PCWSTR = w!("FrameRustLiteMain");
 const PROMPT_CLASS: PCWSTR = w!("FrameRustLitePrompt");
@@ -282,6 +283,31 @@ fn frame_window(class: PCWSTR, title: &str, w: i32, h: i32, owner: Option<HWND>)
     .unwrap_or_default()
 }
 
+fn title() -> String {
+    format!(
+        "frame-rust lite {}",
+        env!("CARGO_PKG_VERSION").replace('+', ".")
+    )
+}
+
+/// Closes a running copy of another version, so that opening this one is enough to update.
+/// Returns whether there was one.
+pub fn close_other_version() -> bool {
+    // SAFETY: the class name is static and the buffer is writable.
+    unsafe {
+        let Ok(other) = FindWindowW(MAIN_CLASS, None) else {
+            return false;
+        };
+        let mut text = [0u16; 64];
+        let len = GetWindowTextW(other, &mut text).max(0) as usize;
+        if String::from_utf16_lossy(&text[..len]) == title() {
+            return false;
+        }
+        let exit = WPARAM(usize::from(ID_EXIT));
+        PostMessageW(Some(other), WM_COMMAND, exit, LPARAM(0)).is_ok()
+    }
+}
+
 /// Creates the control window, hidden.
 pub fn create_main() -> HWND {
     let init = INITCOMMONCONTROLSEX {
@@ -307,11 +333,7 @@ pub fn create_main() -> HWND {
     }
     register(MAIN_CLASS, Some(main_proc));
     register(PROMPT_CLASS, Some(prompt_proc));
-    let title = format!(
-        "frame-rust lite {}",
-        env!("CARGO_PKG_VERSION").replace('+', ".")
-    );
-    let w = frame_window(MAIN_CLASS, &title, 660, 500, None);
+    let w = frame_window(MAIN_CLASS, &title(), 660, 500, None);
 
     label(w, "Playlists", 0, (12, 10, 190, 18));
     list(w, 0, ID_PLAYLISTS, (12, 30, 200, 250));
@@ -328,7 +350,8 @@ pub fn create_main() -> HWND {
     let multi = (LBS_EXTENDEDSEL | LBS_WANTKEYBOARDINPUT) as u32;
     list(w, multi, ID_FILES, (224, 30, 424, 250));
     button(w, "Quitar de la lista", ID_REMOVE, (224, 286, 130, 26));
-    label(w, "", ID_STATUS, (12, 320, 636, 18));
+    label(w, "", ID_STATUS, (12, 320, 530, 18));
+    check(w, "Aleatorio", ID_SHUFFLE, (556, 319, 92, 20));
 
     button(w, "⏮ Anterior", ID_PREV, (12, 344, 100, 30));
     button(w, "▶ Play", ID_PLAY, (116, 344, 90, 30));

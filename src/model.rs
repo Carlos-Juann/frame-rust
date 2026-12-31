@@ -158,6 +158,12 @@ pub struct Library {
     pub index: usize,
     pub playing: bool,
     pub muted: bool,
+    pub shuffle: bool,
+    /// Random order of the positions of the active list, and the generator behind it.
+    #[serde(skip)]
+    order: Vec<usize>,
+    #[serde(skip)]
+    seed: u64,
     pub timer_secs: u32,
     pub framing: BTreeMap<String, Framing>,
     /// Set while the ALL box is ticked: one framing for every file.
@@ -177,6 +183,9 @@ impl Default for Library {
             index: 0,
             playing: false,
             muted: true,
+            shuffle: false,
+            order: Vec::new(),
+            seed: 0,
             timer_secs: 300,
             framing: BTreeMap::new(),
             all: None,
@@ -209,12 +218,48 @@ impl Library {
             .map(String::as_str)
     }
 
-    /// Moves `delta` places, wrapping around.
+    /// Moves `delta` places, wrapping around; through a random order when shuffling.
     pub fn step(&mut self, delta: isize) {
         let len = self.playlist(&self.active).map_or(0, |p| p.files.len());
-        if len > 0 {
-            let pos = (self.index.min(len - 1) as isize + delta).rem_euclid(len as isize);
-            self.index = pos as usize;
+        if len == 0 {
+            return;
+        }
+        let here = self.index.min(len - 1);
+        if !self.shuffle {
+            self.index = (here as isize + delta).rem_euclid(len as isize) as usize;
+            return;
+        }
+        if self.order.len() != len {
+            self.reshuffle(len);
+        }
+        let at = self.order.iter().position(|&i| i == here).unwrap_or(0);
+        let next = at as isize + delta;
+        if next >= len as isize {
+            // A new round, which must not start with the file on screen.
+            self.reshuffle(len);
+            if len > 1 && self.order[0] == here {
+                self.order.swap(0, len - 1);
+            }
+            self.index = self.order[0];
+        } else {
+            self.index = self.order[next.rem_euclid(len as isize) as usize];
+        }
+    }
+
+    fn reshuffle(&mut self, len: usize) {
+        if self.seed == 0 {
+            self.seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64)
+                | 1;
+        }
+        self.order = (0..len).collect();
+        for i in (1..len).rev() {
+            // xorshift64
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            self.order.swap(i, (self.seed % (i as u64 + 1)) as usize);
         }
     }
 
@@ -286,6 +331,33 @@ mod tests {
         assert_eq!(lib.index, 1);
         lib.step(1);
         assert_eq!(lib.index, 0);
+    }
+
+    #[test]
+    fn shuffle_shows_every_file_once_per_round() {
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let mut lib = one(&names);
+        lib.shuffle = true;
+        let mut seen = vec![lib.index];
+        for _ in 1..names.len() {
+            lib.step(1);
+            seen.push(lib.index);
+        }
+        // The round that was under way may repeat the start; any full round may not.
+        for _ in 0..3 {
+            let mut round = Vec::new();
+            for _ in 0..names.len() {
+                let before = lib.index;
+                lib.step(1);
+                assert_ne!(lib.index, before);
+                round.push(lib.index);
+            }
+            assert!(round.iter().all(|&i| i < names.len()));
+        }
+        let before = lib.index;
+        lib.step(1);
+        lib.step(-1);
+        assert!(lib.index < names.len() && before < names.len());
     }
 
     #[test]

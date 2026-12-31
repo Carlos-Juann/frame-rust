@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 
-use crate::model::{self, Playlist};
+use crate::model::{self, Pending, Playlist};
 
 /// How frame-rust writes paths in playlists: forward slashes, ASCII lower case.
 pub fn key(path: &str) -> String {
@@ -65,7 +65,7 @@ fn text<'a>(value: &'a Value, name: &str) -> &'a str {
 }
 
 /// The parsed file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Document {
     root: Map<String, Value>,
 }
@@ -149,6 +149,26 @@ impl Document {
             i += 1;
             !positions.contains(&(i - 1))
         });
+    }
+
+    /// Adds the waiting files, creating their lists if needed. Returns the id each one ended
+    /// up in: a new list whose name is taken joins the existing one.
+    pub fn apply(&mut self, waiting: &[Pending]) -> Vec<(String, String)> {
+        waiting
+            .iter()
+            .map(|p| {
+                let exists = self.entries().any(|x| text(x, "id") == p.id);
+                let id = match self.has_name(&p.name) {
+                    Some(id) if !exists => id,
+                    _ => p.id.clone(),
+                };
+                if !exists && id == p.id {
+                    self.create(&id, &p.name);
+                }
+                self.add(&id, &p.files);
+                (p.id.clone(), id)
+            })
+            .collect()
     }
 
     /// Adds the supported files the list does not have. frame-rust only shows entries that are
@@ -308,6 +328,21 @@ mod tests {
         );
         assert_eq!(v["imported_wallpapers"], json!([r"D:\x\B.png"]));
         assert_eq!(v["hidden_wallpapers"], json!([]));
+    }
+
+    #[test]
+    fn waiting_files_join_their_list_or_make_it() {
+        let mut d = Document::parse(SETTINGS).unwrap();
+        let wait = |id: &str, name: &str| Pending {
+            id: id.into(),
+            name: name.into(),
+            files: vec!["c:/pics/new.png".into()],
+        };
+        let moved = d.apply(&[wait("pl_9", "Uno"), wait("pl_8", "Nueva")]);
+        assert_eq!(moved[0].1, "pl_1");
+        assert_eq!(moved[1].1, "pl_8");
+        assert_eq!(d.playlists().len(), 2);
+        assert_eq!(d.playlists()[0].files.len(), 3);
     }
 
     #[test]

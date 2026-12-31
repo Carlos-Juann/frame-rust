@@ -1,4 +1,4 @@
-# frame-rust lite 3.4.0.8
+# frame-rust lite 3.4.0.9
 
 Imágenes y videos MP4 como fondo de escritorio de Windows, con el menor consumo de memoria posible.
 Versión reducida de [frame-rust](https://github.com/aliumutidiz/frame-rust), escrita en Rust sobre
@@ -34,7 +34,11 @@ completa pueda mostrar los archivos, los registra en su biblioteca. Antes del pr
 sesión deja una copia en `settings.json.lite-backup`.
 
 Con la versión completa abierta (también en la bandeja), la lite no escribe: lo que se agregue con clic
-derecho queda en espera hasta que se cierre, y para renombrar, borrar o quitar hay que cerrarla.
+derecho se ve y se reproduce en la lite, y se guarda cuando se cierre. Para renombrar, borrar o quitar
+hay que cerrarla.
+
+**Aleatorio** (casilla arriba de los controles) recorre la lista en orden al azar, sin repetir hasta
+haber pasado por todos los archivos.
 La lite muestra solo imágenes y mp4; el resto de cada lista se conserva.
 
 ## Portable

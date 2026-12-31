@@ -333,6 +333,7 @@ impl App {
         ui::set_text(w, ID_Y_VALUE, &format!("{}%", framing.y));
         ui::set_check(w, ID_ALL, self.library.all.is_some());
         ui::set_check(w, ID_MUTE, self.library.muted);
+        ui::set_check(w, ID_SHUFFLE, self.library.shuffle);
         ui::set_check(w, ID_MENU, self.library.context_menu);
         let timer = TIMER_CHOICES
             .iter()
@@ -346,7 +347,7 @@ impl App {
         let status = match (&self.showing, self.library.playlist(&self.library.active)) {
             _ if self.unreadable => UNREADABLE.to_string(),
             _ if !self.library.pending.is_empty() => {
-                "Hay archivos en espera: se agregan al cerrar frame-rust".to_string()
+                "frame-rust está abierta: cerrala para guardar lo agregado".to_string()
             }
             _ if self.paused() && self.library.playing => {
                 "En pausa: ahorro de energía, pantalla apagada o sesión bloqueada".to_string()
@@ -432,7 +433,15 @@ impl App {
     /// Takes a new version of the shared file and keeps the desktop in step with it.
     fn take(&mut self, document: &Document) {
         self.unreadable = false;
-        let playlists = document.playlists();
+        // Files that cannot be written yet are listed and shown all the same.
+        let waiting = self.waiting();
+        let playlists = if waiting.is_empty() {
+            document.playlists()
+        } else {
+            let mut preview = document.clone();
+            preview.apply(&waiting);
+            preview.playlists()
+        };
         // The full version saves often; most saves do not touch the playlists.
         if self.library.playlists == playlists {
             self.refresh_controls();
@@ -472,6 +481,7 @@ impl App {
             self.refresh_playlists();
             return false;
         }
+        self.flush_pending();
         match self.store.edit(change) {
             Some(document) => {
                 self.take(&document);
@@ -484,43 +494,33 @@ impl App {
         }
     }
 
-    /// Writes the files added while the full version was open, once it is closed.
-    fn flush_pending(&mut self) {
-        if self.library.pending.is_empty() && self.library.legacy.is_empty() {
-            return;
-        }
-        if full_version_running() {
-            return;
-        }
-        let mut waiting = self.library.pending.clone();
-        // Lists made by 3.4.0.7 move to the shared file.
-        waiting.extend(self.library.legacy.iter().map(|l| Pending {
+    /// Everything not yet in the shared file, including lists made by 3.4.0.7.
+    fn waiting(&self) -> Vec<Pending> {
+        let old = self.library.legacy.iter().map(|l| Pending {
             id: model::legacy_id(l.id.into()),
             name: l.name.clone(),
             files: l.files.clone(),
-        }));
-        let mut moved = Vec::new();
-        let written = self.store.edit(|document| {
-            for p in &waiting {
-                let exists = document.playlists().iter().any(|x| x.id == p.id);
-                let id = match document.has_name(&p.name) {
-                    Some(id) if !exists => id,
-                    _ => p.id.clone(),
-                };
-                if !exists && id == p.id {
-                    document.create(&id, &p.name);
-                }
-                document.add(&id, &p.files);
-                moved.push((p.id.clone(), id));
-            }
         });
+        self.library.pending.iter().cloned().chain(old).collect()
+    }
+
+    /// Writes the files added while the full version was open, once it is closed.
+    fn flush_pending(&mut self) {
+        let waiting = self.waiting();
+        if waiting.is_empty() || full_version_running() {
+            return;
+        }
+        let mut moved = Vec::new();
+        let written = self.store.edit(|document| moved = document.apply(&waiting));
         if let Some(document) = written {
             if let Some((_, to)) = moved.iter().find(|(from, _)| *from == self.library.active) {
                 self.library.active = to.clone();
             }
             self.library.pending.clear();
             self.library.legacy.clear();
+            self.dirty = true;
             self.take(&document);
+            self.refresh_controls();
         }
     }
 
@@ -556,17 +556,22 @@ impl App {
         self.dirty = true;
         self.view = id.clone();
         self.flush_pending();
-        if !self.library.pending.is_empty() {
+        let waiting = !self.library.pending.is_empty();
+        if waiting {
+            self.reload();
             self.save();
-            self.refresh_controls();
-            return;
         }
-        if self.library.playing && self.library.active == id && was_empty {
+        self.refresh_playlists();
+        if self.library.playing && self.library.active == id && was_empty && self.showing.is_none()
+        {
             self.show_current(1);
         }
         if new {
             ui::show(self.window);
-            ui::prompt(self.window, "Nombre de la playlist", &name, Some(id));
+            // A list that is not written yet cannot be renamed.
+            if !waiting {
+                ui::prompt(self.window, "Nombre de la playlist", &name, Some(id));
+            }
         }
     }
 
@@ -647,6 +652,10 @@ impl App {
                 }
                 self.dirty = true;
                 self.refresh_controls();
+            }
+            ID_SHUFFLE => {
+                self.library.shuffle = ui::checked(w, ID_SHUFFLE);
+                self.dirty = true;
             }
             ID_TIMER if code == CBN_SELCHANGE => {
                 let i = ui::send(w, ID_TIMER, CB_GETCURSEL, 0, 0).max(0) as usize;
@@ -800,6 +809,23 @@ impl App {
     }
 }
 
+/// Waits for an older copy to leave. `false` if the running one is this version or stays.
+fn replace_other_version() -> bool {
+    if !ui::close_other_version() {
+        return false;
+    }
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: the class name is static.
+        if unsafe { FindWindowW(w!("FrameRustLiteMain"), None) }.is_err() {
+            // Time for the process to finish.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            return true;
+        }
+    }
+    false
+}
+
 pub fn run() {
     let from_shell = std::env::args().any(|a| a.eq_ignore_ascii_case("-embedding"));
     // SAFETY: process-wide initialisation before any window exists.
@@ -808,7 +834,7 @@ pub fn run() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // Held until the process ends.
         let _mutex = CreateMutexW(None, false, w!("Local\\FrameRustLite"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if GetLastError() == ERROR_ALREADY_EXISTS && (from_shell || !replace_other_version()) {
             if !from_shell && let Ok(other) = FindWindowW(w!("FrameRustLiteMain"), None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = PostMessageW(
