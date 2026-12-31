@@ -35,6 +35,11 @@ foreach ($case in @(@{name = "image"; file = $png }, @{name = "video"; file = $m
     $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
     [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $shot.Save("smoke-out/$($case.name).png")
+    $samples = foreach ($at in @(@(0.5, 0.5), @(0.8, 0.2), @(0.8, 0.8), @(0.3, 0.7), @(0.95, 0.5))) {
+        $c = $shot.GetPixel([int]($b.Width * $at[0]), [int]($b.Height * $at[1]))
+        "$($c.R),$($c.G),$($c.B)"
+    }
+    "{0}: screen {1}x{2}, pixels {3}" -f $case.name, $b.Width, $b.Height, ($samples -join " | ")
     Stop-Process -Id $p.Id -Force
     Start-Sleep -Seconds 2
 }
