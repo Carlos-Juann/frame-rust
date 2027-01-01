@@ -4,10 +4,18 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::shared::key;
+
 pub const IMAGE_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "bmp", "webp"];
 pub const VIDEO_EXTENSIONS: [&str; 1] = ["mp4"];
-/// Timer choices in seconds; 0 means never.
-pub const TIMER_CHOICES: [u32; 9] = [0, 10, 30, 60, 300, 900, 1800, 3600, 86400];
+/// A week; 0 means the picture never changes by itself.
+pub const MAX_MINUTES: u32 = 10_080;
+
+/// The interval as typed, in seconds. `None` while there is nothing to read.
+pub fn timer_from(minutes: &str) -> Option<u32> {
+    let minutes: u32 = minutes.trim().parse().ok()?;
+    Some(minutes.min(MAX_MINUTES) * 60)
+}
 
 fn extension_in(path: &str, list: &[&str]) -> bool {
     path.rsplit_once('.')
@@ -165,9 +173,17 @@ pub struct Library {
     #[serde(skip)]
     seed: u64,
     pub timer_secs: u32,
+    /// Only the files that differ from `fixed`, by `shared::key`.
     pub framing: BTreeMap<String, Framing>,
-    /// Set while the ALL box is ticked: one framing for every file.
-    pub all: Option<Framing>,
+    /// The framing of every other file. `None` until it has been read from the shared file.
+    pub fixed: Option<Framing>,
+    /// The ALL box: changes apply to `fixed` instead of to the selected files.
+    pub all_on: bool,
+    /// The framing here has changes the shared file does not have yet.
+    pub unsaved: bool,
+    /// ALL as 3.4.0.9 and older kept it.
+    #[serde(rename = "all", skip_serializing)]
+    pub old_all: Option<Framing>,
     pub context_menu: bool,
     /// Menu classes written to the registry, to remove them later.
     pub menu_classes: Vec<u32>,
@@ -188,7 +204,10 @@ impl Default for Library {
             seed: 0,
             timer_secs: 300,
             framing: BTreeMap::new(),
-            all: None,
+            fixed: None,
+            all_on: false,
+            unsaved: false,
+            old_all: None,
             context_menu: true,
             menu_classes: Vec::new(),
         }
@@ -263,33 +282,64 @@ impl Library {
         }
     }
 
-    pub fn framing_of(&self, path: &str) -> Framing {
-        self.all
-            .or_else(|| self.framing.get(path).copied())
-            .unwrap_or_default()
+    pub fn default_framing(&self) -> Framing {
+        self.fixed.unwrap_or_default()
     }
 
-    /// Stores `framing` for these files, or for everything while ALL is ticked.
+    pub fn framing_of(&self, path: &str) -> Framing {
+        let own = (!self.all_on)
+            .then(|| self.framing.get(&key(path)))
+            .flatten();
+        own.copied().unwrap_or_else(|| self.default_framing())
+    }
+
+    /// Stores `framing` for these files, or for everything while ALL is ticked. A file equal
+    /// to the fixed framing is not stored.
     pub fn set_framing(&mut self, paths: &[String], framing: Framing) {
-        if self.all.is_some() {
-            self.all = Some(framing);
+        if self.all_on {
+            self.fixed = Some(framing);
+            self.framing.clear();
         } else {
+            let fixed = self.default_framing();
+            self.fixed = Some(fixed);
             for p in paths {
-                self.framing.insert(p.clone(), framing);
+                if framing == fixed {
+                    self.framing.remove(&key(p));
+                } else {
+                    self.framing.insert(key(p), framing);
+                }
             }
+        }
+        self.unsaved = true;
+    }
+
+    /// Ticking ALL makes `current` the fixed framing and drops every difference.
+    pub fn set_all(&mut self, on: bool, current: Framing) {
+        self.all_on = on;
+        if on {
+            self.set_framing(&[], current);
         }
     }
 
-    /// Ticking ALL replaces what each file had saved; unticking leaves every listed file with it.
-    pub fn set_all(&mut self, on: bool, current: Framing) {
-        if on {
-            self.framing.clear();
-            self.all = Some(current);
-        } else if let Some(shared) = self.all.take() {
-            for p in &self.playlists {
-                for f in &p.files {
-                    self.framing.insert(f.clone(), shared);
-                }
+    /// Takes the framing of the shared file, unless there are changes still to be written.
+    pub fn adopt(&mut self, fixed: Option<Framing>, differences: BTreeMap<String, Framing>) {
+        if self.unsaved && self.fixed.is_some() {
+            return;
+        }
+        let first = self.fixed.is_none();
+        let old = std::mem::replace(&mut self.framing, differences);
+        let fixed = fixed.or(self.fixed).unwrap_or_default();
+        self.fixed = Some(fixed);
+        if !first {
+            return;
+        }
+        // What 3.4.0.9 and older had saved joins what the file says.
+        if let Some(all) = self.old_all.take() {
+            self.all_on = true;
+            self.set_framing(&[], all);
+        } else if !old.is_empty() {
+            for (path, framing) in old {
+                self.set_framing(std::slice::from_ref(&path), framing);
             }
         }
     }
@@ -369,20 +419,39 @@ mod tests {
     }
 
     #[test]
-    fn all_replaces_saved_framing_and_stays_after_unticking() {
+    fn only_the_differences_from_all_are_kept() {
         let mut lib = one(&["a.png", "b.png"]);
         let mirrored = Framing {
             flip_x: true,
             ..Framing::default()
         };
-        lib.set_framing(&files(&["a.png"]), mirrored);
-        lib.set_all(true, Framing::default());
-        assert_eq!(lib.framing_of("a.png"), Framing::default());
-        lib.set_framing(&[], mirrored);
-        assert_eq!(lib.framing_of("new.png"), mirrored);
+        lib.set_all(true, mirrored);
+        assert!(lib.framing.is_empty());
         lib.set_all(false, mirrored);
+        assert!(lib.framing.is_empty());
+        lib.set_framing(&files(&["A.png"]), Framing::default());
+        assert_eq!(lib.framing.len(), 1);
+        assert_eq!(lib.framing_of("a.png"), Framing::default());
         assert_eq!(lib.framing_of("b.png"), mirrored);
-        assert_eq!(lib.framing_of("new.png"), Framing::default());
+        lib.set_framing(&files(&["a.png"]), mirrored);
+        assert!(lib.framing.is_empty());
+    }
+
+    #[test]
+    fn the_interval_is_typed_in_minutes() {
+        assert_eq!(timer_from("15"), Some(900));
+        assert_eq!(timer_from("0"), Some(0));
+        assert_eq!(timer_from("99999"), Some(MAX_MINUTES * 60));
+        assert_eq!(timer_from(""), None);
+    }
+
+    #[test]
+    fn framing_of_an_older_version_is_kept() {
+        let old = r#"{"all":{"flip_y":true},"framing":{}}"#;
+        let mut lib: Library = serde_json::from_str(old).unwrap();
+        lib.adopt(None, BTreeMap::new());
+        assert!(lib.all_on && lib.unsaved);
+        assert!(lib.default_framing().flip_y);
     }
 
     #[test]

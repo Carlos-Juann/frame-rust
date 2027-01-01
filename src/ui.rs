@@ -11,14 +11,13 @@ use windows::Win32::UI::Controls::{
     BST_CHECKED, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_DELETE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, VK_DELETE};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::model::TIMER_CHOICES;
 use crate::power;
 use crate::util::*;
 
@@ -46,6 +45,7 @@ pub const ID_Y_VALUE: u16 = 120;
 pub const ID_OPEN: u16 = 121;
 pub const ID_EXIT: u16 = 122;
 pub const ID_SHUFFLE: u16 = 123;
+pub const ID_STARTUP: u16 = 124;
 
 const MAIN_CLASS: PCWSTR = w!("FrameRustLiteMain");
 const PROMPT_CLASS: PCWSTR = w!("FrameRustLitePrompt");
@@ -176,6 +176,18 @@ pub fn set_text(parent: HWND, id: u16, text: &str) {
     unsafe {
         let _ = SetWindowTextW(item(parent, id), PCWSTR(text.as_ptr()));
     }
+}
+
+pub fn text_of(parent: HWND, id: u16) -> String {
+    let mut text = [0u16; 16];
+    // SAFETY: the buffer is writable.
+    let len = unsafe { GetWindowTextW(item(parent, id), &mut text) };
+    String::from_utf16_lossy(&text[..len.max(0) as usize])
+}
+
+pub fn has_focus(parent: HWND, id: u16) -> bool {
+    // SAFETY: no arguments.
+    unsafe { GetFocus() == item(parent, id) }
 }
 
 pub fn set_check(parent: HWND, id: u16, on: bool) {
@@ -358,22 +370,24 @@ pub fn create_main() -> HWND {
     button(w, "⏹ Stop", ID_STOP, (210, 344, 90, 30));
     button(w, "⏭ Siguiente", ID_NEXT, (304, 344, 100, 30));
     check(w, "Silenciar", ID_MUTE, (416, 349, 90, 20));
-    label(w, "Cambio:", 0, (510, 351, 50, 18));
-    let timers: Vec<&str> = TIMER_CHOICES
-        .iter()
-        .map(|&s| match s {
-            0 => "Nunca",
-            10 => "10 s",
-            30 => "30 s",
-            60 => "1 min",
-            300 => "5 min",
-            900 => "15 min",
-            1800 => "30 min",
-            3600 => "1 hora",
-            _ => "1 día",
-        })
-        .collect();
-    combo(w, &timers, ID_TIMER, (562, 347, 86, 240));
+    label(w, "Minutos:", 0, (510, 351, 56, 18));
+    let digits = WS_TABSTOP.0 | (ES_NUMBER | ES_AUTOHSCROLL) as u32;
+    child(
+        w,
+        w!("EDIT"),
+        "",
+        digits,
+        WS_EX_CLIENTEDGE,
+        ID_TIMER,
+        (570, 347, 78, 24),
+    );
+    send(
+        w,
+        ID_TIMER,
+        windows::Win32::UI::Controls::EM_SETLIMITTEXT,
+        5,
+        0,
+    );
 
     label(w, "Alineación:", 0, (12, 390, 70, 18));
     let aligns = [
@@ -400,8 +414,9 @@ pub fn create_main() -> HWND {
         w,
         "Agregar al menú contextual del Explorador",
         ID_MENU,
-        (12, 464, 320, 20),
+        (12, 464, 300, 20),
     );
+    check(w, "Iniciar con Windows", ID_STARTUP, (340, 464, 200, 20));
     w
 }
 

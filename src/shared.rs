@@ -1,13 +1,14 @@
 //! The playlists live in the full frame-rust's `settings.json`. Only the fields below are
 //! touched; everything else in that file is written back as it was read.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 
-use crate::model::{self, Pending, Playlist};
+use crate::model::{self, Align, Framing, Pending, Playlist};
 
 /// How frame-rust writes paths in playlists: forward slashes, ASCII lower case.
 pub fn key(path: &str) -> String {
@@ -64,6 +65,62 @@ fn text<'a>(value: &'a Value, name: &str) -> &'a str {
     value.get(name).and_then(Value::as_str).unwrap_or_default()
 }
 
+const ALIGNMENTS: [(Align, &str); 5] = [
+    (Align::Cover, "cover"),
+    (Align::Contain, "contain"),
+    (Align::Stretch, "stretch"),
+    (Align::Center, "center"),
+    (Align::BestFit, "best_fit"),
+];
+
+/// Framing as stored, both for all files and for one. `y` is used when it has no vertical
+/// position of its own.
+fn framing_in(value: &Value, y: u8) -> Framing {
+    let flag = |name| value.get(name).and_then(Value::as_bool).unwrap_or(false);
+    let at = |name, or: u8| {
+        value
+            .get(name)
+            .and_then(Value::as_f64)
+            .map_or(or, |v| (v * 100.0).round().clamp(0.0, 100.0) as u8)
+    };
+    let name = text(value, "alignment");
+    Framing {
+        align: ALIGNMENTS
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map_or(Align::Cover, |(a, _)| *a),
+        flip_x: flag("flip_x"),
+        flip_y: flag("flip_y"),
+        x: at("position_x", 50),
+        y: at("position_y", y),
+    }
+}
+
+fn put_framing(into: &mut Map<String, Value>, framing: Framing) {
+    let name = ALIGNMENTS
+        .iter()
+        .find(|(a, _)| *a == framing.align)
+        .map_or("cover", |(_, n)| n);
+    into.insert("alignment".into(), name.into());
+    into.insert("flip_x".into(), framing.flip_x.into());
+    into.insert("flip_y".into(), framing.flip_y.into());
+    into.insert("position_x".into(), (f64::from(framing.x) / 100.0).into());
+    into.insert("position_y".into(), (f64::from(framing.y) / 100.0).into());
+}
+
+/// Whether an entry holds nothing besides framing: no speed, colour or stop setting.
+fn only_framing(entry: &Map<String, Value>) -> bool {
+    entry.iter().all(|(name, value)| match name.as_str() {
+        "alignment" | "flip_x" | "flip_y" | "position_x" | "position_y" => true,
+        "playback_speed" | "saturation" | "brightness" | "contrast" | "gamma" => {
+            value.as_f64() == Some(1.0)
+        }
+        "hue" => value.as_f64() == Some(0.0),
+        "stop_after" => value.is_null(),
+        _ => false,
+    })
+}
+
 /// The parsed file.
 #[derive(Clone, Default)]
 pub struct Document {
@@ -86,6 +143,75 @@ impl Document {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+    }
+
+    /// The framing for all files, if set, and the files that differ from it.
+    pub fn framing(&self, y: u8) -> (Option<Framing>, BTreeMap<String, Framing>) {
+        let fixed = self
+            .root
+            .get("framing_for_all")
+            .filter(|v| v.is_object())
+            .map(|v| framing_in(v, y));
+        let base = fixed.unwrap_or_default();
+        let differences = self
+            .root
+            .get("wallpaper_display")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(path, entry)| (key(path), framing_in(entry, 50)))
+            .filter(|(_, framing)| *framing != base)
+            .collect();
+        (fixed, differences)
+    }
+
+    /// Whether some per-file entry only repeats the framing for all.
+    pub fn has_repeats(&self, y: u8) -> bool {
+        let base = self.framing(y).0.unwrap_or_default();
+        self.root
+            .get("wallpaper_display")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .any(|(_, e)| e.as_object().is_some_and(only_framing) && framing_in(e, 50) == base)
+    }
+
+    /// Writes the framing for all and keeps per-file entries only for what differs from it.
+    /// Speed, colour and stop settings of a file are kept.
+    pub fn set_framing(
+        &mut self,
+        fixed: Framing,
+        all_on: bool,
+        differences: &BTreeMap<String, Framing>,
+    ) {
+        // Writing it turns ALL on in frame-rust, so not for an untouched default.
+        if all_on || fixed != Framing::default() || self.root.contains_key("framing_for_all") {
+            let mut value = Map::new();
+            put_framing(&mut value, fixed);
+            self.root.insert("framing_for_all".into(), value.into());
+        }
+        let display = self
+            .root
+            .entry("wallpaper_display")
+            .or_insert_with(|| json!({}));
+        if !display.is_object() {
+            *display = json!({});
+        }
+        let display = display.as_object_mut().expect("just made an object");
+        let mut missing = differences.clone();
+        display.retain(|path, entry| {
+            let Some(entry) = entry.as_object_mut() else {
+                return false;
+            };
+            let own = missing.remove(&key(path));
+            put_framing(entry, own.unwrap_or(fixed));
+            own.is_some() || !only_framing(entry)
+        });
+        for (path, framing) in missing {
+            let mut entry = Map::new();
+            put_framing(&mut entry, framing);
+            display.insert(path, entry.into());
+        }
     }
 
     /// The playlists as this program shows them.
@@ -267,6 +393,11 @@ impl Store {
         change(&mut document);
         fs::create_dir_all(self.path.parent()?).ok()?;
         // One copy of the file as it was before this run touched it.
+        // And one of the file as it was before this program first changed it.
+        let original = self.path.with_extension("json.before-lite");
+        if !original.exists() && self.path.is_file() {
+            fs::copy(&self.path, original).ok()?;
+        }
         if !self.backed_up && self.path.is_file() {
             fs::copy(&self.path, self.path.with_extension("json.lite-backup")).ok()?;
         }
@@ -343,6 +474,35 @@ mod tests {
         assert_eq!(moved[1].1, "pl_8");
         assert_eq!(d.playlists().len(), 2);
         assert_eq!(d.playlists()[0].files.len(), 3);
+    }
+
+    #[test]
+    fn repeated_framing_is_dropped_and_the_rest_kept() {
+        let mut d = Document::parse(
+            r#"{"framing_for_all":{"alignment":"contain","position_x":0.0},
+            "wallpaper_display":{
+              "c:/a.png":{"alignment":"contain","position_x":0.0,"playback_speed":1.0,"hue":0.0},
+              "c:/b.png":{"alignment":"stretch","position_x":0.0},
+              "c:/c.png":{"alignment":"contain","position_x":0.0,"playback_speed":1.5}}}"#,
+        )
+        .unwrap();
+        let (fixed, differences) = d.framing(50);
+        assert!(d.has_repeats(50));
+        assert_eq!(differences.len(), 1);
+        d.set_framing(fixed.unwrap(), false, &differences);
+        assert!(!d.has_repeats(50));
+        let entries = value(&d)["wallpaper_display"].clone();
+        assert_eq!(entries.as_object().unwrap().len(), 2);
+        assert_eq!(entries["c:/b.png"]["alignment"], "stretch");
+        assert_eq!(entries["c:/c.png"]["playback_speed"], 1.5);
+        assert_eq!(d.framing(50), (fixed, differences));
+    }
+
+    #[test]
+    fn an_untouched_default_does_not_turn_all_on() {
+        let mut d = Document::default();
+        d.set_framing(Framing::default(), false, &BTreeMap::new());
+        assert!(d.framing(50).0.is_none());
     }
 
     #[test]

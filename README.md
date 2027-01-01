@@ -1,4 +1,4 @@
-# frame-rust lite 3.4.0.9
+# frame-rust lite 3.4.0.10
 
 Imágenes y videos MP4 como fondo de escritorio de Windows, con el menor consumo de memoria posible.
 Versión reducida de [frame-rust](https://github.com/aliumutidiz/frame-rust), escrita en Rust sobre
@@ -25,6 +25,19 @@ Cerrar la ventana la deja en la bandeja del sistema. Para salir: clic derecho en
 - Se pausa con ahorro de energía o batería, plan Economizador, modo de máxima eficiencia,
   pantalla apagada, suspensión o sesión bloqueada.
 - Cada vez que arranca muestra el fondo siguiente al último.
+
+## Intervalo e inicio con Windows
+
+El cambio automático se indica en **Minutos** (0 = nunca). **Iniciar con Windows** abre la lite en la
+bandeja al iniciar sesión.
+
+## Alineación: solo se guardan las diferencias
+
+**TODOS** define la configuración fija. Después, con la casilla sin marcar, se guarda una entrada solo
+para los archivos que difieran de ella. Esto se escribe en el `settings.json` de frame-rust
+(`framing_for_all` y `wallpaper_display`) y se quitan las entradas repetidas que haya dejado la versión
+completa. Antes del primer cambio queda el original en `settings.json.before-lite`. La versión completa,
+por ahora, muestra la configuración fija en todos los archivos.
 
 ## Playlists compartidas con frame-rust
 

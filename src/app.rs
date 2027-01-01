@@ -12,9 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use crate::desktop::{self, Picture, Wall};
-use crate::model::{self, Align, Framing, Library, Pending, Playlist, TIMER_CHOICES};
+use crate::model::{self, Align, Framing, Library, Pending, Playlist};
 use crate::shared::{Document, Store};
-use crate::shell::Menu;
+use crate::shell::{self, Menu};
 use crate::ui::{self, *};
 use crate::util::*;
 use crate::video::{self, Video};
@@ -109,6 +109,8 @@ struct App {
     failures: usize,
     ticks: u32,
     menu: Menu,
+    /// The menu is written once at start, after the playlists have been read.
+    menu_ready: bool,
 }
 
 impl App {
@@ -320,7 +322,7 @@ impl App {
         let w = self.window;
         let targets = self.targets();
         let framing = targets.first().map_or_else(
-            || self.library.all.unwrap_or_default(),
+            || self.library.default_framing(),
             |p| self.library.framing_of(p),
         );
         let align = Align::ALL.iter().position(|&a| a == framing.align);
@@ -331,15 +333,16 @@ impl App {
         ui::set_slider(w, ID_Y, framing.y);
         ui::set_text(w, ID_X_VALUE, &format!("{}%", framing.x));
         ui::set_text(w, ID_Y_VALUE, &format!("{}%", framing.y));
-        ui::set_check(w, ID_ALL, self.library.all.is_some());
+        ui::set_check(w, ID_ALL, self.library.all_on);
         ui::set_check(w, ID_MUTE, self.library.muted);
         ui::set_check(w, ID_SHUFFLE, self.library.shuffle);
         ui::set_check(w, ID_MENU, self.library.context_menu);
-        let timer = TIMER_CHOICES
-            .iter()
-            .position(|&s| s == self.library.timer_secs);
-        ui::send(w, ID_TIMER, CB_SETCURSEL, timer.unwrap_or(0), 0);
-        let editable = self.library.all.is_some() || !targets.is_empty();
+        ui::set_check(w, ID_STARTUP, shell::starts_with_windows());
+        // Not while it is being typed in.
+        if !ui::has_focus(w, ID_TIMER) {
+            self.show_timer();
+        }
+        let editable = self.library.all_on || !targets.is_empty();
         ui::enable(w, &[ID_ALIGN, ID_MIRROR, ID_X, ID_Y], editable);
         let has_list = self.library.playlist(&self.view).is_some();
         ui::enable(w, &[ID_RENAME, ID_DELETE, ID_REMOVE], has_list);
@@ -364,12 +367,19 @@ impl App {
         ui::set_text(w, ID_STATUS, &status);
     }
 
+    fn show_timer(&self) {
+        let minutes = (self.library.timer_secs / 60).to_string();
+        if ui::text_of(self.window, ID_TIMER) != minutes {
+            ui::set_text(self.window, ID_TIMER, &minutes);
+        }
+    }
+
     /// Reads the framing controls and applies what changed to the targets.
     fn apply_framing(&mut self, id: u16) {
         let w = self.window;
         let targets = self.targets();
         let base = targets.first().map_or_else(
-            || self.library.all.unwrap_or_default(),
+            || self.library.default_framing(),
             |p| self.library.framing_of(p),
         );
         let change = |mut f: Framing| {
@@ -388,7 +398,7 @@ impl App {
             }
             f
         };
-        if self.library.all.is_some() {
+        if self.library.all_on {
             self.library.set_framing(&[], change(base));
         } else {
             // Each file keeps its other settings.
@@ -433,6 +443,7 @@ impl App {
     /// Takes a new version of the shared file and keeps the desktop in step with it.
     fn take(&mut self, document: &Document) {
         self.unreadable = false;
+        self.take_framing(document);
         // Files that cannot be written yet are listed and shown all the same.
         let waiting = self.waiting();
         let playlists = if waiting.is_empty() {
@@ -453,7 +464,7 @@ impl App {
         let menu_changed = menu_entries(&self.library.playlists) != menu_entries(&playlists);
         let before = self.showing.clone();
         self.library.set_playlists(playlists);
-        if menu_changed {
+        if menu_changed && self.menu_ready {
             self.menu.update(&mut self.library);
         }
         self.dirty = true;
@@ -461,6 +472,37 @@ impl App {
         if self.library.playing && self.library.current() != before.as_deref() {
             self.show_current(1);
             self.select_shown();
+        }
+    }
+
+    fn take_framing(&mut self, document: &Document) {
+        let before = (self.library.fixed, self.library.framing.clone());
+        let y = self.library.default_framing().y;
+        let (fixed, differences) = document.framing(y);
+        self.library.adopt(fixed, differences);
+        // frame-rust writes the framing of ALL into every file; take the copies out again.
+        if document.has_repeats(y) && !full_version_running() {
+            self.library.unsaved = true;
+        }
+        if before != (self.library.fixed, self.library.framing.clone()) {
+            self.dirty = true;
+            self.redraw();
+        }
+    }
+
+    /// Writes framing changes, once the full version is closed.
+    fn flush_framing(&mut self) {
+        if !self.library.unsaved || self.unreadable || full_version_running() {
+            return;
+        }
+        let library = &self.library;
+        let written = self.store.edit(|document| {
+            document.set_framing(library.default_framing(), library.all_on, &library.framing);
+        });
+        if let Some(document) = written {
+            self.library.unsaved = false;
+            self.dirty = true;
+            self.take(&document);
         }
     }
 
@@ -657,12 +699,17 @@ impl App {
                 self.library.shuffle = ui::checked(w, ID_SHUFFLE);
                 self.dirty = true;
             }
-            ID_TIMER if code == CBN_SELCHANGE => {
-                let i = ui::send(w, ID_TIMER, CB_GETCURSEL, 0, 0).max(0) as usize;
-                self.library.timer_secs = TIMER_CHOICES[i.min(TIMER_CHOICES.len() - 1)];
-                self.elapsed = 0;
-                self.dirty = true;
+            ID_TIMER if code == EN_CHANGE => {
+                if let Some(secs) = model::timer_from(&ui::text_of(w, ID_TIMER))
+                    && secs != self.library.timer_secs
+                {
+                    self.library.timer_secs = secs;
+                    self.elapsed = 0;
+                    self.dirty = true;
+                }
             }
+            ID_TIMER if code == EN_KILLFOCUS => self.show_timer(),
+            ID_STARTUP => shell::set_start_with_windows(ui::checked(w, ID_STARTUP)),
             ID_ALIGN | ID_MIRROR if code == CBN_SELCHANGE => self.apply_framing(id),
             ID_ALL => {
                 let current = self
@@ -780,6 +827,7 @@ impl App {
     fn tick(&mut self) {
         self.save();
         self.flush_pending();
+        self.flush_framing();
         // The full version saved its file.
         if self.store.changed() {
             self.reload();
@@ -828,6 +876,8 @@ fn replace_other_version() -> bool {
 
 pub fn run() {
     let from_shell = std::env::args().any(|a| a.eq_ignore_ascii_case("-embedding"));
+    // Started by Windows at sign-in: stay in the tray.
+    let hidden = from_shell || std::env::args().any(|a| a == "--minimized");
     // SAFETY: process-wide initialisation before any window exists.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -835,7 +885,7 @@ pub fn run() {
         // Held until the process ends.
         let _mutex = CreateMutexW(None, false, w!("Local\\FrameRustLite"));
         if GetLastError() == ERROR_ALREADY_EXISTS && (from_shell || !replace_other_version()) {
-            if !from_shell && let Ok(other) = FindWindowW(w!("FrameRustLiteMain"), None) {
+            if !hidden && let Ok(other) = FindWindowW(w!("FrameRustLiteMain"), None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = PostMessageW(
                     Some(other),
@@ -849,7 +899,15 @@ pub fn run() {
     }
 
     let path = data_path();
-    let library = load(&path);
+    let mut library = load(&path);
+    // Versions before 3.4.0.10 allowed intervals in seconds.
+    if library.timer_secs > 0 {
+        library.timer_secs = library.timer_secs.max(60);
+    }
+    // The exe may have moved since the entry was written.
+    if shell::starts_with_windows() {
+        shell::set_start_with_windows(true);
+    }
     desktop::register_class();
     let window = ui::create_main();
     set_main_window(window);
@@ -872,6 +930,7 @@ pub fn run() {
         failures: 0,
         ticks: 0,
         menu: Menu::default(),
+        menu_ready: false,
     };
     // The playlists are read before anything is shown; `reload` must not start playback here.
     let playing = std::mem::take(&mut app.library.playing);
@@ -880,6 +939,7 @@ pub fn run() {
     // Explorer may have started this process to use the menu, so it is registered even when
     // nothing changed.
     app.menu.update(&mut app.library);
+    app.menu_ready = true;
     app.dirty = true;
     app.library.playing = playing;
     power::register(window);
@@ -891,7 +951,7 @@ pub fn run() {
         app.show_current(1);
     }
     app.refresh_playlists();
-    if !from_shell {
+    if !hidden {
         ui::show(window);
     }
     // SAFETY: standard message loop on the thread that owns the windows.

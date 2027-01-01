@@ -1,8 +1,8 @@
 //! Small shared pieces: wide strings and the UI thread's event queue.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
@@ -44,8 +44,11 @@ pub enum PauseReason {
     PowerMode = 64,
 }
 
-thread_local! {
-    static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+/// One queue for the whole program: Explorer's calls need not arrive on the UI thread.
+static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+
+fn queue() -> MutexGuard<'static, VecDeque<Event>> {
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -60,13 +63,13 @@ pub fn main_window() -> HWND {
 
 /// Queues an event on the UI thread and wakes its message loop.
 pub fn push(event: Event) {
-    QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
+    {
+        let mut q = queue();
         if matches!(event, Event::Slider) && matches!(q.back(), Some(Event::Slider)) {
             return;
         }
         q.push_back(event);
-    });
+    }
     post(WM_NULL, 0);
 }
 
@@ -79,7 +82,7 @@ pub fn post(message: u32, wparam: usize) {
 }
 
 pub fn pop() -> Option<Event> {
-    QUEUE.with(|q| q.borrow_mut().pop_front())
+    queue().pop_front()
 }
 
 pub fn wide(text: &str) -> Vec<u16> {

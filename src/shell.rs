@@ -9,8 +9,8 @@ use windows::Win32::System::Com::{
     IClassFactory_Impl, REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     IExecuteCommand, IExecuteCommand_Impl, IObjectWithSelection, IObjectWithSelection_Impl,
@@ -227,6 +227,42 @@ fn remove_keys(library: &Library) {
             "Software\\Classes\\CLSID\\{}",
             braced(class_id(class))
         ));
+    }
+}
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+pub fn starts_with_windows() -> bool {
+    let (path, name) = (wide(RUN_KEY), wide(VERB));
+    // SAFETY: both strings are NUL-terminated; no data is asked for.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+    }
+    .is_ok()
+}
+
+/// Adds or removes the entry that starts this exe, in the tray, at sign-in.
+pub fn set_start_with_windows(on: bool) {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned());
+    if on && let Ok(exe) = exe {
+        set(RUN_KEY, VERB, &format!("\"{exe}\" --minimized"));
+        return;
+    }
+    let name = wide(VERB);
+    if let Some(key) = create_key(RUN_KEY) {
+        // SAFETY: the name is NUL-terminated.
+        unsafe {
+            let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+            let _ = RegCloseKey(key);
+        }
     }
 }
 
