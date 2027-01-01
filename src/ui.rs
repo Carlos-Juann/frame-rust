@@ -235,19 +235,6 @@ pub fn confirm(owner: HWND, question: &str) -> bool {
     }
 }
 
-pub fn inform(owner: HWND, message: &str) {
-    let message = wide(message);
-    // SAFETY: strings are NUL-terminated.
-    unsafe {
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(message.as_ptr()),
-            w!("frame-rust lite"),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
-
 fn register(class: PCWSTR, procedure: WNDPROC) {
     let class = WNDCLASSW {
         lpfnWndProc: procedure,

@@ -1,4 +1,4 @@
-# frame-rust lite 3.4.0.10
+# frame-rust lite 3.4.0.11
 
 Imágenes y videos MP4 como fondo de escritorio de Windows, con el menor consumo de memoria posible.
 Versión reducida de [frame-rust](https://github.com/aliumutidiz/frame-rust), escrita en Rust sobre
@@ -33,22 +33,8 @@ bandeja al iniciar sesión.
 
 ## Alineación: solo se guardan las diferencias
 
-**TODOS** define la configuración fija. Después, con la casilla sin marcar, se guarda una entrada solo
-para los archivos que difieran de ella. Esto se escribe en el `settings.json` de frame-rust
-(`framing_for_all` y `wallpaper_display`) y se quitan las entradas repetidas que haya dejado la versión
-completa. Antes del primer cambio queda el original en `settings.json.before-lite`. La versión completa,
-por ahora, muestra la configuración fija en todos los archivos.
-
-## Playlists compartidas con frame-rust
-
-Las playlists se guardan en `%APPDATA%\frame-rust\settings.json`, el archivo de la versión completa:
-lo que se crea en una aparece en la otra. La lite solo cambia las playlists y, para que la versión
-completa pueda mostrar los archivos, los registra en su biblioteca. Antes del primer cambio de cada
-sesión deja una copia en `settings.json.lite-backup`.
-
-Con la versión completa abierta (también en la bandeja), la lite no escribe: lo que se agregue con clic
-derecho se ve y se reproduce en la lite, y se guarda cuando se cierre. Para renombrar, borrar o quitar
-hay que cerrarla.
+**TODOS** define la configuración fija. Con la casilla sin marcar, se guarda una entrada solo para los
+archivos que difieran de ella.
 
 **Aleatorio** (casilla arriba de los controles) recorre la lista en orden al azar, sin repetir hasta
 haber pasado por todos los archivos.
@@ -56,10 +42,9 @@ La lite muestra solo imágenes y mp4; el resto de cada lista se conserva.
 
 ## Portable
 
-Los demás ajustes se guardan en `frame-rust-lite.json`, junto al ejecutable (si la carpeta es de solo lectura,
-en `%LOCALAPPDATA%\frame-rust-lite`). El menú contextual se registra solo para el usuario actual, sin
-permisos de administrador. Antes de borrar el programa, destildar **Agregar al menú contextual** para
-quitarlo del registro.
+Todo (playlists y ajustes) se guarda en `frame-rust-lite.json`, al lado del ejecutable, así que la
+carpeta tiene que permitir escritura. Al actualizar, copiá ese archivo a la carpeta nueva. El menú
+contextual e **Iniciar con Windows** usan entradas del registro del usuario.
 
 Límite de Windows: el submenú muestra hasta 16 entradas (15 playlists más "Nueva lista…").
 

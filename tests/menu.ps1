@@ -19,13 +19,11 @@ $files = foreach ($n in 1..5) {
     $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
     $path
 }
-# COM reads the real profile, so the real APPDATA is used here.
-$settings = Join-Path $env:APPDATA "frame-rust\settings.json"
-New-Item -ItemType Directory -Force -Path (Split-Path $settings) | Out-Null
-'{"playlists":[{"id":"pl_menu","name":"menu","items":[]}]}' | Set-Content $settings -Encoding utf8NoBOM
+$data = Join-Path $dir "frame-rust-lite.json"
+'{"playlists":[{"id":"pl_menu","name":"menu","files":[]}],"next_id":2}' | Set-Content $data -Encoding utf8NoBOM
 
 function Report($step) {
-    $names = (Get-Content $settings -Raw | ConvertFrom-Json).playlists | ForEach-Object { "$($_.name)=$($_.items.Count)" }
+    $names = (Get-Content $data -Raw | ConvertFrom-Json).playlists | ForEach-Object { "$($_.name)=$($_.files.Count)" }
     $w = [Native.Win]::FindWindowW("FrameRustLiteMain", [NullString]::Value)
     $shown = if ($w -eq [IntPtr]::Zero) { "no window" } else {
         [Native.Win]::SendMessageW([Native.Win]::GetDlgItem($w, 101), 0x018B, [IntPtr]::Zero, [IntPtr]::Zero)

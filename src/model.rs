@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::shared::key;
-
 pub const IMAGE_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "bmp", "webp"];
 pub const VIDEO_EXTENSIONS: [&str; 1] = ["mp4"];
 /// A week; 0 means the picture never changes by itself.
@@ -28,6 +26,11 @@ pub fn is_video(path: &str) -> bool {
 
 pub fn is_supported(path: &str) -> bool {
     is_video(path) || extension_in(path, &IMAGE_EXTENSIONS)
+}
+
+/// One spelling per file: Windows ignores case and accepts both slashes.
+pub fn key(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
 }
 
 pub fn file_name(path: &str) -> &str {
@@ -112,18 +115,17 @@ pub fn place(iw: u32, ih: u32, sw: u32, sh: u32, framing: Framing) -> Rect {
     }
 }
 
-/// A playlist as shown here; the stored form is in `shared`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Playlist {
+    #[serde(deserialize_with = "id_or_number")]
     pub id: String,
     pub name: String,
     pub files: Vec<String>,
-    /// Position of each file in the stored list, which may hold kinds not shown here.
-    pub at: Vec<usize>,
 }
 
-/// Files waiting to be written to the shared settings.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Files that 3.4.0.8 to 3.4.0.10 had not written to their list yet.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Pending {
     pub id: String,
@@ -131,23 +133,15 @@ pub struct Pending {
     pub files: Vec<String>,
 }
 
-/// A playlist as 3.4.0.7 kept it, in this program's own file.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Legacy {
-    pub id: u32,
-    pub name: String,
-    pub files: Vec<String>,
+fn numbered(n: u64) -> String {
+    format!("pl_{n}")
 }
 
-pub fn legacy_id(id: u64) -> String {
-    format!("pl_lite_{id}")
-}
-
-/// 3.4.0.7 stored the active playlist as a number.
+/// 3.4.0.7 used numbers as ids.
 fn id_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(match value.as_u64() {
-        Some(n) => legacy_id(n),
+        Some(n) => numbered(n),
         None => value.as_str().unwrap_or_default().to_string(),
     })
 }
@@ -155,10 +149,9 @@ fn id_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Err
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
-    #[serde(skip)]
     pub playlists: Vec<Playlist>,
-    #[serde(rename = "playlists", skip_serializing_if = "Vec::is_empty")]
-    pub legacy: Vec<Legacy>,
+    pub next_id: u32,
+    #[serde(skip_serializing)]
     pub pending: Vec<Pending>,
     /// Playlist being shown, and the position inside it.
     #[serde(deserialize_with = "id_or_number")]
@@ -175,12 +168,10 @@ pub struct Library {
     pub timer_secs: u32,
     /// Only the files that differ from `fixed`, by `shared::key`.
     pub framing: BTreeMap<String, Framing>,
-    /// The framing of every other file. `None` until it has been read from the shared file.
-    pub fixed: Option<Framing>,
+    /// The framing of every other file.
+    pub fixed: Framing,
     /// The ALL box: changes apply to `fixed` instead of to the selected files.
     pub all_on: bool,
-    /// The framing here has changes the shared file does not have yet.
-    pub unsaved: bool,
     /// ALL as 3.4.0.9 and older kept it.
     #[serde(rename = "all", skip_serializing)]
     pub old_all: Option<Framing>,
@@ -193,7 +184,7 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             playlists: Vec::new(),
-            legacy: Vec::new(),
+            next_id: 1,
             pending: Vec::new(),
             active: String::new(),
             index: 0,
@@ -204,9 +195,8 @@ impl Default for Library {
             seed: 0,
             timer_secs: 300,
             framing: BTreeMap::new(),
-            fixed: None,
+            fixed: Framing::default(),
             all_on: false,
-            unsaved: false,
             old_all: None,
             context_menu: true,
             menu_classes: Vec::new(),
@@ -219,15 +209,100 @@ impl Library {
         self.playlists.iter().find(|p| p.id == id)
     }
 
-    /// Takes the playlists as they are now, keeping the same file current if it survives.
-    pub fn set_playlists(&mut self, playlists: Vec<Playlist>) {
-        let before = self.current().map(str::to_string);
-        self.playlists = playlists;
-        let Some(list) = self.playlist(&self.active) else {
+    pub fn create(&mut self, name: &str) -> String {
+        let mut n = self.next_id.max(1);
+        while self.playlist(&numbered(n.into())).is_some() {
+            n += 1;
+        }
+        self.next_id = n + 1;
+        let id = numbered(n.into());
+        let name = match name.trim() {
+            "" => (1..)
+                .map(|i| format!("Lista {i}"))
+                .find(|x| self.playlists.iter().all(|p| p.name != *x))
+                .unwrap_or_default(),
+            name => name.to_string(),
+        };
+        self.playlists.push(Playlist {
+            id: id.clone(),
+            name,
+            files: Vec::new(),
+        });
+        id
+    }
+
+    pub fn rename(&mut self, id: &str, name: &str) {
+        let name = name.trim();
+        if let Some(p) = self.playlists.iter_mut().find(|p| p.id == id)
+            && !name.is_empty()
+        {
+            p.name = name.to_string();
+        }
+    }
+
+    pub fn delete(&mut self, id: &str) {
+        self.playlists.retain(|p| p.id != id);
+    }
+
+    /// Adds the supported files the list does not have yet.
+    pub fn add(&mut self, id: &str, files: &[String]) {
+        let Some(p) = self.playlists.iter_mut().find(|p| p.id == id) else {
             return;
         };
-        let found = before.and_then(|b| list.files.iter().position(|f| *f == b));
-        self.index = found.unwrap_or_else(|| self.index.min(list.files.len().saturating_sub(1)));
+        let mut known: Vec<String> = p.files.iter().map(|f| key(f)).collect();
+        for file in files {
+            let k = key(file);
+            if is_supported(file) && !known.contains(&k) {
+                p.files.push(file.clone());
+                known.push(k);
+            }
+        }
+    }
+
+    /// Removes by position, keeping the same file current if it stays.
+    pub fn remove(&mut self, id: &str, positions: &[usize]) {
+        let active = self.active == id;
+        let Some(p) = self.playlists.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        let before = positions.iter().filter(|&&i| i < self.index).count();
+        let mut i = 0;
+        p.files.retain(|_| {
+            i += 1;
+            !positions.contains(&(i - 1))
+        });
+        if active {
+            self.index = (self.index - before).min(p.files.len().saturating_sub(1));
+        }
+    }
+
+    /// Brings a file written by an older version up to date.
+    pub fn migrate(&mut self) {
+        for waiting in std::mem::take(&mut self.pending) {
+            let id = match self.playlist(&waiting.id) {
+                Some(_) => waiting.id,
+                None => self.create(&waiting.name),
+            };
+            self.add(&id, &waiting.files);
+        }
+        let old = std::mem::take(&mut self.framing);
+        self.framing = old.into_iter().map(|(p, f)| (key(&p), f)).collect();
+        if let Some(all) = self.old_all.take() {
+            self.set_all(true, all);
+        }
+        // Unticking ALL used to copy its framing to every file.
+        let mut listed = self.playlists.iter().flat_map(|p| &p.files);
+        let first = listed
+            .next()
+            .and_then(|f| self.framing.get(&key(f)).copied());
+        if let Some(shared) = first
+            && self.playlists.iter().map(|p| p.files.len()).sum::<usize>() > 1
+            && listed.all(|f| self.framing.get(&key(f)) == Some(&shared))
+        {
+            self.fixed = shared;
+        }
+        let fixed = self.fixed;
+        self.framing.retain(|_, f| *f != fixed);
     }
 
     pub fn current(&self) -> Option<&str> {
@@ -282,35 +357,28 @@ impl Library {
         }
     }
 
-    pub fn default_framing(&self) -> Framing {
-        self.fixed.unwrap_or_default()
-    }
-
     pub fn framing_of(&self, path: &str) -> Framing {
         let own = (!self.all_on)
             .then(|| self.framing.get(&key(path)))
             .flatten();
-        own.copied().unwrap_or_else(|| self.default_framing())
+        own.copied().unwrap_or(self.fixed)
     }
 
     /// Stores `framing` for these files, or for everything while ALL is ticked. A file equal
     /// to the fixed framing is not stored.
     pub fn set_framing(&mut self, paths: &[String], framing: Framing) {
         if self.all_on {
-            self.fixed = Some(framing);
+            self.fixed = framing;
             self.framing.clear();
-        } else {
-            let fixed = self.default_framing();
-            self.fixed = Some(fixed);
-            for p in paths {
-                if framing == fixed {
-                    self.framing.remove(&key(p));
-                } else {
-                    self.framing.insert(key(p), framing);
-                }
+            return;
+        }
+        for p in paths {
+            if framing == self.fixed {
+                self.framing.remove(&key(p));
+            } else {
+                self.framing.insert(key(p), framing);
             }
         }
-        self.unsaved = true;
     }
 
     /// Ticking ALL makes `current` the fixed framing and drops every difference.
@@ -318,29 +386,6 @@ impl Library {
         self.all_on = on;
         if on {
             self.set_framing(&[], current);
-        }
-    }
-
-    /// Takes the framing of the shared file, unless there are changes still to be written.
-    pub fn adopt(&mut self, fixed: Option<Framing>, differences: BTreeMap<String, Framing>) {
-        if self.unsaved && self.fixed.is_some() {
-            return;
-        }
-        let first = self.fixed.is_none();
-        let old = std::mem::replace(&mut self.framing, differences);
-        let fixed = fixed.or(self.fixed).unwrap_or_default();
-        self.fixed = Some(fixed);
-        if !first {
-            return;
-        }
-        // What 3.4.0.9 and older had saved joins what the file says.
-        if let Some(all) = self.old_all.take() {
-            self.all_on = true;
-            self.set_framing(&[], all);
-        } else if !old.is_empty() {
-            for (path, framing) in old {
-                self.set_framing(std::slice::from_ref(&path), framing);
-            }
         }
     }
 }
@@ -355,23 +400,35 @@ mod tests {
 
     fn one(files_: &[&str]) -> Library {
         let mut lib = Library::default();
-        lib.set_playlists(vec![Playlist {
-            id: "a".into(),
-            files: files(files_),
-            ..Playlist::default()
-        }]);
-        lib.active = "a".into();
+        lib.active = lib.create("");
+        let id = lib.active.clone();
+        lib.add(&id, &files(files_));
         lib
     }
 
     #[test]
-    fn reloading_keeps_the_file_shown() {
-        let mut lib = one(&["a.png", "b.png", "c.png"]);
+    fn playlists_are_created_filled_and_edited() {
+        let mut lib = one(&["C:\\a.PNG", "c:/A.png", "b.txt", "b.mp4", "c.jpg"]);
+        let id = lib.active.clone();
+        assert_eq!(lib.playlists[0].files.len(), 3);
+        assert_eq!(lib.playlists[0].name, "Lista 1");
         lib.index = 2;
-        lib.set_playlists(one(&["b.png", "c.png"]).playlists);
-        assert_eq!(lib.current(), Some("c.png"));
-        lib.set_playlists(one(&["b.png"]).playlists);
-        assert_eq!(lib.current(), Some("b.png"));
+        lib.remove(&id, &[0]);
+        assert_eq!(lib.current(), Some("c.jpg"));
+        lib.rename(&id, " Otra ");
+        lib.rename(&id, " ");
+        assert_eq!(lib.playlists[0].name, "Otra");
+        lib.delete(&id);
+        assert!(lib.playlists.is_empty());
+        assert_ne!(lib.create(""), id);
+    }
+
+    #[test]
+    fn a_saved_file_reads_back() {
+        let lib = one(&["a.png"]);
+        let text = serde_json::to_string(&lib).unwrap();
+        let back: Library = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.current(), Some("a.png"));
     }
 
     #[test]
@@ -385,7 +442,7 @@ mod tests {
 
     #[test]
     fn shuffle_shows_every_file_once_per_round() {
-        let names = ["a", "b", "c", "d", "e", "f"];
+        let names = ["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"];
         let mut lib = one(&names);
         lib.shuffle = true;
         let mut seen = vec![lib.index];
@@ -411,11 +468,23 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_file_of_3_4_0_7() {
-        let old = r#"{"playlists":[{"id":1,"name":"x","files":["a.png"]}],"active":1,"next_id":2}"#;
-        let lib: Library = serde_json::from_str(old).unwrap();
-        assert_eq!(lib.active, "pl_lite_1");
-        assert_eq!(lib.legacy.len(), 1);
+    fn reads_the_files_of_older_versions() {
+        let old = r#"{"playlists":[{"id":1,"name":"x","files":["A.png"]}],"active":1,"next_id":2,
+            "all":{"flip_y":true},"pending":[{"id":"pl_zz","name":"y","files":["b.png"]}]}"#;
+        let mut lib: Library = serde_json::from_str(old).unwrap();
+        lib.migrate();
+        assert_eq!(lib.current(), Some("A.png"));
+        assert_eq!(lib.playlists.len(), 2);
+        assert!(lib.all_on && lib.fixed.flip_y && lib.framing.is_empty());
+    }
+
+    #[test]
+    fn copies_left_by_all_become_the_fixed_framing() {
+        let old = r#"{"playlists":[{"id":1,"name":"x","files":["A.png","b.png"]}],
+            "framing":{"A.png":{"flip_x":true},"b.png":{"flip_x":true}}}"#;
+        let mut lib: Library = serde_json::from_str(old).unwrap();
+        lib.migrate();
+        assert!(lib.fixed.flip_x && lib.framing.is_empty());
     }
 
     #[test]
@@ -443,15 +512,6 @@ mod tests {
         assert_eq!(timer_from("0"), Some(0));
         assert_eq!(timer_from("99999"), Some(MAX_MINUTES * 60));
         assert_eq!(timer_from(""), None);
-    }
-
-    #[test]
-    fn framing_of_an_older_version_is_kept() {
-        let old = r#"{"all":{"flip_y":true},"framing":{}}"#;
-        let mut lib: Library = serde_json::from_str(old).unwrap();
-        lib.adopt(None, BTreeMap::new());
-        assert!(lib.all_on && lib.unsaved);
-        assert!(lib.default_framing().flip_y);
     }
 
     #[test]
